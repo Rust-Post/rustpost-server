@@ -425,6 +425,16 @@ pub async fn list_domains(
 }
 
 pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
+    // The domain's row first: a write that refers to it (a first save of
+    // its attachment policy, of its filter settings) either commits before
+    // this and is deleted below, or waits and then finds no domain. Without
+    // the lock such a write could commit between the deletes below and
+    // the domain's, and make that fail.
+    sqlx::query("SELECT name FROM domain WHERE name = $1 FOR UPDATE")
+        .bind(normalize_address(&domain))
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     let info = domain_info(conn, &domain)
         .await?
         .ok_or(StoreError::NotFound("domain"))?;
@@ -439,8 +449,13 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
         .map_err(map_err)?;
     // The signing keys go with the domain, including the table
     // nodes of the previous version still read, and so do its filter
-    // overrides.
-    for table in ["dkim_signing_key", "dkim_key", "sieve_domain_settings"] {
+    // overrides and its attachment policy.
+    for table in [
+        "dkim_signing_key",
+        "dkim_key",
+        "sieve_domain_settings",
+        "attachment_policy",
+    ] {
         let sql = format!("DELETE FROM {table} WHERE domain = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&info.name)

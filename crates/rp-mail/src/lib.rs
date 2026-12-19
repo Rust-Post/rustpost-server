@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod antispam;
+pub mod attachments;
 mod compose;
 mod dkim;
 pub mod keyword;
@@ -11,6 +12,7 @@ mod limit;
 pub mod note;
 pub mod oauth;
 mod organize;
+mod outbound;
 mod queue;
 pub mod sieve;
 mod submit;
@@ -55,6 +57,10 @@ pub use rp_store::{
 pub enum MailError {
     #[error("submission refused: {0}")]
     Submission(String),
+    /// The sender's domain refuses an attachment (docs/attachments.md
+    /// rule 6): a submission refusal that carries the refusal as data.
+    #[error("submission refused: {}", .0.text())]
+    Attachment(rp_mime::attachments::Refusal),
     /// The account sent too much recently; try again later.
     #[error("sending rate limit exceeded")]
     RateLimited,
@@ -68,6 +74,14 @@ pub enum MailError {
     CorruptMeta,
     #[error("no secure random numbers: {0}")]
     Random(String),
+    /// The attachment scan did not finish (docs/attachments.md).
+    #[error("attachment scan failed: {0}")]
+    Scan(String),
+    /// A submission failed before anything was handed to the queue: the
+    /// message was not sent, and will not be (a failure, unlike the
+    /// refusals `Submission`, `Attachment` and `RateLimited`).
+    #[error("nothing was queued: {0}")]
+    NotQueued(Box<MailError>),
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;
@@ -155,6 +169,10 @@ pub struct Mail {
     observer: Option<Arc<dyn SubmitObserver>>,
     /// Compiled Sieve scripts on this node.
     sieve_cache: Arc<sieve::Cache>,
+    /// Called on the scan's thread as each outbound scan starts (tests:
+    /// to see that it started, and to make it take its time).
+    #[cfg(test)]
+    scan_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Mail {
@@ -176,7 +194,16 @@ impl Mail {
             crypto_inbox: true,
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
+            #[cfg(test)]
+            scan_hook: None,
         }
+    }
+
+    /// See `scan_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_scan_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.scan_hook = Some(hook);
+        self
     }
 
     /// Turns queueing delivered mail for the Autocrypt worker on or off
@@ -349,7 +376,10 @@ impl Mail {
         Ok(self.store.org_of_domain(domain).await?)
     }
 
-    /// Delivers to the account's INBOX.
+    /// Stores in the account's INBOX, unchecked: no filter, no
+    /// attachment check. For tests only (feature `test-support`); mail
+    /// arrives through inbound SMTP or the queue.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
         let inbox = self
             .store
@@ -608,6 +638,7 @@ struct Queues {
 
 /// Whether the message's own tree (not inside attached messages) has a
 /// `text/calendar` or `application/ics` leaf.
+#[cfg(any(test, feature = "test-support"))]
 fn has_calendar_part(node: &BodyNode) -> bool {
     if node.is_multipart() {
         return node.children.iter().any(has_calendar_part);

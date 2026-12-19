@@ -1,0 +1,17 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain
+
+hello
+--b0
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename*0="a"; filename*1="a"; filename*2="a"; filename*3="a"; filename*4="a"; filename*5="a"; filename*6="a"; filename*7="a"; filename*8="a"; filename*9="a"; filename*10="a"; filename*11="a"; filename*12="a"; filename*13="a"; filename*14="a"; filename*15="a"; filename*16="a"; filename*17="a"; filename*18="a"; filename*19="a"; filename*20="a"; filename*21="a"; filename*22="a"; filename*23="a"; filename*24="a"; filename*25="a"; filename*26="a"; filename*27="a"; filename*28="a"; filename*29="a"; filename*30="a"; filename*31="a"; filename*32="a"; filename*33="a"; filename*34="a"; filename*35="a"; filename*36="a"; filename*37="a"; filename*38="a"; filename*39="a"; filename*40="a"; filename*41="a"; filename*42="a"; filename*43="a"; filename*44="a"; filename*45="a"; filename*46="a"; filename*47="a"; filename*48="a"; filename*49="a"; filename*50="a"; filename*51="a"; filename*52="a"; filename*53="a"; filename*54="a"; filename*55="a"; filename*56="a"; filename*57="a"; filename*58="a"; filename*59="a"; filename*60=".exe"
+Content-Transfer-Encoding: base64
+
+TVqQAA==
+--b0--

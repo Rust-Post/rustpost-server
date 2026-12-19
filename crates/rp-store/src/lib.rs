@@ -7,6 +7,7 @@
 //! Only `rp-mail` may call the mutating methods.
 
 mod antispam;
+mod attachments;
 pub mod calendar;
 mod compose;
 pub mod conformance;
@@ -24,6 +25,7 @@ pub use antispam::{
     AntispamSenderRecord, AntispamSettingsRecord, AntispamSettingsUpdate, CONFLICT_ANTISPAM_SENDER,
     CONFLICT_ANTISPAM_ZONE,
 };
+pub use attachments::AttachmentPolicyRecord;
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
@@ -374,9 +376,9 @@ pub struct Change {
     pub op: String,
 }
 
-/// A message handed to the outbound queue.
+/// What a queue row says of a message handed to the outbound queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewQueuedMessage {
+pub struct QueueRow {
     pub id: String,
     pub org_id: OrgId,
     /// The account that submitted it, which receives its DSNs.
@@ -391,6 +393,41 @@ pub struct NewQueuedMessage {
     /// `(address, domain)` pairs, all due at `created_at`. The domain is
     /// what delivery routes on, lowercased.
     pub recipients: Vec<(String, String)>,
+}
+
+/// A message handed to the outbound queue. It can only be made from a
+/// [`QueueRow`] and the proof that its blob's bytes went through the
+/// attachment scan (docs/attachments.md rules 6 and 12): nothing reaches
+/// the outbound queue unchecked, and what was checked is what is queued.
+/// Its fields are read through the row and cannot change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewQueuedMessage {
+    row: QueueRow,
+}
+
+impl NewQueuedMessage {
+    /// The row, if `checked` is the proof for its blob's bytes.
+    pub fn new(row: QueueRow, checked: &rp_mime::attachments::Checked) -> Option<Self> {
+        (row.blob_hash.0 == checked.sha256()).then_some(Self { row })
+    }
+
+    /// The same checked bytes under another id (queued again).
+    pub fn with_id(&self, id: String) -> Self {
+        Self {
+            row: QueueRow {
+                id,
+                ..self.row.clone()
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for NewQueuedMessage {
+    type Target = QueueRow;
+
+    fn deref(&self) -> &QueueRow {
+        &self.row
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1081,6 +1118,34 @@ pub trait Store: Send + Sync + 'static {
     /// `Conflict(CONFLICT_ANTISPAM_SENDER)` when `(kind, value)` exists.
     async fn add_antispam_sender(&self, sender: AntispamSenderRecord) -> Result<()>;
     async fn delete_antispam_sender(&self, id: &str) -> Result<()>;
+
+    // Blocked attachment types (docs/attachments.md). Domains are passed
+    // normalised.
+
+    /// The stored policies of those of `domains` that have one.
+    async fn attachment_policies(&self, domains: &[String]) -> Result<Vec<AttachmentPolicyRecord>>;
+    /// Saves `record` under a new revision, taken from one sequence for
+    /// every domain so that none is ever given twice, only if the stored
+    /// revision is `expected` (0: none stored), in one statement, and
+    /// returns what was saved; `None` when the revision was another.
+    /// `NotFound` for an unknown domain. `record.revision` is ignored.
+    async fn save_attachment_policy(
+        &self,
+        record: AttachmentPolicyRecord,
+        expected: i64,
+    ) -> Result<Option<AttachmentPolicyRecord>>;
+    /// `None` when the domain does not exist, else its stored policy if it
+    /// has one: one read.
+    async fn domain_attachment_policy(
+        &self,
+        domain: &str,
+    ) -> Result<Option<Option<AttachmentPolicyRecord>>>;
+    /// The domains of the account's addresses (lower case), sorted, each
+    /// with its stored policy if it has one, read at once.
+    async fn account_attachment_policies(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<(String, Option<AttachmentPolicyRecord>)>>;
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 

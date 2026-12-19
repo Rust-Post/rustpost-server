@@ -9,6 +9,9 @@ pub trait RateLimiter: Send + Sync + 'static {
     /// Takes `cost` from `key`'s allowance. Returns false, taking nothing,
     /// when that would exceed it.
     fn try_acquire(&self, key: &str, cost: u32) -> bool;
+    /// Gives back `cost` that [`RateLimiter::try_acquire`] took, for work
+    /// that then did not happen.
+    fn refund(&self, key: &str, cost: u32);
 }
 
 /// Never refuses.
@@ -18,6 +21,8 @@ impl RateLimiter for Unlimited {
     fn try_acquire(&self, _: &str, _: u32) -> bool {
         true
     }
+
+    fn refund(&self, _: &str, _: u32) {}
 }
 
 /// A token bucket per key: up to `limit` units at once, refilling at
@@ -70,6 +75,17 @@ impl RateLimiter for MemoryRateLimiter {
         *since = now;
         true
     }
+
+    fn refund(&self, key: &str, cost: u32) {
+        let Ok(mut buckets) = self.buckets.lock() else {
+            return;
+        };
+        // Added as it is: `try_acquire` refills from `since` and caps what
+        // it reads at the limit.
+        if let Some((tokens, _)) = buckets.get_mut(key) {
+            *tokens += f64::from(cost);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -85,6 +101,13 @@ mod tests {
         assert!(!limiter.try_acquire("a", 1));
         assert!(limiter.try_acquire("b", 5));
         assert!(Unlimited.try_acquire("a", u32::MAX));
+        // What is given back can be taken again, up to the limit only.
+        limiter.refund("a", 2);
+        assert!(limiter.try_acquire("a", 2));
+        assert!(!limiter.try_acquire("a", 1));
+        limiter.refund("b", 99);
+        assert!(limiter.try_acquire("b", 5));
+        assert!(!limiter.try_acquire("b", 1));
     }
 
     #[test]

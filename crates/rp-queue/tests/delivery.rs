@@ -564,3 +564,305 @@ async fn busy_host_is_backed_off() {
         "{rcpt:?}"
     );
 }
+
+/// docs/attachments.md rule 7: a local recipient whose domain's policy
+/// refuses the message fails for good with 5.7.1, and the DSN tells the
+/// sender; the others get it.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_recipients_follow_their_domains_attachment_policy() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = env().await;
+    let org = env
+        .mail
+        .org_of_domain("example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    env.mail.add_domain(org, "other.org").await.unwrap();
+    let carl = env
+        .mail
+        .create_user(
+            org,
+            "carl@other.org",
+            "Carl",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    // The sender's domain lets programs through; other.org has the
+    // defaults.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["pdf".into()],
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let message = "From: Ana <ana@example.org>\r\nTo: carl@other.org\r\nSubject: Tool\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+        --b\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n";
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["carl@other.org".into(), "bob@example.org".into()],
+    };
+    let id = env
+        .mail
+        .submit(&env.ana, envelope, Arc::new(message.as_bytes().to_vec()))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(queue.run_once(now()).await.unwrap(), 2);
+    assert_eq!(
+        statuses(&env, &id).await,
+        [
+            ("bob@example.org".into(), RcptStatus::Delivered, 1),
+            ("carl@other.org".into(), RcptStatus::Failed, 1),
+        ]
+    );
+    assert!(inbox(&env, &carl).await.is_empty());
+    assert_eq!(inbox(&env, &env.bob).await.len(), 1);
+    let dsn = inbox(&env, &env.ana).await;
+    assert_eq!(dsn.len(), 1);
+    assert!(
+        dsn[0].contains(
+            "Final-Recipient: rfc822; carl@other.org\r\nAction: failed\r\nStatus: 5.7.1\r\n"
+        ),
+        "{}",
+        dsn[0]
+    );
+    assert!(
+        dsn[0].contains("550 5.7.1 attachment type not allowed: run.exe"),
+        "{}",
+        dsn[0]
+    );
+}
+
+/// docs/attachments.md rule 4 at local delivery: an attachment the scan
+/// cannot check fails the recipient with 5.7.1 and the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_recipient_refuses_what_cannot_be_checked() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = env().await;
+    let org = env
+        .mail
+        .org_of_domain("example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    env.mail.add_domain(org, "other.org").await.unwrap();
+    env.mail
+        .create_user(
+            org,
+            "carl@other.org",
+            "Carl",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    // The sender's domain refuses nothing, so it does not look.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: false,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let message = "From: Ana <ana@example.org>\r\nTo: carl@other.org\r\nSubject: Files\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+        --b\r\nContent-Type: application/zip; name=\"a.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nbm90IGEgemlw\r\n--b--\r\n";
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["carl@other.org".into()],
+    };
+    let id = env
+        .mail
+        .submit(&env.ana, envelope, Arc::new(message.as_bytes().to_vec()))
+        .await
+        .unwrap()
+        .id;
+    queue.run_once(now()).await.unwrap();
+    assert_eq!(
+        statuses(&env, &id).await,
+        [("carl@other.org".into(), RcptStatus::Failed, 1)]
+    );
+    let dsn = inbox(&env, &env.ana).await;
+    assert!(
+        dsn[0].contains("550 5.7.1 attachment could not be checked: a.zip"),
+        "{}",
+        dsn[0]
+    );
+}
+
+/// docs/attachments.md rule 7: when the recipient's policy cannot be read
+/// the delivery is put off (4.3.0), and nothing is delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_recipients_policy_that_cannot_be_read_puts_delivery_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let mail = Mail::new(store.clone(), Arc::new(blobs));
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let password = rp_core::AccountId::generate().to_string();
+    let ana = mail
+        .create_user(org, "ana@example.org", "Ana", password.clone())
+        .await
+        .unwrap();
+    let bob = mail
+        .create_user(org, "bob@example.org", "Bob", password)
+        .await
+        .unwrap();
+    let env = Env {
+        _dir: dir,
+        mail,
+        ana,
+        bob,
+    };
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let id = submit(&env, &["bob@example.org"]).await;
+    store.break_attachment_policies().await;
+    queue.run_once(now()).await.unwrap();
+    let got = statuses(&env, &id).await;
+    assert_eq!(got.len(), 1);
+    assert_ne!(got[0].1, RcptStatus::Delivered);
+    assert_ne!(got[0].1, RcptStatus::Failed);
+    assert!(inbox(&env, &env.bob).await.is_empty());
+    let events = trace(&env, &id).await;
+    assert!(
+        events
+            .iter()
+            .any(|(_, detail)| detail.contains("4.3.0 attachment check failed")),
+        "{events:?}"
+    );
+}
+
+/// A local recipient gone since submission is told 5.1.1 before any
+/// attachment check, and a refusal's text in the DSN is US-ASCII.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_local_recipient_is_unknown_whatever_its_attachments() {
+    let env = env().await;
+    env.mail
+        .add_alias("nadie@example.org", env.bob.id)
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let message = "From: Ana <ana@example.org>\r\nTo: bob@example.org\r\nSubject: Tool\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+        --b\r\nContent-Type: application/octet-stream; name=\"=?utf-8?q?R=C3=A9sum=C3=A9.exe?=\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n";
+    let envelope = SubmitEnvelope {
+        mail_from: "ana@example.org".into(),
+        rcpt_to: vec!["nadie@example.org".into(), "bob@example.org".into()],
+    };
+    // The sender's own domain would refuse it at submission: let it pass.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["pdf".into()],
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let id = env
+        .mail
+        .submit(&env.ana, envelope, Arc::new(message.as_bytes().to_vec()))
+        .await
+        .unwrap()
+        .id;
+    // Now the alias is gone, and the recipients' domain refuses programs.
+    env.mail.delete_alias("nadie@example.org").await.unwrap();
+    let revision = env
+        .mail
+        .attachment_policy("example.org")
+        .await
+        .unwrap()
+        .revision;
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: revision,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    queue.run_once(now()).await.unwrap();
+    assert_eq!(
+        statuses(&env, &id).await,
+        [
+            ("bob@example.org".into(), RcptStatus::Failed, 1),
+            ("nadie@example.org".into(), RcptStatus::Failed, 1),
+        ]
+    );
+    let dsn = inbox(&env, &env.ana).await;
+    assert_eq!(dsn.len(), 1);
+    assert!(
+        dsn[0].contains(
+            "Final-Recipient: rfc822; nadie@example.org\r\nAction: failed\r\nStatus: 5.1.1\r\n"
+        ),
+        "{}",
+        dsn[0]
+    );
+    assert!(
+        dsn[0].contains(
+            "Final-Recipient: rfc822; bob@example.org\r\nAction: failed\r\nStatus: 5.7.1\r\n"
+        ),
+        "{}",
+        dsn[0]
+    );
+    assert!(
+        dsn[0].contains("550 5.7.1 attachment type not allowed: R?sum?.exe"),
+        "{}",
+        dsn[0]
+    );
+    assert!(inbox(&env, &env.bob).await.is_empty());
+    // The recipient's reply, as kept, is US-ASCII too.
+    let bob = env
+        .mail
+        .queued_recipients(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.rcpt == "bob@example.org")
+        .unwrap();
+    assert_eq!(
+        bob.last_reply.as_deref(),
+        Some("550 5.7.1 attachment type not allowed: R?sum?.exe")
+    );
+}

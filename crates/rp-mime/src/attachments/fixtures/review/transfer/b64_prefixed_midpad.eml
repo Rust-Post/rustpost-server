@@ -1,0 +1,19 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain
+
+hi
+--b0
+Content-Type: application/octet-stream; name="photos.tar"
+Content-Disposition: attachment; filename="photos.tar"
+Content-Transfer-Encoding: base64
+
+QUJDU=EsDBBQAAAAIAMuYkV1XdX6MBwAAAGYAAAAIAAAAZXZpbC5leGXzjWKgAwAAUEsBAhQDFAA
+AAAgAy5iRXVd1fowHAAAAZgAAAAgAAAAAAAAAAAAAAIABAAAAAGV2aWwuZXhlUEsFBgAAAAABAAE
+ANgAAAC0AAAAAAA==
+--b0--

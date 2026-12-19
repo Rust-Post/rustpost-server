@@ -458,6 +458,82 @@ docs/sieve.md section 6 is the design; the shapes are its section 6.1.
 - Folder paths and forwarding targets appear in traces (below) for the
   retention period; that is what the trace is for.
 
+### Blocked attachments
+
+Each domain's blocked attachment types: the file extensions refused in
+mail to and from it, and whether archives protected by a password are
+refused too. docs/attachments.md is the design; the shapes are its
+section 6.
+
+| Request | Who | Result |
+|---|---|---|
+| `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden`; 404 `not_found` for an unknown domain |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain, also one deleted while the save is made; 409 `attachments.changed` when it was saved since `expectedRevision` (or `expectedRevision` is past any revision given); 422 `request.invalid`, with field `extensions[i]` (index in the list as sent, the first bad one) and code `extension.invalid`, field `extensions` and code `value.range` (more than 500 after duplicates are dropped), field `extensions` and code `value.required` (left out with `useDefaults` false), field `saveId` and code `value.invalid`, or for a body without the shape: `value.required` on a missing field, `value.invalid` on a field of the wrong type (`extensions[i]` not a string, `extensions` not a list, also with `useDefaults` true; an `expectedRevision` that is not an integer from 0 to 2^64 - 1) |
+
+```jsonc
+// AttachmentPolicy
+{ "domain": "example.org",
+  "enabled": true,
+  "useDefaults": true,
+  "extensions": ["ade", "adp", ...],    // the list in force, sorted
+  "blockEncrypted": false,
+  "defaults": ["ade", "adp", ...],      // the built-in list, sorted
+  "revision": 0,                        // 0 until the first save
+  "updatedAt": null,                    // RFC 3339 time of the last save
+  "saveId": null }                      // saveId of the save that gave revision
+
+// UpdateAttachmentPolicy: every field but extensions and saveId is required
+{ "enabled": true,
+  "useDefaults": false,
+  "extensions": ["exe", ".JS"],         // ignored when useDefaults is true
+  "blockEncrypted": true,
+  "expectedRevision": 0,
+  "saveId": "k3J9-save_01" }            // optional
+```
+
+- `PUT` replaces the whole policy, and only if nobody saved it since the
+  `revision` the console read: send that back as `expectedRevision`. On
+  409 read it again and show the administrator what changed. Revision 0
+  means "no policy stored": a save from 0 creates the policy of the domain
+  as it exists then (after the domain is deleted and created again there
+  is nothing to overwrite).
+- `{name}` is read as the lookup reads it: lower case, a trailing dot
+  dropped, for the permission check too. 403 comes first, then 404 for
+  an unknown domain whatever the body, then 422, then 409.
+- Revisions come from one sequence for every domain: a revision is never
+  given twice, not even to a domain deleted and created again.
+- `saveId` is an id the console chooses for each save, 1 to 64
+  characters of `A-Z`, `a-z`, `0-9`, `_` and `-`. The policy answers the
+  `saveId` of the save that gave its `revision`, null when that save had
+  none. It tells a console that lost the answer to its save whether the
+  current revision came from that save: its own `saveId` means yes;
+  another (or null) with a revision past its `expectedRevision` means its
+  save did not make the current state (it may have landed and been
+  replaced). Content cannot tell this.
+- Extensions are lower-cased in ASCII only: a character such as the
+  Kelvin sign stays itself and is refused.
+- Extensions are trimmed, lower-cased, a leading dot removed and
+  duplicates dropped; each is 1 to 32 characters of `a-z`, `0-9`, `-`
+  and `_`. An empty custom list with `enabled` is allowed: then only
+  `blockEncrypted` can refuse.
+- `useDefaults` follows the built-in list as it changes between releases;
+  a custom list does not change by itself. Saving with `useDefaults` true
+  discards a custom list saved before; the `extensions` sent are then
+  ignored and not checked. Deleting the domain deletes its policy.
+- A message the scan cannot check through (a damaged archive, a limit) is
+  refused as `attachment could not be checked` (docs/attachments.md
+  rule 4).
+- A refused send through JMAP is `forbiddenToSend` with the text as
+  `description` and the refusal as data in `attachmentRefusal`
+  (`reason`, `path`; docs/attachments.md section 3). A send whose check
+  fails before it is queued (a policy that cannot be read) is the SetError
+  `serverFail`: nothing was sent. What is checked is what is sent: the
+  bytes queued, after line ends are normalised and the message is signed
+  (docs/attachments.md rule 12).
+- Changes are read by every message from the database, so they apply at
+  once on every node. Refused inbound mail is traced as `rejected` with
+  reason `attachment`.
+
 ### Tracking center and logs
 
 The tracking center answers "what happened to this message". The server
@@ -576,12 +652,12 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 |---|---|---|---|
 | `received` | inbound | `clientIp`, `helo`, `tls` (bool) | the message came in from that host |
 | `filtered` | inbound | `action`, `score` | the filter decided; the details are in `verdict` |
-| `sieve` | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path", "role" }]`), `notes` (`missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line L, column C: …` or null), `steps` | what the recipient's mail filter decided (docs/sieve.md 3.9). Outbound: for local recipients of the queue |
+| `sieve` | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path", "role" }]`), `notes` (`missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_attachment`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line L, column C: …` or null), `steps` | what the recipient's mail filter decided (docs/sieve.md 3.9). Outbound: for local recipients of the queue |
 | `delivered` | both | `recipient`, `mailbox` (the folder's role: `inbox`, `junk`, `trash`, `archive`, … or `other`), `path`, and `local: true` in outbound traces | stored in that folder; one event per folder. Traces written before mail filters have `inbox` or `junk` and no `path` |
 | `redirected` | both | `recipient`, `to` (addresses), `queueId` | the filter queued a redirected copy; the copy has its own outbound trace with `submitted.source: "filter"` |
-| `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
-| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
-| `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
+| `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`, `attachment`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
+| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `attachment`, `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `attachment` is a blocked attachment type, a password-protected archive or a message that could not be checked (docs/attachments.md), `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
+| `deferred` | inbound | `recipient`, `reply`, `cause` (only when known: `attachment_check_failed`, the attachment check itself failed) | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
 | `queued` | outbound | `queueId` | it is in the outbound queue |
 | `attempt` | outbound | `recipient`, `result` (`delivered` \| `deferred` \| `bounced`), `local` (bool), `remoteHost`, `remoteIp`, `tls`, `tlsPolicy`, `reply`, `nextAttemptAt` | one delivery attempt. `local: true` is a mailbox on this server. `remoteHost` and `remoteIp` are null when local or when no server could be reached; `tls` is null then, else `{ "version": "TLSv1.3", "verified": true }` or `false` for a plaintext session (`verified` is null when the certificate was not checked; under DANE it is true when the TLSA records authenticated it). `tlsPolicy` is the TLS policy recorded for the attempt: `opportunistic`, `dane`, `dane-encrypt-only`, `required` (an enforced MTA-STS policy), `mta-sts-testing`, `smarthost`, `dane-fail: <why>` or `mta-sts-fail: <why>`. `dane-fail` is recorded when the domain's MX records or a host's addresses fail DNSSEC validation, when a host's TLSA lookup fails or is bogus, and when a host under DANE cannot give the TLS DANE requires (no STARTTLS, STARTTLS refused other than with `421`, data sent after the STARTTLS reply, a TLS handshake that fails in TLS itself, such as a certificate the records do not describe); `mta-sts-fail` when an enforced MTA-STS policy rules a host out: not named, or it cannot give the TLS the policy requires, in the same cases. Any other failure of a host keeps its policy: a timeout (during the TLS handshake too), a dropped connection, a `421` greeting or a `421` to STARTTLS (docs/dane.md 4, docs/mta-sts.md 5). When several hosts are tried, it is the policy of the host the transaction ran with or, when none did, the last one recorded, which can belong to an earlier host than `reply`; null when local or when none was recorded. `nextAttemptAt` is set when `result` is `deferred` |

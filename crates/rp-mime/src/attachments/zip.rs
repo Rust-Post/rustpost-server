@@ -1,0 +1,837 @@
+//! Just enough of ZIP (APPNOTE 6.3) to list every name an archive can
+//! show any extractor, tell which entries are encrypted and extract one.
+//!
+//! Extractors disagree on where entries are: some seek through the
+//! central directory (and pick different end records, or fall back to the
+//! raw offset when the directory's size is wrong), some stream the local
+//! headers (and skip differently over data with a descriptor). Instead of
+//! following any one of them, the archive's bytes are swept once for
+//! every local (`PK\x03\x04`) and central (`PK\x01\x02`) header signature,
+//! and every candidate that parses within the bytes gives its names, its
+//! encryption and its method. A candidate that is really compressed data
+//! only adds names to check; its encryption flag counts only when its
+//! method is one ZIP defines, so that chance bytes do not refuse a
+//! message for a password.
+//!
+//! The structure (end records and the offsets they give) is read only to
+//! find an entry's data, to open a nested archive. Every central header
+//! counts against the message's entry budget, and so does every local
+//! header no central header points at.
+
+use super::{Budget, Fail};
+use flate2::{Decompress, FlushDecompress, Status};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+const EOCD: &[u8] = b"PK\x05\x06";
+const EOCD64_LOCATOR: &[u8] = b"PK\x06\x07";
+const EOCD64: &[u8] = b"PK\x06\x06";
+const CENTRAL: &[u8] = b"PK\x01\x02";
+const LOCAL: &[u8] = b"PK\x03\x04";
+const CENTRAL_LEN: usize = 46;
+const LOCAL_LEN: usize = 30;
+/// The fixed part of a ZIP64 end record, which sits right before its
+/// locator unless it has extensible data.
+const EOCD64_LEN: usize = 56;
+/// General purpose flag bit 0: the entry is encrypted (APPNOTE 4.4.4).
+const FLAG_ENCRYPTED: u16 = 0x0001;
+/// Bit 3: sizes follow the data in a descriptor (they may be 0 here).
+const FLAG_DESCRIPTOR: u16 = 0x0008;
+/// Compression method 99: WinZip AES, which sets bit 0 too.
+const METHOD_AES: u16 = 99;
+const METHOD_STORED: u16 = 0;
+const METHOD_DEFLATED: u16 = 8;
+/// The methods APPNOTE 4.4.5 defines.
+const METHODS: &[u16] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 17, 18, 19, 20, 93, 94, 95, 96, 97, 98, 99,
+];
+const EXTRA_ZIP64: u16 = 0x0001;
+const EXTRA_UNICODE_PATH: u16 = 0x7075;
+const SATURATED: u64 = u32::MAX as u64;
+
+fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    let bytes = data.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn u64_at(data: &[u8], at: usize) -> Option<u64> {
+    let bytes = data.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn has(data: &[u8], at: usize, signature: &[u8]) -> bool {
+    at.checked_add(signature.len())
+        .and_then(|end| data.get(at..end))
+        == Some(signature)
+}
+
+/// Where each signature starts: one pass over the bytes.
+#[derive(Default)]
+struct Sweep {
+    locals: Vec<usize>,
+    centrals: Vec<usize>,
+    ends: Vec<usize>,
+    /// Every header and end record found, sorted: where data of unknown
+    /// length ends (a descriptor after it is only trailing bytes).
+    all: Vec<usize>,
+}
+
+fn sweep(data: &[u8]) -> Sweep {
+    let mut found = Sweep::default();
+    let mut at = 0;
+    while let Some(i) = data.get(at..).and_then(|rest| memchr::memchr(b'P', rest)) {
+        let p = at + i;
+        at = p + 1;
+        let Some(signature) = data.get(p..p + 4) else {
+            continue;
+        };
+        let list = if signature == LOCAL {
+            &mut found.locals
+        } else if signature == CENTRAL {
+            &mut found.centrals
+        } else if signature == EOCD {
+            &mut found.ends
+        } else {
+            continue;
+        };
+        list.push(p);
+        found.all.push(p);
+    }
+    found
+}
+
+/// One entry, under every name it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    /// The central headers' names, then the local header's (Unicode
+    /// paths included); they may repeat each other.
+    pub names: Vec<String>,
+    pub encrypted: bool,
+    /// A reader follows it: a central header in a directory lists it, or
+    /// a reader that streams the archive reaches its local header.
+    pub listed: bool,
+    /// A central header in a directory lists it: the archive says it is
+    /// there, so data that cannot be found is missing, not cut short.
+    pub central: bool,
+    /// A streamed entry whose stated size runs past the end of the bytes:
+    /// its data is what is there, read as a streaming reader reads it.
+    pub cut: bool,
+    method: u16,
+    /// Where its compressed data starts in the archive's bytes, and how
+    /// many bytes it may take; `None` when no local header was found.
+    data: Option<(usize, usize)>,
+}
+
+/// What one header (central or local) says.
+struct Header {
+    names: Vec<String>,
+    /// The disk its entry is on (central headers; 0 for local ones).
+    disk: u32,
+    flags: u16,
+    method: u16,
+    compressed: u64,
+}
+
+/// Encrypted, by a header whose method ZIP defines.
+fn encrypted(flags: u16, method: u16) -> bool {
+    METHODS.contains(&method) && (flags & FLAG_ENCRYPTED != 0 || method == METHOD_AES)
+}
+
+impl Header {
+    fn encrypted(&self) -> bool {
+        encrypted(self.flags, self.method)
+    }
+}
+
+/// The headers already counted against the entry limit in this message,
+/// by the buffer they are in and their offset there: a ZIP stored in
+/// another is the same bytes, swept with the outer one and read again when
+/// opened, and its headers count once.
+#[derive(Default)]
+pub struct Ledger {
+    seen: HashSet<(u64, usize)>,
+    buffers: u64,
+}
+
+impl Ledger {
+    /// A buffer of its own, for bytes decoded or inflated.
+    pub fn buffer(&mut self) -> Origin {
+        self.buffers += 1;
+        Origin {
+            buffer: self.buffers,
+            base: 0,
+        }
+    }
+}
+
+/// Where an archive's bytes are: in which buffer, and at which offset.
+#[derive(Clone, Copy, Debug)]
+pub struct Origin {
+    buffer: u64,
+    base: usize,
+}
+
+pub struct Archive<'a> {
+    data: &'a [u8],
+    pub entries: Vec<Entry>,
+    origin: Origin,
+    /// The names the entries keep.
+    _held: super::cost::Held,
+}
+
+impl<'a> Archive<'a> {
+    /// Every entry a header anywhere in the bytes gives. `Unreadable` when
+    /// no header parses and no end record does either (an empty archive
+    /// is only an end record).
+    ///
+    /// Every header found gives its names. What a reader would follow
+    /// decides the rest (docs/attachments.md rule 2): a central header is
+    /// listed only inside the directory an end record gives, and a local
+    /// header only when a listed central header points at it or a reader
+    /// that streams the archive from its first local header reaches it.
+    /// Only listed entries can be encrypted or claimed to be archives, and
+    /// only those a central header lists can be missing (a streamed entry
+    /// whose data runs past the end was cut short); the others only add
+    /// names.
+    pub fn read(
+        data: &'a [u8],
+        budget: &mut Budget,
+        ledger: &mut Ledger,
+        origin: Origin,
+    ) -> Result<Self, Fail> {
+        budget.search(data.len())?;
+        let found = sweep(data);
+        let ends = ends(data, &found.ends, budget)?;
+        let mut readable = ends.any;
+        let local_set: BTreeSet<usize> = found.locals.iter().copied().collect();
+        let mut held = super::cost::Held::default();
+        let bytes = |names: &[String]| {
+            names
+                .iter()
+                .map(|n| super::NAME_OVERHEAD + n.len())
+                .sum::<usize>()
+        };
+        let mut count = |at: usize, budget: &mut Budget| {
+            let fresh = ledger
+                .seen
+                .insert((origin.buffer, origin.base.saturating_add(at)));
+            if fresh { budget.entries(1) } else { Ok(()) }
+        };
+        // Central headers first: each counts, and says where its local
+        // header is: under its own directory's shift, else at its raw
+        // offset.
+        let mut centrals = Vec::new();
+        for &at in &found.centrals {
+            count(at, budget)?;
+            let Some((mut header, offset, bytes_of)) = central(data, at) else {
+                continue;
+            };
+            readable = true;
+            header.names = bytes_of.names(budget)?;
+            held.add(bytes(&header.names));
+            let listed = ends.lists(at, header.disk);
+            let local = ends.shifts_for(at).find_map(|shift| {
+                let local = usize::try_from(offset.checked_add(shift)?).ok()?;
+                local_set.contains(&local).then_some(local)
+            });
+            centrals.push((header, listed, local));
+        }
+        let pointed: BTreeSet<usize> = centrals
+            .iter()
+            .filter(|(_, listed, _)| *listed)
+            .filter_map(|(_, _, local)| *local)
+            .collect();
+        let followed = walk(data, &local_set, &found.all);
+        let mut entries: BTreeMap<usize, Entry> = BTreeMap::new();
+        // Each local header as it is, before any central header reads it:
+        // every reading starts from this, never from another reading.
+        let mut locals: BTreeMap<usize, Entry> = BTreeMap::new();
+        for &at in &found.locals {
+            if !pointed.contains(&at) {
+                count(at, budget)?;
+            }
+            if let Some((mut entry, bytes_of)) = local_entry(data, at, &found.all) {
+                readable = true;
+                entry.names = bytes_of.names(budget)?;
+                entry.listed = followed.contains(&at);
+                held.add(2 * bytes(&entry.names));
+                locals.insert(at, entry.clone());
+                entries.insert(at, entry);
+            }
+        }
+        // Only a listed central header tells how its entry is read. One no
+        // directory lists is an entry of its own, for its names: it never
+        // changes the method, encryption or size of an entry a reader
+        // follows (rule 2).
+        // Several listed central headers may point at one local header, and
+        // readers follow one or another. Each gives a reading of the local
+        // header as it is (never of what another reading left): readings
+        // that agree (method, data, cut short) are one entry, with every
+        // name; one that differs is an entry of its own, with its central
+        // header's names and the local header's, charged again.
+        let mut lost = Vec::new();
+        for (header, listed, local) in centrals {
+            let Some(at) = local.filter(|l| listed && entries.contains_key(l)) else {
+                lost.push(Entry {
+                    encrypted: header.encrypted(),
+                    listed,
+                    central: listed,
+                    cut: false,
+                    names: header.names,
+                    method: header.method,
+                    data: None,
+                });
+                continue;
+            };
+            let (Some(base), Some(entry)) = (locals.get(&at), entries.get_mut(&at)) else {
+                continue;
+            };
+            let read = reading(base, &header, data);
+            if !entry.central {
+                let local_names = std::mem::take(&mut entry.names);
+                *entry = Entry {
+                    names: header.names,
+                    ..read
+                };
+                entry.names.extend(local_names);
+            } else if (read.method, read.data, read.cut) == (entry.method, entry.data, entry.cut) {
+                entry.encrypted |= read.encrypted;
+                entry.names.extend(header.names);
+            } else {
+                let mut names = header.names;
+                for name in &base.names {
+                    budget.names(name.len())?;
+                    names.push(name.clone());
+                }
+                held.add(bytes(&base.names));
+                lost.push(Entry { names, ..read });
+            }
+        }
+        if !readable {
+            return Err(Fail::Unreadable);
+        }
+        let mut list: Vec<Entry> = entries.into_values().collect();
+        list.extend(lost);
+        Ok(Self {
+            data,
+            entries: list,
+            origin,
+            _held: held,
+        })
+    }
+
+    /// Whether these bytes are one piece of a split archive (they start
+    /// with its marker): an entry's data may go on in the next piece, so
+    /// none missing here is a fault.
+    pub fn is_piece(&self) -> bool {
+        self.data.starts_with(b"PK\x07\x08") || self.data.starts_with(b"PK00")
+    }
+
+    /// Where an entry's content is when it is these bytes as they are
+    /// (stored): in this archive's buffer, after its own offset. `None`
+    /// for an entry that is decoded into a buffer of its own.
+    pub fn stored_origin(&self, entry: &Entry) -> Option<Origin> {
+        let (start, _) = entry.data?;
+        (entry.method == METHOD_STORED).then_some(Origin {
+            buffer: self.origin.buffer,
+            base: self.origin.base.saturating_add(start),
+        })
+    }
+
+    /// The entry's content: with `head`, its first `head` bytes or fewer;
+    /// else all of it, within the budget (`Limit` past it). Every byte fed
+    /// to the inflater and every byte out counts, as it goes and whether
+    /// or not the entry inflates. An entry whose header is lost is
+    /// `Unreadable` (the scan asks for no encrypted entry); a method this
+    /// reader does not know gives an empty head and an `Unreadable` whole.
+    pub fn extract(
+        &self,
+        entry: &Entry,
+        head: Option<usize>,
+        budget: &mut Budget,
+    ) -> Result<Vec<u8>, Fail> {
+        self.read_entry(entry, head, budget, false)
+    }
+
+    /// All of the entry's content for its names only (an entry that claims
+    /// nothing): a deflate stream that stops before its end gives what
+    /// inflated, as for an entry cut short.
+    pub fn extract_for_names(&self, entry: &Entry, budget: &mut Budget) -> Result<Vec<u8>, Fail> {
+        self.read_entry(entry, None, budget, true)
+    }
+
+    /// See [`Archive::extract`]. A deflate stream is whole only when it
+    /// reaches its end (its final block): one that stops before it is
+    /// `Unreadable`, unless the entry is cut short ([`Entry::cut`]), which
+    /// gives what inflated before its bytes ran out, as a streaming reader
+    /// does; stored data cut short gives what is there.
+    fn read_entry(
+        &self,
+        entry: &Entry,
+        head: Option<usize>,
+        budget: &mut Budget,
+        for_names: bool,
+    ) -> Result<Vec<u8>, Fail> {
+        let Some((start, len)) = entry.data else {
+            return Err(Fail::Unreadable);
+        };
+        let input = self
+            .data
+            .get(start..start.checked_add(len).ok_or(Fail::Unreadable)?)
+            .ok_or(Fail::Unreadable)?;
+        let cap = head.unwrap_or_else(|| budget.output_left());
+        match entry.method {
+            METHOD_STORED => {
+                if head.is_none() && input.len() > cap {
+                    return Err(Fail::Limit);
+                }
+                let out = &input[..input.len().min(cap)];
+                // Copying is input too: nothing past what is left.
+                if out.len() > budget.input_left() {
+                    return Err(Fail::Limit);
+                }
+                budget.input(out.len())?;
+                budget.output(out.len())?;
+                Ok(out.to_vec())
+            }
+            METHOD_DEFLATED => {
+                let fed = &input[..input.len().min(budget.input_left())];
+                let (mut out, consumed, ended) = inflate(fed, cap.saturating_add(1));
+                budget.input(consumed)?;
+                budget.output(out.len())?;
+                // Out of input budget before the data ended.
+                let starved = fed.len() < input.len() && consumed >= fed.len();
+                match head {
+                    Some(n) if out.len() >= n => {
+                        out.truncate(n);
+                        Ok(out)
+                    }
+                    _ if starved => Err(Fail::Limit),
+                    Some(_) => Ok(out),
+                    None if out.len() > cap => Err(Fail::Limit),
+                    None if !ended && !entry.cut && !for_names => Err(Fail::Unreadable),
+                    None => Ok(out),
+                }
+            }
+            _ if head.is_some() => Ok(Vec::new()),
+            _ => Err(Fail::Unreadable),
+        }
+    }
+}
+
+/// Inflates raw deflate data into at most `limit` bytes: what came out,
+/// the input read, and whether the stream reached its end. A stream that
+/// is damaged, or whose input runs out first, stops where it is.
+fn inflate(fed: &[u8], limit: usize) -> (Vec<u8>, usize, bool) {
+    inflate_in_steps(fed, limit, 64 << 10)
+}
+
+/// [`inflate`], giving the decoder room for `step` bytes at a time. A
+/// decoder may give output from what it already read, without reading
+/// more: that is progress too, and only a call that does neither stops.
+pub(super) fn inflate_in_steps(fed: &[u8], limit: usize, step: usize) -> (Vec<u8>, usize, bool) {
+    let mut inflater = Decompress::new(false);
+    let mut out = Vec::new();
+    let read = |inflater: &Decompress| usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
+    loop {
+        if out.len() >= limit {
+            out.truncate(limit);
+            return (out, read(&inflater), false);
+        }
+        out.reserve_exact(step.max(1).min(limit - out.len()));
+        let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
+        let rest = fed.get(read(&inflater)..).unwrap_or_default();
+        match inflater.decompress_vec(rest, &mut out, FlushDecompress::None) {
+            Ok(Status::StreamEnd) => {
+                out.truncate(limit);
+                return (out, read(&inflater), true);
+            }
+            Ok(_) if inflater.total_in() == before_in && inflater.total_out() == before_out => {
+                return (out, read(&inflater), false);
+            }
+            Ok(_) => {}
+            Err(_) => return (out, read(&inflater), false),
+        }
+    }
+}
+
+/// How a listed central header reads the local header `base` (as it is,
+/// before any reading): its method and encryption, and its size, which
+/// the directory knows better than a local header with a descriptor; data
+/// the directory says is there in full and is not is missing. No names.
+fn reading(base: &Entry, header: &Header, data: &[u8]) -> Entry {
+    let fits = |start: usize| {
+        usize::try_from(header.compressed)
+            .ok()
+            .filter(|len| start.checked_add(*len).is_some_and(|end| end <= data.len()))
+    };
+    let (range, cut) = match base.data {
+        Some((start, _)) if let Some(len) = fits(start) => (Some((start, len)), false),
+        Some(_) if base.cut => (None, false),
+        other => (other, base.cut),
+    };
+    Entry {
+        names: Vec::new(),
+        encrypted: base.encrypted || header.encrypted(),
+        listed: true,
+        central: true,
+        cut,
+        method: header.method,
+        data: range,
+    }
+}
+
+/// What the end records say: where each directory is, and what to add to
+/// the local offsets its central headers give to find their headers in
+/// the bytes (where it starts less where the record says it starts; 0, as
+/// an archive without data in front has it and as some extractors read it
+/// when the directory's size is wrong, is tried after).
+/// Every end record is read, each charged. A ZIP64 record is looked for
+/// only right before its locator.
+struct Ends {
+    /// Each directory's byte range, its shift and its disk, sorted by
+    /// start.
+    directories: Vec<(usize, usize, u64, u32)>,
+    /// The directories' byte ranges, merged and sorted.
+    ranges: Vec<(usize, usize)>,
+    /// Central headers a reader reaches by walking a directory header by
+    /// header from the offset an end record gives, each with the disk of
+    /// every end record that reaches it: the order of the records does not
+    /// matter.
+    walked: HashSet<(usize, u32)>,
+    /// Some end record could be read.
+    any: bool,
+}
+
+impl Ends {
+    /// Whether a central header at `at`, for an entry on disk `disk`, is
+    /// inside a directory and lists an entry of this piece: an entry on
+    /// another disk of a split archive is in another file.
+    fn lists(&self, at: usize, disk: u32) -> bool {
+        let i = self.ranges.partition_point(|&(start, _)| start <= at);
+        let inside = i > 0 && at < self.ranges[i - 1].1;
+        if inside {
+            return self.own(at).is_none_or(|(_, this)| this == disk);
+        }
+        self.walked.contains(&(at, disk))
+    }
+
+    /// The directory a central header at `at` is in: the nearest one
+    /// starting before it, if it reaches it. Its shift and its disk.
+    fn own(&self, at: usize) -> Option<(u64, u32)> {
+        let i = self
+            .directories
+            .partition_point(|&(start, _, _, _)| start <= at);
+        i.checked_sub(1)
+            .map(|i| self.directories[i])
+            .filter(|&(_, end, _, _)| at < end)
+            .map(|(_, _, shift, disk)| (shift, disk))
+    }
+
+    /// The shifts to try for a central header at `at`: that of the
+    /// directory it is in (the nearest one starting before it), then 0.
+    /// A central header outside every directory is listed by none: where
+    /// its local header is matters only for its names, which it gives
+    /// anyway.
+    fn shifts_for(&self, at: usize) -> impl Iterator<Item = u64> {
+        let own = self.own(at).map(|(shift, _)| shift);
+        own.into_iter().chain(std::iter::once(0))
+    }
+}
+
+fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
+    let mut directories = Vec::new();
+    let mut walked = HashSet::new();
+    let mut any = false;
+    for &eocd in records {
+        let Some((shift, (start, end, disk), offset)) = shift(data, eocd, budget)? else {
+            continue;
+        };
+        any = true;
+        directories.push((start, end, shift, disk));
+        // Readers find a directory by its size before the end record (its
+        // range, above), or, when that leads nowhere, by its offset: from
+        // there they read one central header after the other until
+        // something else.
+        let mut at = usize::try_from(offset).unwrap_or(usize::MAX);
+        while at < end {
+            budget.search(CENTRAL.len())?;
+            if !has(data, at, CENTRAL) {
+                break;
+            }
+            // A chain walked already for this disk goes on as it did: once
+            // is enough.
+            if !walked.insert((at, disk)) {
+                break;
+            }
+            let lengths = [28, 30, 32].map(|f| u16_at(data, at + f).map_or(0, usize::from));
+            at = at.saturating_add(CENTRAL_LEN + lengths.iter().sum::<usize>());
+        }
+    }
+    directories.sort_unstable();
+    let ranges: Vec<(usize, usize)> = directories.iter().map(|&(s, e, _, _)| (s, e)).collect();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Ok(Ends {
+        directories,
+        ranges: merged,
+        walked,
+        any,
+    })
+}
+
+/// The local headers a reader that streams the archive reaches: from the
+/// start of the bytes, or right after a spanning marker there (stream
+/// readers do not skip anything else that comes before), each
+/// entry's data, then the next header (after a data descriptor too).
+fn walk(data: &[u8], local_set: &BTreeSet<usize>, all: &[usize]) -> BTreeSet<usize> {
+    let mut followed = BTreeSet::new();
+    // A split or spanned archive starts with a marker (APPNOTE 8.5.3):
+    // `PK\x07\x08`, or `PK00` where it ended up in one piece.
+    let marker = data.starts_with(b"PK\x07\x08") || data.starts_with(b"PK00");
+    let first = if marker { 4 } else { 0 };
+    if !local_set.contains(&first) {
+        return followed;
+    }
+    let mut at = first;
+    while followed.insert(at) {
+        let Some((entry, _)) = local_entry(data, at, all) else {
+            break;
+        };
+        let Some((start, len)) = entry.data else {
+            break;
+        };
+        let end = start.saturating_add(len);
+        // The next local header, right after the data or after a data
+        // descriptor (at most 24 bytes, with its optional signature).
+        let next = local_set
+            .range(end..=end.saturating_add(24))
+            .next()
+            .copied();
+        match next {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    followed
+}
+
+/// Where a directory is in the bytes, its start and end, and the number
+/// of the disk (the piece of a split archive) it is on.
+type Directory = (usize, usize, u32);
+
+/// Also where the record says the directory starts, in the archive's own
+/// numbering.
+fn shift(
+    data: &[u8],
+    eocd: usize,
+    budget: &mut Budget,
+) -> Result<Option<(u64, Directory, u64)>, Fail> {
+    let mut probe = |at: usize, signature: &[u8]| -> Result<bool, Fail> {
+        budget.search(signature.len())?;
+        Ok(has(data, at, signature))
+    };
+    let (Some(size), Some(offset)) = (u32_at(data, eocd + 12), u32_at(data, eocd + 16)) else {
+        return Ok(None);
+    };
+    let (mut size, mut offset) = (u64::from(size), u64::from(offset));
+    let mut disk = u32::from(u16_at(data, eocd + 4).unwrap_or(0));
+    let mut end = eocd;
+    if let Some(locator) = eocd.checked_sub(20)
+        && probe(locator, EOCD64_LOCATOR)?
+    {
+        // Right before the locator, where it is unless it carries
+        // extensible data. The offset the locator gives needs no probe:
+        // without data in front it equals this place or leads nowhere the
+        // raw offsets do not already reach.
+        let before = locator.checked_sub(EOCD64_LEN);
+        let mut record = None;
+        if let Some(at) = before
+            && probe(at, EOCD64)?
+        {
+            record = Some(at);
+        }
+        if let Some(record) = record
+            && let (Some(s), Some(o)) = (u64_at(data, record + 40), u64_at(data, record + 48))
+        {
+            (size, offset, end) = (s, o, record);
+            disk = u32_at(data, record + 16).unwrap_or(disk);
+        }
+    }
+    let Some(start) = u64::try_from(end)
+        .ok()
+        .and_then(|end| end.checked_sub(size))
+    else {
+        return Ok(None);
+    };
+    let Ok(begin) = usize::try_from(start) else {
+        return Ok(None);
+    };
+    Ok(start
+        .checked_sub(offset)
+        .map(|shift| (shift, (begin, end, disk), offset)))
+}
+
+/// A central header at `at`: what it says, and where its local header is
+/// in the archive's own numbering.
+fn central(data: &[u8], at: usize) -> Option<(Header, u64, NameBytes<'_>)> {
+    let flags = u16_at(data, at + 8)?;
+    let method = u16_at(data, at + 10)?;
+    let mut compressed = u64::from(u32_at(data, at + 20)?);
+    let mut uncompressed = u64::from(u32_at(data, at + 24)?);
+    let name_len = usize::from(u16_at(data, at + 28)?);
+    let extra_len = usize::from(u16_at(data, at + 30)?);
+    let mut local = u64::from(u32_at(data, at + 42)?);
+    let disk = u32::from(u16_at(data, at + 34)?);
+    let name_at = at.checked_add(CENTRAL_LEN)?;
+    let extra_at = name_at.checked_add(name_len)?;
+    // A header gives its names once its fixed part and its name are in
+    // the bytes: no field after them can take them away (rule 2). An
+    // extra field cut by the end is read as far as it goes.
+    let name = data.get(name_at..extra_at)?;
+    let extra_end = extra_at.saturating_add(extra_len).min(data.len());
+    let extra = data.get(extra_at..extra_end).unwrap_or_default();
+    // Only the saturated fields are there, in this order (APPNOTE 4.5.3).
+    for (_, field) in extra_fields(extra).filter(|(id, _)| *id == EXTRA_ZIP64) {
+        let mut values = field
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c));
+        for value in [&mut uncompressed, &mut compressed, &mut local] {
+            if *value == SATURATED {
+                match values.next() {
+                    Some(v) => *value = v,
+                    None => break,
+                }
+            }
+        }
+    }
+    let header = Header {
+        names: Vec::new(),
+        disk,
+        flags,
+        method,
+        compressed,
+    };
+    Some((header, local, NameBytes { name, extra }))
+}
+
+/// The local header at `at` as an entry: its names, flags, method, and
+/// where its data is. With a descriptor and no size, the data runs to the
+/// next signature the sweep found.
+fn local_entry<'a>(
+    data: &'a [u8],
+    at: usize,
+    signatures: &[usize],
+) -> Option<(Entry, NameBytes<'a>)> {
+    let flags = u16_at(data, at + 6)?;
+    let method = u16_at(data, at + 8)?;
+    let mut compressed = u64::from(u32_at(data, at + 18)?);
+    let mut uncompressed = u64::from(u32_at(data, at + 22)?);
+    let name_len = usize::from(u16_at(data, at + 26)?);
+    let extra_len = usize::from(u16_at(data, at + 28)?);
+    // A header gives its names once its fixed part and its name are in the
+    // bytes: no size, extra field or data after them can take them away
+    // (rule 2). A size that cannot be read makes the entry cut short.
+    let name_at = at.checked_add(LOCAL_LEN)?;
+    let extra_at = name_at.checked_add(name_len)?;
+    let name = data.get(name_at..extra_at)?;
+    let start = extra_at.saturating_add(extra_len).min(data.len());
+    let extra = data.get(extra_at..start).unwrap_or_default();
+    // One value per saturated size, uncompressed first (APPNOTE 4.5.3), as
+    // libarchive reads it; a value that is not there leaves the size
+    // unknown.
+    for (_, field) in extra_fields(extra).filter(|(id, _)| *id == EXTRA_ZIP64) {
+        let mut values = field
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c));
+        for value in [&mut uncompressed, &mut compressed] {
+            if *value == SATURATED {
+                match values.next() {
+                    Some(v) => *value = v,
+                    None => break,
+                }
+            }
+        }
+    }
+    let len = if flags & FLAG_DESCRIPTOR != 0 && compressed == 0 {
+        let next = signatures.partition_point(|&s| s < start);
+        signatures.get(next).copied().unwrap_or(data.len()) - start
+    } else {
+        usize::try_from(compressed).unwrap_or(usize::MAX)
+    };
+    let fits = start.checked_add(len).is_some_and(|end| end <= data.len());
+    // Past the end, the data is what is there.
+    let (data_range, cut) = if fits {
+        (Some((start, len)), false)
+    } else {
+        (Some((start, data.len() - start)), true)
+    };
+    let entry = Entry {
+        names: Vec::new(),
+        listed: false,
+        central: false,
+        cut,
+        encrypted: encrypted(flags, method),
+        method,
+        data: data_range,
+    };
+    Some((entry, NameBytes { name, extra }))
+}
+
+/// Where a header's names are: its name and its extra field.
+struct NameBytes<'a> {
+    name: &'a [u8],
+    extra: &'a [u8],
+}
+
+impl NameBytes<'_> {
+    /// The header's name and its Info-ZIP Unicode path. The bytes read are
+    /// charged as searched before they are, and each name as kept: headers
+    /// may share the same bytes, so no name is free because another header
+    /// already read it.
+    fn names(&self, budget: &mut Budget) -> Result<Vec<String>, Fail> {
+        budget.search(self.name.len() + self.extra.len())?;
+        let mut names = Vec::new();
+        let paths = extra_fields(self.extra)
+            .filter(|(id, _)| *id == EXTRA_UNICODE_PATH)
+            .filter_map(|(_, field)| unicode_path(field));
+        for name in std::iter::once(String::from_utf8_lossy(self.name).into_owned()).chain(paths) {
+            budget.names(name.len())?;
+            names.push(name);
+        }
+        Ok(names)
+    }
+}
+
+/// The name of an Info-ZIP Unicode path field: a version, the CRC of the
+/// header's name, then the name. Any version is read: one more name can
+/// only refuse more.
+fn unicode_path(field: &[u8]) -> Option<String> {
+    field
+        .get(5..)
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+}
+
+/// The extra field's records: (header id, data).
+fn extra_fields(mut extra: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let id = u16_at(extra, 0)?;
+        let len = usize::from(u16_at(extra, 2)?);
+        let field = extra.get(4..4 + len)?;
+        extra = &extra[4 + len..];
+        Some((id, field))
+    })
+}

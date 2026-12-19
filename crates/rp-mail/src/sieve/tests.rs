@@ -10,6 +10,8 @@ use rp_sieve::{Action, Outcome, VacationAction};
 use rp_store::Mailbox;
 use std::sync::Arc;
 
+mod rate_model;
+
 async fn mail() -> (tempfile::TempDir, Mail, Account) {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
@@ -1253,4 +1255,308 @@ async fn filters_file_nothing_into_the_notes_folder() {
     assert_eq!(folder(&mail, &ana, "IA").await.0, 1);
     assert_eq!(folder(&mail, &ana, "News").await.0, 4);
     assert_eq!(news.total, 0);
+}
+
+const PROGRAM: &[u8] = b"From: eva@remote.test\r\nTo: ana@example.org\r\n\
+    Subject: Tool\r\nMessage-ID: <2@remote.test>\r\nMIME-Version: 1.0\r\n\
+    Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+    --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+    --b\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ\r\n--b--\r\n";
+
+/// Lets programs through example.org, or not.
+async fn allow_programs(mail: &Mail, allow: bool) {
+    let revision = mail
+        .attachment_policy("example.org")
+        .await
+        .unwrap()
+        .revision;
+    mail.update_attachment_policy(
+        "example.org",
+        crate::attachments::AttachmentPolicyChange {
+            enabled: true,
+            use_defaults: !allow,
+            extensions: if allow {
+                vec!["pdf".into()]
+            } else {
+                Vec::new()
+            },
+            block_encrypted: false,
+            expected_revision: revision,
+            save_id: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// docs/attachments.md rule 6: an automatic reply is checked under the
+/// policy of the address it is sent from, though its envelope sender is
+/// null; refused, it is not sent, and the trace says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mime_vacation_reply_is_checked_under_its_from_address() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require \"vacation\";\r\n\
+         vacation :mime text:\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\
+         \r\n\
+         --b\r\n\
+         Content-Type: application/octet-stream; name=\"run.exe\"\r\n\
+         \r\n\
+         MZ\r\n\
+         --b--\r\n\
+         .\r\n;\r\n",
+    )
+    .await;
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    let reply = outcome.trace.autoreply.clone().unwrap();
+    assert!(!reply.sent, "{reply:?}");
+    assert_eq!(reply.reason, Some("attachment"));
+    assert!(outcome.queue_ids.is_empty());
+    // The message itself is kept.
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    // ana's domain lets programs through: the same reply goes.
+    allow_programs(&mail, true).await;
+    let other = b"From: luis@remote.test\r\nTo: ana@example.org\r\n\
+        Subject: Hola\r\nMessage-ID: <3@remote.test>\r\n\r\nx\r\n";
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(other, "luis@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(outcome.trace.autoreply.unwrap().sent);
+    let queued = mail
+        .queued_message(&outcome.queue_ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.mail_from, "");
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("name=\"run.exe\""), "{raw}");
+}
+
+/// docs/attachments.md rule 6: a redirect's copy is checked under the
+/// policy of the address that received the message; refused, the message
+/// is kept instead, with a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_checked_under_the_receiving_address() {
+    let (_dir, mail, ana) = mail().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let outcome = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.trace.redirected.is_none());
+    assert!(outcome.queue_ids.is_empty());
+    assert!(
+        outcome.trace.notes.contains(&"redirect_attachment"),
+        "{:?}",
+        outcome.trace.notes
+    );
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+    // A refused copy costs nothing of the rate: the next redirect goes.
+    allow_programs(&mail, true).await;
+    let outcome = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    let (to, id) = outcome.trace.redirected.clone().unwrap();
+    assert_eq!(to, ["bo@else.test"]);
+    let queued = mail.queued_message(&id).await.unwrap().unwrap();
+    let raw = String::from_utf8(mail.queued_message_raw(&queued).await.unwrap()).unwrap();
+    assert!(raw.contains("name=\"run.exe\""), "{raw}");
+}
+
+/// A mail with a sending rate of one, and its store.
+async fn mail_with_rate_of_one() -> (
+    tempfile::TempDir,
+    Mail,
+    Account,
+    Arc<rp_store_postgres::PostgresStore>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(rp_store_postgres::testing::store().await);
+    let blobs = FsBlobStore::new(dir.path().join("blobs"));
+    let policy = crate::OutboundPolicy {
+        limiter: Arc::new(crate::MemoryRateLimiter::new(
+            1,
+            std::time::Duration::from_secs(3600),
+        )),
+        ..crate::OutboundPolicy::default()
+    };
+    let mail = Mail::new(store.clone(), Arc::new(blobs)).with_outbound_policy(policy);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    (dir, mail, ana, store)
+}
+
+/// Redirects take from the account's sending rate: past it, the message
+/// is kept with a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_rate_limited() {
+    let (_dir, mail, ana, _store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(first.trace.redirected.is_some());
+    let second = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(second.trace.redirected.is_none());
+    assert!(
+        second.trace.notes.contains(&"redirect_limit"),
+        "{:?}",
+        second.trace.notes
+    );
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 1);
+}
+
+/// A redirect whose delivery fails once its write was sent keeps what it
+/// took from the rate: the write may have committed (RateCharge rule 2).
+/// Tried again, the redirect is past the rate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_keeps_its_rate_when_the_delivery_fails() {
+    let (_dir, mail, ana, store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    store
+        .execute_sql(
+            "CREATE FUNCTION refuse_queue() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$; \
+             CREATE TRIGGER refuse_queue BEFORE INSERT ON queue_message \
+             FOR EACH ROW EXECUTE FUNCTION refuse_queue();",
+        )
+        .await;
+    assert!(
+        mail.deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+            .await
+            .is_err()
+    );
+    store
+        .execute_sql("DROP TRIGGER refuse_queue ON queue_message")
+        .await;
+    let again = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(again.trace.redirected.is_none());
+    assert!(
+        again.trace.notes.contains(&"redirect_limit"),
+        "{:?}",
+        again.trace.notes
+    );
+}
+
+/// A redirect the transaction did not write (the daily limit) gives back
+/// what it took from the rate (RateCharge rule 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_past_the_daily_limit_gives_its_rate_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = rp_store_postgres::testing::store().await;
+    let limiter = Arc::new(crate::MemoryRateLimiter::new(
+        2,
+        std::time::Duration::from_secs(3600),
+    ));
+    let policy = crate::OutboundPolicy {
+        limiter: limiter.clone(),
+        ..crate::OutboundPolicy::default()
+    };
+    let mail = Mail::new(
+        Arc::new(store),
+        Arc::new(FsBlobStore::new(dir.path().join("b"))),
+    )
+    .with_outbound_policy(policy);
+    let org = mail.create_org("o").await.unwrap();
+    mail.add_domain(org, "example.org").await.unwrap();
+    let ana = mail
+        .create_user(
+            org,
+            "ana@example.org",
+            "Ana",
+            rp_core::AccountId::generate().to_string(),
+        )
+        .await
+        .unwrap();
+    mail.update_sieve_settings(SieveSettingsChange {
+        max_redirects_per_day: Some(1),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    for expected in [None, Some("redirect_daily_limit")] {
+        let outcome = mail
+            .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.trace.redirected.is_none(), expected.is_some());
+        if let Some(note) = expected {
+            assert!(
+                outcome.trace.notes.contains(&note),
+                "{:?}",
+                outcome.trace.notes
+            );
+        }
+    }
+    // One send of the two is left: the second redirect gave its back.
+    use crate::RateLimiter;
+    assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
+/// docs/sieve.md: a redirect's copy is checked before the rate is taken.
+/// A refused copy is noted `redirect_attachment` even past the rate, and
+/// costs nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_redirect_is_checked_before_the_rate() {
+    let (_dir, mail, ana, _store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    // Refused with the rate free: it stays free.
+    let refused = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        refused.trace.notes.contains(&"redirect_attachment"),
+        "{:?}",
+        refused.trace.notes
+    );
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(first.trace.redirected.is_some(), "{:?}", first.trace.notes);
+    // Refused past the rate: still noted as refused.
+    let refused = mail
+        .deliver_inbound(
+            &ana,
+            &inbound(PROGRAM, "eva@remote.test", "ana@example.org"),
+        )
+        .await
+        .unwrap();
+    assert!(refused.trace.redirected.is_none());
+    assert_eq!(refused.trace.notes, ["redirect_attachment"]);
 }

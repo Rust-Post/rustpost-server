@@ -33,6 +33,7 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-mail = { workspace = true, features = ["test-support"] }
 http-body-util.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true

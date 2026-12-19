@@ -19,5 +19,8 @@ uuid.workspace = true
 # `testing`: disposable stores for the tests of other crates.
 test-support = []
 
+[dev-dependencies]
+rp-mime.workspace = true
+
 [lints]
 workspace = true

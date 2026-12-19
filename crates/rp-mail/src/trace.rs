@@ -176,6 +176,10 @@ pub enum InboundOutcome {
     /// Refused after DATA. `reason` is `spam`, `dmarc`, `blocked`,
     /// `dnsbl`, or `sieve` when every recipient's filter refused it.
     Rejected { reason: &'static str, reply: String },
+    /// Put off after DATA with `reply` (a 4xx) before anything was stored,
+    /// because of `cause` (`attachment_check_failed`: the attachment check
+    /// itself failed, such as a policy that could not be read).
+    Deferred { cause: &'static str, reply: String },
 }
 
 /// An inbound message, complete.
@@ -488,6 +492,24 @@ impl Mail {
                     });
                 }
                 TRACE_REJECTED
+            }
+            InboundOutcome::Deferred { cause, reply } => {
+                let reply = cut(reply, MAX_REPLY);
+                for rcpt in &addresses {
+                    events.push(event(
+                        at,
+                        "deferred",
+                        rcpt,
+                        json!({ "reply": reply, "cause": cause }),
+                    ));
+                    recipients.push(TraceRcpt {
+                        rcpt: rcpt.clone(),
+                        status: TRACE_DEFERRED.into(),
+                        reply: Some(reply.clone()),
+                        next_attempt_at: None,
+                    });
+                }
+                TRACE_DEFERRED
             }
             InboundOutcome::Stored {
                 junk,

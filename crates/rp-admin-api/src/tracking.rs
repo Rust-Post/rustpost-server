@@ -322,7 +322,10 @@ pub struct TraceEvent {
     pub mailbox: Option<String>,
     /// `rcpt` or `data`.
     pub stage: Option<String>,
-    /// `unknown_recipient`, `relay_denied`, `dnsbl`, `spam` or `dmarc`.
+    /// `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage
+    /// `rcpt`); `attachment` (a blocked type, a password-protected archive,
+    /// or a message that could not be checked), `spam`, `dmarc`, `dnsbl`,
+    /// `blocked` or `sieve` (stage `data`).
     pub reason: Option<String>,
     pub reply: Option<String>,
     pub account: Option<String>,
