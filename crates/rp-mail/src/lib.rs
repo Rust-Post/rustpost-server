@@ -178,7 +178,16 @@ pub struct Mail {
     /// rate back).
     #[cfg(test)]
     dispatch_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Awaited before an outbound message is signed and checked (tests:
+    /// the time before the scan, where a drop gives the rate back).
+    #[cfg(test)]
+    prepare_hook: Option<PrepareHook>,
 }
+
+/// See `Mail::prepare_hook`.
+#[cfg(test)]
+pub(crate) type PrepareHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 impl Mail {
     /// With a bus that reaches sessions in this process only.
@@ -203,7 +212,16 @@ impl Mail {
             scan_hook: None,
             #[cfg(test)]
             dispatch_hook: None,
+            #[cfg(test)]
+            prepare_hook: None,
         }
+    }
+
+    /// See `prepare_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_prepare_hook(mut self, hook: PrepareHook) -> Self {
+        self.prepare_hook = Some(hook);
+        self
     }
 
     /// See `dispatch_hook`.

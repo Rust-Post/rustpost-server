@@ -211,6 +211,11 @@ impl Mail {
             Some(cost) if draft.refusal_counts => Some(take(cost)?),
             _ => None,
         };
+        // Tests: time taken before the scan (signing, reading the policy).
+        #[cfg(test)]
+        if let Some(hook) = &self.prepare_hook {
+            hook().await;
+        }
         let raw = Arc::new(self.sign_outbound(draft.bytes, draft.mail_from).await?);
         let policy = match draft.policy {
             PolicyOf::Notice => Policy::builtin(),

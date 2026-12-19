@@ -88,6 +88,8 @@ struct Step {
     /// The script also answers with an automatic reply, queued after the
     /// redirect is built.
     reply: bool,
+    /// Time taken before the scan (signing, reading the policy).
+    prepare_ms: u8,
     scan_ms: u8,
     fail_put: u8,
     /// The account's rate is already used up.
@@ -153,6 +155,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             scanning.store(false, Ordering::SeqCst);
         })
     };
+    let prepare_ms = Arc::new(AtomicU8::new(0));
     let observer_ms = Arc::new(AtomicU8::new(0));
     let limiter = Arc::new(crate::MemoryRateLimiter::new(1, Duration::from_secs(3600)));
     let policy = crate::OutboundPolicy {
@@ -163,6 +166,13 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         .with_outbound_policy(policy)
         .with_submit_observer(Arc::new(SlowObserver(observer_ms.clone())))
         .with_scan_hook(hook)
+        .with_prepare_hook({
+            let prepare_ms = prepare_ms.clone();
+            Arc::new(move || {
+                let ms = prepare_ms.load(Ordering::SeqCst);
+                Box::pin(tokio::time::sleep(Duration::from_millis(u64::from(ms))))
+            })
+        })
         .with_dispatch_hook({
             let dispatched = dispatched.clone();
             Arc::new(move || dispatched.store(true, Ordering::SeqCst))
@@ -192,6 +202,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         let s = Step {
             redirect: rng.below(2) == 0,
             reply: rng.below(2) == 0,
+            prepare_ms: [0, 30, 60][rng.below(3) as usize],
             scan_ms: [0, 30, 60][rng.below(3) as usize],
             fail_put: if rng.below(3) == 0 {
                 1 + rng.below(3) as u8
@@ -241,6 +252,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         scanned.store(false, Ordering::SeqCst);
         dispatched.store(false, Ordering::SeqCst);
         scan_ms.store(s.scan_ms, Ordering::SeqCst);
+        prepare_ms.store(s.prepare_ms, Ordering::SeqCst);
         if s.spent {
             assert!(limiter.try_acquire(&account.id.to_string(), 1));
         }

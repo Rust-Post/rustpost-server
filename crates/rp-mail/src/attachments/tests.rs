@@ -542,6 +542,21 @@ async fn a_policy_that_cannot_be_read_does_not_let_a_submission_through() {
     assert!(mail.submissions(ana.id).await.unwrap().is_empty());
 }
 
+/// A failure before the scan (the policy cannot be read) gives the rate
+/// back: the work the charge pays for never started (RateCharge rule 1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_before_the_scan_gives_the_rate_back() {
+    let (_dir, mail, ana, store, limiter) = rate_of_one(None).await;
+    store.break_attachment_policies().await;
+    let raw = Arc::new(with_attachment("factura.pdf", b"%PDF"));
+    assert!(matches!(
+        mail.submit(&ana, to_eva(), raw).await,
+        Err(MailError::NotQueued(_))
+    ));
+    use crate::RateLimiter;
+    assert!(limiter.try_acquire(&ana.id.to_string(), 1));
+}
+
 /// Rule 12: the bytes checked are those queued. A bare CR before a
 /// delimiter is a line end once the message is normalised for sending,
 /// so the part after it is in the message that leaves.
