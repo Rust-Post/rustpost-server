@@ -175,7 +175,10 @@ as one.
    MiB of a file, after a self-extractor's code, as their extractors do.
    A 7z usually keeps its coders in a packed header (`-mhc`, the default):
    that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
-   header itself is encrypted (`-mhe`), its own coders say so.
+   header itself is encrypted (`-mhe`), its own coders say so. A header is
+   read as 7-Zip reads it: the pack info, the unpack info and the
+   substreams info once each and in that order; a section given again or
+   out of order is no header 7-Zip opens, and the archive is unreadable.
 4. The scan fails closed. When a policy could refuse something (its list
    is not empty, or it has `blockEncrypted`), a message the scan cannot
    finish is refused as "could not be checked": the MIME parser stopped at
@@ -424,11 +427,18 @@ LZMA tables, empty ZIP names sharing their bytes, overlapping ZIP names,
 encoded
 words without a close, tens of thousands of name parameters, folds and
 bare CRs, ambiguous quoted-printable, non-canonical base64, many parts, a
-body without its boundary, nested ZIPs, deflate bombs) and bounds the
-work the scan counts (bytes read, compared, searched or written, tables
-set up) and the memory it holds (names, decoded readings, extracted
-entries) by a constant times the message's size plus what these limits
-allow. Work that no limit charges, or that grows faster than the
+body without its boundary, nested ZIPs, deflate bombs, 7z headers of
+many folders, of folders of many coders or of unpack info given again
+and again, many header fields, many empty parts) and bounds the work the
+scan counts (bytes read, compared, searched or written, tables set up)
+and the memory it holds (names, decoded readings, extracted entries, the
+parse of each message) by a constant times the message's size plus what
+these limits allow. Because that is the scan's own count, the same test
+checks the count: each message is scanned in a process of its own, and
+the peak resident memory the operating system reports for it, past that
+of a process that only reads the message, must be at most twice what
+the scan counted plus 4 MiB. Memory the scan keeps and does not count
+fails it. Work that no limit charges, or that grows faster than the
 message, fails the test instead of costing time. No clock is read, so
 the test sees only the work the scan reports: a pass that reports
 nothing is invisible to it. As a backstop for those, a release build
