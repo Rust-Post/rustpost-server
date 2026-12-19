@@ -129,11 +129,14 @@ in the session and the account.
   `scope` `"account"`, `name` the account login, `types` `["Email"]`,
   `used`, `hardLimit`; no `warnLimit`, `softLimit` or `description`.
   Returned only when the request uses `urn:ietf:params:jmap:mail` too.
-- State: `"<email state>-<limit or n>"`. `Quota/changes` compares the
+- State: `"<email state>-<limit or n>"`, `n` whenever the request sees no
+  object (unlimited, or no mail in `using`). The email state is read
+  before the quota, so a state is never newer than the data given with
+  it. `Quota/changes` compares the
   limit part to report the object created, destroyed or updated
   (`updatedProperties` `["used"]` when only the email state moved, `null`
-  when the limit changed); an unreadable state is
-  `cannotCalculateChanges`.
+  when the limit changed); an unreadable state, or one ahead of the
+  account's email state, is `cannotCalculateChanges`.
 - `Quota/query` filters `name`, `scope`, `resourceType`, `type`; sorts by
   `name` and `used`. `Quota/queryChanges` answers
   `cannotCalculateChanges`.

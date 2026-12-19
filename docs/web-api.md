@@ -333,6 +333,39 @@ script and vacation properties need `https://rustpost.org/ns/jmap/sieve`.
 Script content is uploaded and downloaded as a blob: ids `F<n>` (script),
 `H<n>-<modseq>` (its content), `R<n>` (run), `singleton` (out of office).
 
+## Mail quota
+
+JMAP for Quotas (RFC 9425), as [docs/quota.md](quota.md) section 4
+specifies. The session announces `urn:ietf:params:jmap:quota` with an
+empty object, in `capabilities` and in the account's
+`accountCapabilities`; `Quota/*` needs it in `using`.
+
+- An account with a limit has one `Quota`: `id` `"mail"`, `resourceType`
+  `"octets"`, `scope` `"account"`, `name` the account's login, `types`
+  `["Email"]`, `used` and `hardLimit` in octets. An unlimited account has
+  none. A request that does not also use `urn:ietf:params:jmap:mail` sees
+  none either (the only type is `Email`).
+- **`Quota/get`**: RFC 8620 §5.1 (`ids: null` is all, unknown ids are
+  `notFound`, `properties`). `warnLimit`, `softLimit` and `description` are
+  never set.
+- **`Quota/changes`**: the object `created` when a limit is set,
+  `destroyed` when it is removed, `updated` otherwise, with
+  `updatedProperties` `["used"]` when only usage may have moved and `null`
+  when the limit did. A state the server did not hand out is
+  `cannotCalculateChanges`. After fetching the whole object again, use the
+  `state` that `Quota/get` returned with it; after fetching only `used`,
+  keep `newState`.
+- **`Quota/query`**: filters `name` (contains, case-insensitive), `scope`,
+  `resourceType` and `type`, with `AND`/`OR`/`NOT`; sorts by `name` and
+  `used`; `position`, `anchor`, `anchorOffset`, `limit`, `calculateTotal`.
+  `canCalculateChanges` is false and **`Quota/queryChanges`** answers
+  `cannotCalculateChanges`.
+- **`Email/set` `create`** and **`Email/import`**: an email that does not
+  fit in the quota gets the SetError `overQuota` in `notCreated`; the other
+  emails of the call are created or refused on their own.
+- There is no JMAP push yet: the webmail polls `Quota/get` (or its `state`)
+  as it does mail.
+
 ## Connected apps (AI access)
 
 Assistants reach a mailbox over the Model Context Protocol, signed in with
