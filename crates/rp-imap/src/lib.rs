@@ -5,6 +5,7 @@ mod condstore;
 mod fetch;
 mod logging;
 mod organize;
+mod quota;
 mod search;
 
 use anyhow::Context;
@@ -449,6 +450,10 @@ impl Session {
             "MOVE",
             "NAMESPACE",
             "QRESYNC",
+            // RFC 9208: one resource, STORAGE, and no QUOTASET (limits are
+            // an administrator's; docs/quota.md 4).
+            "QUOTA",
+            "QUOTA=RES-STORAGE",
             "SEARCHRES",
             "SPECIAL-USE",
             "STATUS=SIZE",
@@ -696,7 +701,11 @@ impl Session {
                 | Command::Fetch { .. }
                 | Command::Store { .. }
                 | Command::Search { .. }
-                | Command::Enable { .. },
+                | Command::Enable { .. }
+                // RFC 9208 8: no quota is told before authentication.
+                | Command::GetQuota { .. }
+                | Command::GetQuotaRoot { .. }
+                | Command::SetQuota { .. },
             ) => {
                 self.line(&format!("{tag} NO authenticate first")).await?;
                 return Ok(Flow::Continue);
@@ -837,6 +846,9 @@ impl Session {
             Command::Rename { from, to } => self.rename(tag, from, to).await?,
             Command::Idle => self.idle(tag).await?,
             Command::Enable { capabilities } => self.enable(tag, capabilities).await?,
+            Command::GetQuota { root } => self.get_quota(tag, root).await?,
+            Command::GetQuotaRoot { mailbox } => self.get_quota_root(tag, mailbox).await?,
+            Command::SetQuota { .. } => self.set_quota(tag).await?,
             Command::Unsupported => {
                 self.line(&format!("{tag} NO command not supported yet"))
                     .await?;
@@ -1438,8 +1450,9 @@ impl Session {
         if items.contains(&StatusItem::HighestModSeq) {
             self.enable_condstore().await?;
         }
-        // RECENT, DELETED and SIZE are counted together with the other
-        // counters, so the answer describes one state of the mailbox.
+        // RECENT, DELETED, SIZE and DELETED-STORAGE are counted together
+        // with the other counters, so the answer describes one state of
+        // the mailbox.
         let wanted = counts_wanted(&items);
         let (current, counts) = if wanted.any() {
             match self
@@ -1738,6 +1751,7 @@ pub(crate) fn counts_wanted(items: &[StatusItem]) -> CountsWanted {
         recent: items.contains(&StatusItem::Recent),
         deleted: items.contains(&StatusItem::Deleted),
         size: items.contains(&StatusItem::Size),
+        deleted_storage: items.contains(&StatusItem::DeletedStorage),
     }
 }
 
@@ -1758,6 +1772,7 @@ pub(crate) fn status_line(
             StatusItem::Recent => format!("RECENT {}", counts.recent),
             StatusItem::Deleted => format!("DELETED {}", counts.deleted),
             StatusItem::Size => format!("SIZE {}", counts.size),
+            StatusItem::DeletedStorage => format!("DELETED-STORAGE {}", counts.deleted_storage),
             StatusItem::UidNext => format!("UIDNEXT {}", mailbox.uid_next),
             StatusItem::UidValidity => format!("UIDVALIDITY {}", mailbox.uidvalidity),
             StatusItem::Unseen => format!("UNSEEN {}", mailbox.unseen),

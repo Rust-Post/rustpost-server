@@ -181,6 +181,7 @@ impl Cursor<'_> {
                 "HIGHESTMODSEQ" => StatusItem::HighestModSeq,
                 "DELETED" => StatusItem::Deleted,
                 "SIZE" => StatusItem::Size,
+                "DELETED-STORAGE" => StatusItem::DeletedStorage,
                 _ => return None,
             };
             if !items.contains(&item) {

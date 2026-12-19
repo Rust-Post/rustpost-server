@@ -157,11 +157,12 @@ pub struct CountsWanted {
     pub recent: bool,
     pub deleted: bool,
     pub size: bool,
+    pub deleted_storage: bool,
 }
 
 impl CountsWanted {
     pub fn any(&self) -> bool {
-        self.recent || self.deleted || self.size
+        self.recent || self.deleted || self.size || self.deleted_storage
     }
 }
 
@@ -175,6 +176,10 @@ pub struct MailboxCounts {
     /// The sum of the messages' sizes in octets, each as `MessageRow::size`
     /// gives it (IMAP's STATUS SIZE, RFC 8438).
     pub size: u64,
+    /// The sum of the sizes of the messages with `\Deleted` in this
+    /// mailbox, as `size` counts them (IMAP's STATUS DELETED-STORAGE, RFC
+    /// 9208 5.1; docs/quota.md 4).
+    pub deleted_storage: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
