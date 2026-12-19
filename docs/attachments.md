@@ -562,3 +562,21 @@ the capability has none and `p` is `x`, so the session is fetched again
 once they can be. That read is one query (the account's addresses by
 their index, each domain's policy by its key), made for each session and
 for each API response's `sessionState`.
+
+## 8. With the quota
+
+Both checks run on every path where both apply (docs/quota.md); neither
+returns before the other is asked where the other could refuse, and a
+refusal of either writes nothing. When both would refuse, the refusal
+the sender cannot cure by waiting wins: a blocked attachment is
+permanent, a full mailbox is temporary.
+
+| Path | Order | Codes |
+|---|---|---|
+| Inbound SMTP, RCPT | The quota first (`452 4.2.2`), then the recipient's policy is recorded for the transaction (`452 4.5.3` when it differs): a recipient refused for room must not set the policy the others share | `452 4.2.2`, `452 4.5.3` |
+| Inbound SMTP, end of DATA | The attachment check of every recipient's policy (`550 5.7.1`), then the filters (`550 5.7.1` when all refuse), then room (`452 4.2.2` when no recipient that would store it has room) | the first that applies |
+| Queue, local recipient | Who the recipient is (`5.1.1`), its address's policy (`5.7.1`, permanent, the DSN tells the sender), then the delivery, which waits for room (`4.2.2`, rule 5 of docs/quota.md). Two addresses of one account share the delivery's outcome, each after its own policy | `5.1.1`, `5.7.1`, `4.2.2` |
+| Submission (SMTP 587/465, JMAP, MCP) | Only the attachment check: a submission stores nothing of its own. Over JMAP the draft must exist first: an `Email/set` create that does not fit is `overQuota`, and a send that names it never reaches the check; a send of a draft that exists is `forbiddenToSend` when refused | `554 5.7.1`, `forbiddenToSend`, `overQuota` |
+| Filters (redirects, replies, notices) | The copy's check before its rate (rule 6). Local mail meets the quota before anything is built (no rate taken), then in the delivery's transaction; a transaction refused for room wrote nothing, and the redirect's rate goes back (`RateCharge` rule 3). Inbound SMTP mail is exempt from the quota (docs/quota.md rule 6) | as the delivery |
+| Notes (MCP `write_note`) | The quota only: notes are the user's own writing, not mail | the tool error `mailbox full` |
+

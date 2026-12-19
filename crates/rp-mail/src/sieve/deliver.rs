@@ -208,6 +208,22 @@ impl Mail {
             }
         }
         let needs_blob = !groups.is_empty() || plan.redirect_fallback.is_some();
+        // Before the bytes are written and the redirect limiter is asked:
+        // local mail that cannot fit waits, and leaves nothing behind. The
+        // store checks again in the delivery's transaction, and only its
+        // answer counts (docs/quota.md 1, rules 3 and 5).
+        // Only filings: a redirect fallback is stored only when the daily
+        // cap stops the redirect, and the store checks it then.
+        if !groups.is_empty()
+            && inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
+            && !self
+                .store
+                .quota(account.id)
+                .await?
+                .fits(inbound.raw.len() as u64)
+        {
+            return Err(rp_store::StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        }
         let (blob_hash, meta) = if needs_blob {
             let meta = rp_mime::encode_meta(&rp_mime::parse(&inbound.raw));
             (
@@ -262,6 +278,7 @@ impl Mail {
                 imip,
                 crypto_inbox: crypto && autocrypt_field,
                 autocrypt_from: if crypto { autocrypt_from.clone() } else { None },
+                quota: inbound.source.quota_check(),
             };
         let emails: Vec<NewEmail> = groups
             .iter()
@@ -412,11 +429,24 @@ impl Mail {
         if let Some(q) = redirect.as_mut() {
             q.outgoing.sending();
         }
-        let written = self
-            .sieve_store()
-            .deliver_planned(delivery)
-            .await
-            .map_err(store_error)?;
+        let written = match self.sieve_store().deliver_planned(delivery).await {
+            Ok(written) => written,
+            Err(error) => {
+                // A refusal (a full mailbox, docs/quota.md 1, rule 3) is the
+                // store's answer that the transaction wrote nothing: the
+                // redirect's rate goes back (RateCharge rule 3). Any other
+                // error may come after a commit: the rate stays taken.
+                let refused = matches!(
+                    error,
+                    rp_store::sieve::SieveStoreError::Refused(_)
+                        | rp_store::sieve::SieveStoreError::Store(rp_store::StoreError::Refused(_))
+                );
+                if refused && let Some(q) = redirect {
+                    q.outgoing.not_written();
+                }
+                return Err(store_error(error));
+            }
+        };
         self.changed(account.id);
 
         let mut queue_ids = Vec::new();
@@ -623,6 +653,8 @@ impl Mail {
                 imip: false,
                 crypto_inbox: false,
                 autocrypt_from: None,
+                // The server's own notice (docs/quota.md 1, rule 6).
+                quota: rp_store::QuotaCheck::Exempt,
             };
             lift(
                 self.sieve_store()

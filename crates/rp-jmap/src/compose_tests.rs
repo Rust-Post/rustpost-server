@@ -1340,3 +1340,71 @@ async fn the_attachment_capability_and_state_come_from_one_read() {
         assert_eq!(list, &json!([expected]), "revision {revision}");
     }
 }
+
+/// Blocked attachments and the quota together (docs/attachments.md 7,
+/// docs/quota.md 3 and 4): the session announces both; a draft that fits
+/// with a blocked attachment is created, and its send is
+/// `forbiddenToSend`; a draft that does not fit is `overQuota`, so a send
+/// that names it never reaches the attachment check, and nothing is queued
+/// either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_attachment_and_a_full_mailbox_each_have_their_set_error() {
+    let env = Env::new().await;
+    let s = session(&env.mail, &env.ana).await;
+    let id = env.id();
+    for capability in [RUSTPOST_ATTACHMENTS, QUOTA] {
+        assert_eq!(s["capabilities"][capability], json!({}), "{capability}");
+        assert_eq!(s["primaryAccounts"][capability], json!(id), "{capability}");
+        assert!(s["accounts"][&id]["accountCapabilities"][capability].is_object());
+    }
+    let identity = env.identity().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let blob = env.upload(b"MZ", "application/octet-stream").await["blobId"].clone();
+    let email = |subject: &str| {
+        json!({
+            "mailboxIds": { &drafts: true },
+            "from": [address(None, "ana@example.org")],
+            "to": [address(None, "eva@example.org")],
+            "subject": subject,
+            "attachments": [{ "blobId": blob, "name": "run.exe" }],
+        })
+    };
+    let send = |create: &str| {
+        json!({ "accountId": env.id(),
+            "create": { "s": { "identityId": identity, "emailId": format!("#{create}") } } })
+    };
+    // It fits: created, then refused for its attachment.
+    let r = env
+        .calls(json!([
+            ["Email/set", { "accountId": env.id(), "create": { "d": email("fits") } }, "0"],
+            ["EmailSubmission/set", send("d"), "1"],
+        ]))
+        .await;
+    assert!(r[0][1]["created"]["d"]["id"].is_string(), "{r:?}");
+    assert_eq!(
+        r[1][1]["notCreated"]["s"]["type"], "forbiddenToSend",
+        "{r:?}"
+    );
+    // No room: the draft is overQuota, and its send is not checked.
+    let used = env.mail.quota(env.ana.id).await.unwrap().used;
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(Some(used)),
+        ..Default::default()
+    };
+    env.mail
+        .update_user(None, env.ana.id, update)
+        .await
+        .unwrap();
+    let r = env
+        .calls(json!([
+            ["Email/set", { "accountId": env.id(), "create": { "d": email("full") } }, "0"],
+            ["EmailSubmission/set", send("d"), "1"],
+        ]))
+        .await;
+    assert_eq!(r[0][1]["notCreated"]["d"]["type"], "overQuota", "{r:?}");
+    assert_ne!(
+        r[1][1]["notCreated"]["s"]["type"], "forbiddenToSend",
+        "{r:?}"
+    );
+    assert!(env.mail.submissions(env.ana.id).await.unwrap().is_empty());
+}

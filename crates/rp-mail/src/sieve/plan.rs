@@ -44,6 +44,18 @@ pub enum InboundSource {
     Dsn,
 }
 
+impl InboundSource {
+    /// How the quota meets this delivery (docs/quota.md 3). Inbound SMTP
+    /// was accepted at RCPT and a DSN cannot wait, so both may pass the
+    /// limit; local mail waits in the queue for room.
+    pub fn quota_check(self) -> rp_store::QuotaCheck {
+        match self {
+            Self::Local => rp_store::QuotaCheck::Enforce,
+            Self::Smtp | Self::Dsn => rp_store::QuotaCheck::Exempt,
+        }
+    }
+}
+
 /// The spam filter's verdict, as filters see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpamVerdict {

@@ -50,6 +50,10 @@ What works today:
   `rustpost blobs migrate` moves the bodies from one to the other
   ([docs/storage.md](docs/storage.md))
 - A message is acknowledged only after it is durable
+- Mail quotas per user: mail a user stores past the limit is refused, mail
+  arriving from outside waits (`452 4.2.2`) and is never lost, and clients
+  see the usage over IMAP QUOTA (RFC 9208) and JMAP Quotas (RFC 9425)
+  ([docs/quota.md](docs/quota.md))
 - A message trace for administrators: what happened to every message that
   came in or went out, searchable from the admin console, and the server's
   recent log lines

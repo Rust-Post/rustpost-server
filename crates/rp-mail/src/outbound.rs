@@ -70,8 +70,10 @@ pub(crate) struct Draft<'a> {
 ///    written ([`RateCharge::not_written`]): a failure known to come
 ///    before the write (a scan that failed, a blob that cannot be stored,
 ///    a blob store that names the bytes otherwise than the proof), or the
-///    store saying it did not write the row. An error of the write itself
-///    keeps it: the write may have committed. (A proof made under another
+///    store saying it did not write the row: a redirect's delivery past
+///    its daily limit, or one the store refused (a full mailbox,
+///    docs/quota.md 1, rule 3: the refusal rolls the transaction back).
+///    Any other error of the write keeps it: the write may have committed. (A proof made under another
 ///    policy than the kind's can only come from a bug in this module: it
 ///    fails the same way.)
 /// 4. A charge exists only once taken: when the rate refuses, nothing is

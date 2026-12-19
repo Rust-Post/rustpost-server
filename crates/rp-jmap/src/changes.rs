@@ -49,7 +49,7 @@ fn since_state(ctx: &Ctx<'_>, args: &Args) -> Result<Seq, MethodError> {
     }
 }
 
-fn max_changes(args: &Args) -> Result<usize, MethodError> {
+pub(crate) fn max_changes(args: &Args) -> Result<usize, MethodError> {
     match args.get("maxChanges") {
         None | Some(Value::Null) => Ok(MAX_CHANGES),
         Some(Value::Number(n)) => match n.as_u64() {

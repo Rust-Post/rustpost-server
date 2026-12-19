@@ -518,7 +518,8 @@ pub(crate) fn names_in_mode(mut command: Command, utf8: bool) -> Command {
         | Command::Copy { mailbox, .. }
         | Command::Move { mailbox, .. }
         | Command::Create { mailbox }
-        | Command::Delete { mailbox } => decode(mailbox),
+        | Command::Delete { mailbox }
+        | Command::GetQuotaRoot { mailbox } => decode(mailbox),
         Command::Rename { from, to } => {
             decode(from);
             decode(to);
@@ -548,6 +549,9 @@ pub(crate) fn names_in_mode(mut command: Command, utf8: bool) -> Command {
         | Command::Namespace
         | Command::Idle
         | Command::Enable { .. }
+        // A quota root's name is not a mailbox name (RFC 9208 4.1.1).
+        | Command::GetQuota { .. }
+        | Command::SetQuota { .. }
         | Command::Unsupported => {}
     }
     command
@@ -765,9 +769,8 @@ fn status_items(names: &[StatusDataItemName]) -> Option<Vec<StatusItem>> {
             StatusDataItemName::HighestModSeq => StatusItem::HighestModSeq,
             StatusDataItemName::Deleted => StatusItem::Deleted,
             StatusDataItemName::Size => StatusItem::Size,
-            // RFC 9208's DELETED-STORAGE comes with QUOTA, which is not
-            // announced.
-            StatusDataItemName::DeletedStorage => return None,
+            // RFC 9208 5.1, announced with QUOTA=RES-STORAGE.
+            StatusDataItemName::DeletedStorage => StatusItem::DeletedStorage,
         };
         if !items.contains(&item) {
             items.push(item);
@@ -989,6 +992,17 @@ pub(crate) fn convert(body: CommandBody<'_>) -> Option<Command> {
                 .as_ref()
                 .iter()
                 .map(|capability| capability.to_string().to_ascii_uppercase())
+                .collect(),
+        },
+        CommandBody::GetQuota { root } => Command::GetQuota { root: text(&root)? },
+        CommandBody::GetQuotaRoot { mailbox: name } => Command::GetQuotaRoot {
+            mailbox: mailbox(&name)?,
+        },
+        CommandBody::SetQuota { root, quotas } => Command::SetQuota {
+            root: text(&root)?,
+            limits: quotas
+                .iter()
+                .map(|quota| (quota.resource.to_string(), quota.limit))
                 .collect(),
         },
         _ => Command::Unsupported,
@@ -2522,6 +2536,12 @@ pub(crate) mod tests {
             options(|o| o.return_status = Some(vec![StatusItem::Size, StatusItem::Deleted]))
         );
         assert_eq!(
+            list("a LIST \"\" % RETURN (STATUS (Deleted-Storage DELETED))\r\n").2,
+            options(|o| {
+                o.return_status = Some(vec![StatusItem::DeletedStorage, StatusItem::Deleted])
+            })
+        );
+        assert_eq!(
             list("a LIST \"\" % RETURN (STATUS (MESSAGES unseen MESSAGES) CHILDREN)\r\n").2,
             options(|o| {
                 o.return_children = true;
@@ -2548,9 +2568,13 @@ pub(crate) mod tests {
             status("a STATUS x (size deleted SIZE recent Unseen UIDVALIDITY)\r\n"),
             ("x".into(), vec![Size, Deleted, Recent, Unseen, UidValidity])
         );
+        // RFC 9208 5.1, with QUOTA=RES-STORAGE.
+        assert_eq!(
+            status("a STATUS INBOX (deleted-storage MESSAGES DELETED-STORAGE)\r\n"),
+            ("INBOX".into(), vec![DeletedStorage, Messages])
+        );
         for input in [
-            "a STATUS INBOX (DELETED-STORAGE)\r\n",
-            "a STATUS INBOX (MESSAGES DELETED-STORAGE)\r\n",
+            "a STATUS INBOX (DELETED-STORAGES)\r\n",
             "a STATUS INBOX (MESSAGES X-FOO)\r\n",
             "a STATUS INBOX (APPENDLIMIT)\r\n",
         ] {
@@ -2560,6 +2584,69 @@ pub(crate) mod tests {
                 "{input}"
             );
         }
+    }
+
+    /// RFC 9208 4.1: GETQUOTA and SETQUOTA take a quota root's name, an
+    /// astring that is never decoded as a mailbox name; GETQUOTAROOT a
+    /// mailbox, INBOX in any case.
+    #[test]
+    fn decodes_quota_commands() {
+        assert_eq!(
+            command("a GETQUOTA \"\"\r\n"),
+            Command::GetQuota { root: "".into() }
+        );
+        assert_eq!(
+            command("a getquota {3}\r\nA&-\r\n"),
+            Command::GetQuota { root: "A&-".into() }
+        );
+        assert_eq!(
+            command("a GETQUOTAROOT inbox\r\n"),
+            Command::GetQuotaRoot {
+                mailbox: "INBOX".into()
+            }
+        );
+        assert_eq!(
+            command("a GETQUOTAROOT \"Nada/Aquí\"\r\n"),
+            Command::GetQuotaRoot {
+                mailbox: "Nada/Aquí".into()
+            }
+        );
+        assert_eq!(
+            command("a SETQUOTA \"\" (storage 512 MESSAGE 9223372036854775807)\r\n"),
+            Command::SetQuota {
+                root: "".into(),
+                limits: vec![
+                    ("STORAGE".into(), 512),
+                    ("MESSAGE".into(), 9_223_372_036_854_775_807)
+                ],
+            }
+        );
+        assert_eq!(
+            command("a SETQUOTA x ()\r\n"),
+            Command::SetQuota {
+                root: "x".into(),
+                limits: vec![],
+            }
+        );
+        for input in [
+            "a GETQUOTA\r\n",
+            "a GETQUOTA \"\" x\r\n",
+            "a GETQUOTAROOT\r\n",
+            "a SETQUOTA \"\"\r\n",
+            "a SETQUOTA \"\" (STORAGE)\r\n",
+            "a SETQUOTA \"\" (STORAGE -1)\r\n",
+        ] {
+            assert_eq!(
+                events(input.as_bytes()),
+                vec![Event::Bad { tag: "a".into() }],
+                "{input}"
+            );
+        }
+        // A root's name must be UTF-8, as any other string.
+        assert_eq!(
+            events(b"a GETQUOTA \"\xc3\"\r\n"),
+            vec![Event::Bad { tag: "a".into() }]
+        );
     }
 
     #[test]
@@ -2594,7 +2681,7 @@ pub(crate) mod tests {
             // Options this server does not know.
             "a1 LIST (X-FOO) \"\" \"*\"\r\n",
             "a1 LIST \"\" \"*\" RETURN (X-FOO)\r\n",
-            "a1 LIST \"\" \"*\" RETURN (STATUS (DELETED-STORAGE))\r\n",
+            "a1 LIST \"\" \"*\" RETURN (STATUS (DELETED-STORAGES))\r\n",
             "a1 LIST \"\" \"*\" RETURN (STATUS ())\r\n",
             // Broken syntax.
             "a1 LIST (SUBSCRIBED \"\" \"*\"\r\n",
@@ -2765,6 +2852,7 @@ pub(crate) mod tests {
             "a SUBSCRIBE A&APE-o\r\n",
             "a DELETE A&APE-o\r\n",
             "a EXAMINE A&APE-o\r\n",
+            "a GETQUOTAROOT A&APE-o\r\n",
         ] {
             for (utf8, name) in [(false, "Año"), (true, "A&APE-o")] {
                 let got = command_in(input.as_bytes(), utf8);
@@ -2775,7 +2863,8 @@ pub(crate) mod tests {
                         | Command::Move { mailbox, .. }
                         | Command::Subscribe { mailbox, .. }
                         | Command::Delete { mailbox }
-                        | Command::Select { mailbox, .. },
+                        | Command::Select { mailbox, .. }
+                        | Command::GetQuotaRoot { mailbox },
                     ) => mailbox,
                     other => panic!("{input}: {other:?}"),
                 };

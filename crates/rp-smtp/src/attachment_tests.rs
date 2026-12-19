@@ -389,3 +389,64 @@ async fn the_filters_changes_are_in_the_bytes_checked() {
     let stored = String::from_utf8_lossy(&stored[0]);
     assert!(!stored.contains("name=evil.exe"), "{stored}");
 }
+
+/// The quota of `address`'s account, in octets (None: unlimited).
+async fn quota(server: &Server, address: &str, bytes: Option<u64>) {
+    let account = server
+        .mail
+        .lookup_recipient(address)
+        .await
+        .unwrap()
+        .unwrap();
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(bytes),
+        ..Default::default()
+    };
+    server
+        .mail
+        .update_user(None, account.id, update)
+        .await
+        .unwrap();
+}
+
+/// At RCPT the quota is asked before the policy is recorded: a recipient
+/// refused for room (452 4.2.2) does not set the policy the others must
+/// share (docs/attachments.md rule 5, docs/quota.md rule 4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recipient_refused_for_room_does_not_set_the_transactions_policy() {
+    let server = server().await;
+    set(&server.mail, "other.org", &["pdf"]).await;
+    quota(&server, "luis@other.org", Some(0)).await;
+    let mut c = Client::connect(&server).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    // First: full, refused; other.org's policy is not the transaction's.
+    assert!(c.rcpt("luis@other.org").await.starts_with("452 4.2.2"));
+    // So example.org's recipient is the first admitted, and decides.
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    assert!(c.rcpt("eva@third.org").await.starts_with("250"));
+}
+
+/// At DATA a blocked attachment is decided before room: a message no
+/// policy lets in is refused for good (550 5.7.1), not deferred for a
+/// mailbox now full (452 4.2.2), which the sender would retry for days.
+#[tokio::test(flavor = "multi_thread")]
+async fn at_data_a_blocked_attachment_wins_over_a_full_mailbox() {
+    let server = server().await;
+    let mut c = Client::connect(&server).await;
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    // The mailbox fills between RCPT and DATA.
+    quota(&server, "ana@example.org", Some(1)).await;
+    let reply = c.data(&with_attachment("factura.pdf.exe")).await;
+    assert_eq!(
+        reply,
+        "550 5.7.1 attachment type not allowed: factura.pdf.exe"
+    );
+    // A message no policy refuses meets the quota.
+    c.send("MAIL FROM:<x@remote.test>\r\n").await;
+    quota(&server, "ana@example.org", None).await;
+    assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+    quota(&server, "ana@example.org", Some(1)).await;
+    let reply = c.data(&with_attachment("factura.pdf")).await;
+    assert!(reply.starts_with("452 4.2.2"), "{reply}");
+}

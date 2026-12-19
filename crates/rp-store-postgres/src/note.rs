@@ -191,6 +191,8 @@ pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWri
         imip: false,
         crypto_inbox: false,
         autocrypt_from: None,
+        // After the note it replaces is gone (docs/quota.md 3).
+        quota: rp_store::QuotaCheck::Enforce,
     };
     let delivered = ops::deliver_to(conn, email, true).await?;
     sqlx::query(

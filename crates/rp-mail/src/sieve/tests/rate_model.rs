@@ -90,6 +90,11 @@ struct Step {
     reply: bool,
     /// Time taken before the scan (signing, reading the policy).
     prepare_ms: u8,
+    /// A redirect's delivery is local mail meeting the quota (docs/quota.md
+    /// 1, rule 5): 1, no room at all (refused before anything is built);
+    /// 2, room for one copy of the two it files (refused by the store's
+    /// transaction, after the redirect's write was sent).
+    quota: u8,
     scan_ms: u8,
     fail_put: u8,
     /// The account's rate is already used up.
@@ -211,6 +216,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             redirect: rng.below(2) == 0,
             reply: rng.below(3) != 0,
             prepare_ms: [0, 30, 60][rng.below(3) as usize],
+            quota: [0, 0, 1, 2][rng.below(4) as usize],
             scan_ms: [0, 30, 60][rng.below(3) as usize],
             // Often a put fails: in a delivery the first is the message's,
             // the second the redirect's, the third an automatic reply's
@@ -241,12 +247,31 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             )
             .await
             .unwrap();
-        if s.redirect && s.reply {
-            let script = "require [\"vacation\"];\r\nredirect \"bo@else.test\";\r\n\
-                          vacation :addresses [\"ana@example.org\"] \"away\";\r\n";
-            activate(&mail, &account, script).await;
-        } else if s.redirect {
-            activate(&mail, &account, "redirect \"bo@else.test\";\r\n").await;
+        if s.redirect {
+            let mut script = String::from(
+                "require [\"vacation\", \"copy\", \"fileinto\", \"imap4flags\", \"mailbox\"];\r\n",
+            );
+            if s.quota > 0 {
+                // A copy kept, and with room for one only, a second one.
+                script.push_str("redirect :copy \"bo@else.test\";\r\nkeep;\r\n");
+                script.push_str("fileinto :create :flags \"\\\\Seen\" \"Kept\";\r\n");
+            } else {
+                script.push_str("redirect \"bo@else.test\";\r\n");
+            }
+            if s.reply {
+                script.push_str("vacation :addresses [\"ana@example.org\"] \"away\";\r\n");
+            }
+            activate(&mail, &account, &script).await;
+            if s.quota > 0 {
+                let used = mail.quota(account.id).await.unwrap().used;
+                let size = TO_ANA.len() as u64;
+                let room = if s.quota == 1 { 0 } else { size + size / 2 };
+                let update = crate::admin::UserUpdate {
+                    quota_bytes: Some(Some(used + room)),
+                    ..Default::default()
+                };
+                mail.update_user(None, account.id, update).await.unwrap();
+            }
         }
         store
             .execute_sql(&format!(
@@ -273,7 +298,16 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
         let rcpt = format!("u{step}@example.org");
         let outcome: std::result::Result<std::result::Result<(), String>, _> = if s.redirect {
             tokio::time::timeout(cancel, async {
-                mail.deliver_inbound(&account, &inbound(TO_ANA, "eva@remote.test", &rcpt))
+                let source = if s.quota > 0 {
+                    InboundSource::Local
+                } else {
+                    InboundSource::Smtp
+                };
+                let mail_in = Inbound {
+                    source,
+                    ..inbound(TO_ANA, "eva@remote.test", &rcpt)
+                };
+                mail.deliver_inbound(&account, &mail_in)
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
@@ -376,6 +410,16 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
                 }
             }
             Ok(Err(_)) if blob_failed => {}
+            Ok(Err(e)) if s.quota > 0 && e.contains("OverQuota") => {
+                // Refused for room: nothing written, the redirect's rate
+                // is back (RateCharge rule 3).
+                if rows > 0 || !back {
+                    fail(
+                        &trace,
+                        format!("step {step}: refused for room, rows {rows}, given back {back}"),
+                    );
+                }
+            }
             Ok(Err(e)) if s.fail && e.contains("injected") => {
                 // The write was sent and failed: it might have committed.
                 if back {
