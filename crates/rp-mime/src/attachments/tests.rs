@@ -1919,6 +1919,35 @@ fn checking_a_body_is_charged_like_decoding_it() {
         ..fresh()
     };
     assert!(transfer::readings(&raw, part, &mut budget).is_ok());
+    // Quoted-printable: its check for an `=` readers read otherwise.
+    let raw = encoded_part(&named("a.bin"), "quoted-printable", "hello=3Dthere");
+    let meta = crate::parse(&raw);
+    let part = &meta.body.children[1];
+    let body = crate::decode::body(&raw, part).len();
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - body,
+        ..fresh()
+    };
+    assert!(matches!(
+        transfer::readings(&raw, part, &mut budget),
+        Err(Fail::Limit)
+    ));
+    // And an attached message's: its base64 is checked once its decoding
+    // is charged.
+    let inner = message(&[]);
+    let raw = message(&[("Content-Type: message/rfc822", &inner)]);
+    let meta = crate::parse(&raw);
+    let part = &meta.body.children[1];
+    let body = crate::decode::body(&raw, part).len();
+    let parsed = crate::nested_source(&raw, part);
+    let mut budget = Budget {
+        searched: MAX_SEARCHED + 1 - body,
+        ..fresh()
+    };
+    assert!(matches!(
+        transfer::consistent(&raw, part, Some(&parsed), &mut budget),
+        Err(Fail::Limit)
+    ));
 }
 
 #[test]
@@ -5194,7 +5223,8 @@ fn the_parsers_decoding_is_charged() {
     let attached = message(&[("Content-Type: message/rfc822", &mail_with("a.txt", &body))]);
     let (_, nested) = scan_counted(&attached, &[Policy::builtin()]);
     let outer = STANDARD.encode(mail_with("a.txt", &body)).len();
-    assert!(nested.searched >= b.searched + outer, "{nested:?} {b:?}");
+    // Decoded once and checked once.
+    assert!(nested.searched >= b.searched + 2 * outer, "{nested:?} {b:?}");
 }
 
 // --- Guards no test missed (the ninth review's seeded bugs) --------------------
