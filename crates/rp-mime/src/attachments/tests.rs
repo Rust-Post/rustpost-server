@@ -1926,6 +1926,33 @@ fn substream_crcs_are_asked_only_for_files_their_folder_does_not_check() {
 }
 
 #[test]
+fn every_pack_streams_crc_is_skipped() {
+    // Additional streams packed in three streams, each with its CRC (all
+    // defined, or a bit vector), then main streams of one AES folder: the
+    // AES coder is found only past all three CRCs.
+    let copy = [0x01, 0x01, 0x00];
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    for digests in [vec![0x01], vec![0x00, 0xE0]] {
+        let mut additional = vec![0x06, 0x00, 0x03, 0x09, 16, 16, 16, 0x0A];
+        additional.extend_from_slice(&digests);
+        additional.extend(std::iter::repeat_n(0x11u8, 12));
+        additional.extend_from_slice(&[0x00, 0x07, 0x0B, 0x01, 0x00]);
+        additional.extend_from_slice(&copy);
+        additional.extend_from_slice(&[0x0C, 16, 0x00, 0x00]);
+        let mut header = vec![0x01, 0x03];
+        header.extend_from_slice(&additional);
+        header.push(0x04);
+        header.extend_from_slice(&streams_with(&aes, 1));
+        header.push(0x00);
+        assert_eq!(
+            sevenz::encrypted(&seven_z(&header), &mut fresh()),
+            Ok(true),
+            "{digests:?}"
+        );
+    }
+}
+
+#[test]
 fn a_7z_section_no_writer_makes_is_unreadable() {
     let copy = [0x01, 0x01, 0x00];
     let read = |next: u8| {
@@ -2871,6 +2898,21 @@ fn the_scanners_working_memory_is_held() {
     assert!(
         peak >= headers + found + readings,
         "{peak} {headers} {found} {readings}"
+    );
+    // Readings of one local header that differ from each other: each
+    // after the first is an entry of its own, which holds its place in
+    // the index of readings and a copy of the local names. The archives
+    // are the same size and differ by their readings alone.
+    let agree = read_by("a", 100, &[b'x'; 100], &[100; 20]);
+    let sizes: Vec<u32> = (0..20).map(|i| 100 - i).collect();
+    let differ = read_by("a", 100, &[b'x'; 100], &sizes);
+    assert_eq!(agree.len(), differ.len());
+    let held_by = |archive: &[u8]| peak_of(&|| drop(read_zip(archive, &mut fresh()).unwrap()));
+    let (agreeing, differing) = (held_by(&agree), held_by(&differ));
+    let lost = 19 * (64 + NAME_OVERHEAD + 1);
+    assert!(
+        differing >= agreeing + lost,
+        "{differing} {agreeing} {lost}"
     );
     // A header block's lines.
     let header = "a:b\r\n".repeat(1000);
