@@ -344,9 +344,9 @@ fn substreams(r: &mut Reader<'_>, info: &Streams) -> Option<()> {
         }
         tag = r.byte()?;
     } else {
-        // One file each.
-        unknown = info.folder_crcs.iter().filter(|&&crc| !crc).count()
-            + info.folders.saturating_sub(info.folder_crcs.len());
+        // One file each: those of folders without a CRC (the unpack
+        // info lists one flag for each of its folders).
+        unknown = info.folder_crcs.iter().filter(|&&crc| !crc).count();
     }
     if tag == K_SIZE {
         // Each size read takes a byte at least: the header bounds this.
