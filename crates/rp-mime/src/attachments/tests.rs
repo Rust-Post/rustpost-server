@@ -4689,6 +4689,63 @@ fn what_no_reader_follows_claims_nothing() {
 }
 
 #[test]
+fn what_no_reader_follows_refuses_no_password_inside() {
+    // A ZIP whose directory lists `a.txt`, and after it a local header no
+    // reader follows, holding a ZIP (deflated: its own headers are not in
+    // the outer bytes) with an encrypted entry: no reader extracts it, so
+    // its password is no one's (review of #42). Its names are still
+    // checked.
+    let holding = |name: &str| {
+        let inner = zip(&[Z {
+            flags: 1,
+            ..file(name, b"secret")
+        }]);
+        let mut deflater =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        deflater.write_all(&inner).unwrap();
+        [
+            zip(&[file("a.txt", b"x")]),
+            local_with("inner.zip", 0, 8, &deflater.finish().unwrap()),
+        ]
+        .concat()
+    };
+    assert_eq!(scan_one("a.zip", &holding("b.txt"), &strict()), None);
+    assert_eq!(
+        scan_one("a.zip", &holding("run.exe"), &strict()),
+        Some((
+            RefusalKind::Type,
+            "a.zip (contains inner.zip (contains run.exe))".to_owned()
+        ))
+    );
+    // So with a RAR whose file is encrypted, deflated in such an entry.
+    let mut deflater =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    deflater.write_all(&rar5(false, true)).unwrap();
+    let rar = [
+        zip(&[file("a.txt", b"x")]),
+        local_with("inner.rar", 0, 8, &deflater.finish().unwrap()),
+    ]
+    .concat();
+    assert_eq!(scan_one("a.zip", &rar, &strict()), None);
+    // Listed, the same inner ZIP is refused.
+    let inner = zip(&[Z {
+        flags: 1,
+        ..file("b.txt", b"secret")
+    }]);
+    let listed = zip(&[
+        file("a.txt", b"x"),
+        Z {
+            deflate: true,
+            ..file("inner.zip", &inner)
+        },
+    ]);
+    assert_eq!(
+        scan_one("a.zip", &listed, &strict()),
+        locked("a.zip (contains inner.zip)")
+    );
+}
+
+#[test]
 fn what_a_reader_follows_claims() {
     // After a self-extractor's code, the directory lists the entry: its
     // password counts, though no stream from the start reaches it.

@@ -362,6 +362,7 @@ pub(crate) fn scan_counted(raw: &[u8], policies: &[Policy]) -> (Option<Refusal>,
         unchecked: None,
         ledger: zip::Ledger::default(),
         hints: 0,
+        unfollowed: 0,
     };
     let flow = scanner.message(raw);
     let budget = scanner.budget;
@@ -695,6 +696,10 @@ struct Scanner<'p> {
     /// walk is inside: there, names are checked but nothing is noted as
     /// unchecked, except a limit.
     hints: usize,
+    /// How many entries no reader follows the walk is inside: what they
+    /// hold is read for its names only (rule 2), and no password in it is
+    /// anyone's to refuse.
+    unfollowed: usize,
 }
 
 impl Scanner<'_> {
@@ -737,6 +742,13 @@ impl Scanner<'_> {
 
     fn blocks_encrypted(&self) -> bool {
         self.policies.iter().any(|p| p.block_encrypted)
+    }
+
+    /// A password refuses the message (rule 3): when a policy blocks
+    /// encrypted archives, and the archive is not inside an entry no
+    /// reader follows (rule 2: that only adds names).
+    fn refuses_passwords(&self) -> bool {
+        self.blocks_encrypted() && self.unfollowed == 0
     }
 
     /// Rule 1 for one name of a file at `path` (empty for a MIME part).
@@ -991,13 +1003,13 @@ impl Scanner<'_> {
                     _ => sevenz::encrypted(&data[start..], &mut self.budget),
                 };
                 match read {
-                    Ok(true) => {
+                    Ok(true) if self.refuses_passwords() => {
                         return Err(Halt::Refused(Refusal::new(
                             RefusalKind::Encrypted,
                             path.to_vec(),
                         )));
                     }
-                    Ok(false) => opened = true,
+                    Ok(_) => opened = true,
                     // A signature no reader can open past holds no file.
                     Err(Fail::Unreadable) => {}
                     Err(fail) => return self.fail(path, fail),
@@ -1023,7 +1035,7 @@ impl Scanner<'_> {
             }
         }
         let encrypted = archive.entries.iter().any(|e| e.listed && e.encrypted);
-        if self.blocks_encrypted() && encrypted {
+        if self.refuses_passwords() && encrypted {
             return Err(Halt::Refused(Refusal::new(
                 RefusalKind::Encrypted,
                 path.to_vec(),
@@ -1096,8 +1108,13 @@ impl Scanner<'_> {
                         .unwrap_or_else(|| self.ledger.buffer());
                     // What an entry cut short gave claims what the whole
                     // would: an archive it names or starts as must still
-                    // read as one, else it is unchecked (rule 4).
-                    self.contents(&inner, &content, claimed, depth + 1, origin)?;
+                    // read as one, else it is unchecked (rule 4). What no
+                    // reader follows is read for its names only.
+                    let unfollowed = usize::from(!entry.listed);
+                    self.unfollowed += unfollowed;
+                    let flow = self.contents(&inner, &content, claimed, depth + 1, origin);
+                    self.unfollowed -= unfollowed;
+                    flow?;
                 }
                 Err(Fail::Unreadable) if claimed.is_none() || archive.is_piece() => {}
                 Err(fail) => self.fail(&inner, fail)?,

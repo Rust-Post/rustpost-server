@@ -123,7 +123,10 @@ as one.
    past its end is not missing. What no reader follows only adds names,
    by construction: a central header no directory lists is an entry of
    its own, for its names, and never changes the method, encryption or
-   size of an entry a reader follows. Listed central headers that point at
+   size of an entry a reader follows; an archive inside an entry no reader
+   follows is read for its names only, and a password in it (a ZIP's
+   listed entry, a RAR or 7z) refuses nothing, since no reader extracts
+   it. Listed central headers that point at
    one local header and read it otherwise (another method or size, as two
    directories may) each give a reading of their own; those that agree
    read it once. Each reading is of the local header as it is, never of
