@@ -123,26 +123,32 @@ struct Coder {
     props: Vec<u8>,
 }
 
-struct Folder {
-    coders: Vec<Coder>,
-    /// The size of each coder's output streams, in order.
-    unpack_sizes: Vec<u64>,
-}
-
+/// What a StreamsInfo says that the scan uses, and no more: a header may
+/// list [`MAX_ENTRIES`] folders of 64 coders each, and nothing of a folder
+/// but the first is kept beyond a bit or two (review of #42: a list of
+/// every folder's coders and sizes held 300 bytes for every 3 read, and
+/// the scan's count of what it holds saw none of it).
 #[derive(Default)]
 struct Streams {
     pack_pos: u64,
-    pack_sizes: Vec<u64>,
-    folders: Vec<Folder>,
+    /// The first packed stream's size.
+    first_pack_size: Option<u64>,
+    /// How many folders the unpack info lists.
+    folders: usize,
+    /// Whether a coder of one of them is AES.
+    aes: bool,
+    /// The first folder's coder, when it has one alone.
+    first_coder: Option<Coder>,
+    /// The size of the first folder's first output stream.
+    first_unpack_size: Option<u64>,
     /// Which folders' unpacked CRC the unpack info gives.
     folder_crcs: Vec<bool>,
+    _held: super::cost::Held,
 }
 
 impl Streams {
     fn encrypted(&self) -> bool {
-        self.folders
-            .iter()
-            .any(|f| f.coders.iter().any(|c| c.id == AES))
+        self.aes
     }
 
     /// The first folder, unpacked, when it is one coder this decoder knows
@@ -150,12 +156,11 @@ impl Streams {
     /// out both count.
     fn unpack_first(&self, data: &[u8], budget: &mut Budget) -> Result<Vec<u8>, Fail> {
         let unreadable = |_| Fail::Unreadable;
-        let folder = self.folders.first().ok_or(Fail::Unreadable)?;
-        let [coder] = folder.coders.as_slice() else {
+        let Some(coder) = &self.first_coder else {
             return Err(Fail::Unreadable);
         };
-        let size = usize::try_from(*folder.unpack_sizes.first().ok_or(Fail::Unreadable)?)
-            .map_err(unreadable)?;
+        let size =
+            usize::try_from(self.first_unpack_size.ok_or(Fail::Unreadable)?).map_err(unreadable)?;
         if size > budget.output_left() {
             return Err(Fail::Limit);
         }
@@ -163,11 +168,14 @@ impl Streams {
             .map_err(unreadable)?
             .checked_add(SIGNATURE_HEADER)
             .ok_or(Fail::Unreadable)?;
-        let len = usize::try_from(*self.pack_sizes.first().ok_or(Fail::Unreadable)?)
-            .map_err(unreadable)?;
+        let len =
+            usize::try_from(self.first_pack_size.ok_or(Fail::Unreadable)?).map_err(unreadable)?;
         let end = start.checked_add(len).ok_or(Fail::Unreadable)?;
         let packed = data.get(start..end).ok_or(Fail::Unreadable)?;
         let fed = &packed[..packed.len().min(budget.input_left())];
+        // What the decoder writes, up to the size it was told: held while
+        // it writes, whether or not it gets there.
+        let _out = super::cost::Held::new(size);
         let decoded = match coder.id.as_slice() {
             COPY => {
                 let out = fed.get(..size).map(<[u8]>::to_vec);
@@ -224,12 +232,18 @@ impl Streams {
     }
 }
 
-/// StreamsInfo: pack info, folders, and substreams info. With `whole`,
-/// the substreams info is read and the closing `kEnd` required, so that
-/// what follows is where it is (additional streams, before the main
-/// ones); without, reading stops at it (nothing after it names a coder).
+/// StreamsInfo: pack info, folders, and substreams info, each once and
+/// in that order, as 7-Zip reads it (7zIn.cpp, `ReadStreamsInfo`): a
+/// section again, or out of order, is no header 7-Zip reads. With
+/// `whole`, the substreams info is read and the closing `kEnd` required,
+/// so that what follows is where it is (additional streams, before the
+/// main ones); without, reading stops at it (nothing after it names a
+/// coder).
 fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
     let mut info = Streams::default();
+    // The sections read so far: 1 after the pack info, 2 after the
+    // unpack info.
+    let mut read = 0;
     loop {
         match r.byte()? {
             K_END => return Some(info),
@@ -238,15 +252,23 @@ fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
                 substreams(r, &info)?;
                 return (r.byte()? == K_END).then_some(info);
             }
-            K_PACK_INFO => {
+            K_PACK_INFO if read < 1 => {
+                read = 1;
                 info.pack_pos = r.number()?;
                 let count = r.count()?;
+                let mut sized = false;
                 loop {
                     match r.byte()? {
                         K_END => break,
-                        K_SIZE => {
-                            info.pack_sizes =
-                                (0..count).map(|_| r.number()).collect::<Option<_>>()?;
+                        // Once: the sizes again would be another list.
+                        K_SIZE if !sized => {
+                            sized = true;
+                            for i in 0..count {
+                                let size = r.number()?;
+                                if i == 0 {
+                                    info.first_pack_size = Some(size);
+                                }
+                            }
                         }
                         K_CRC => {
                             r.skip_digests(count)?;
@@ -255,7 +277,8 @@ fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
                     }
                 }
             }
-            K_UNPACK_INFO => {
+            K_UNPACK_INFO if read < 2 => {
+                read = 2;
                 if r.byte()? != K_FOLDER {
                     return None;
                 }
@@ -265,20 +288,29 @@ fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
                 if r.byte()? != 0 {
                     return None;
                 }
-                let mut outputs = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let (folder, total_out) = folder(r)?;
-                    info.folders.push(folder);
-                    outputs.push(total_out);
+                // The output streams of all folders, whose sizes follow.
+                let mut outputs = 0usize;
+                for i in 0..count {
+                    let folder = folder(r, i == 0)?;
+                    info.aes |= folder.aes;
+                    if i == 0 {
+                        info.first_coder = folder.single;
+                    }
+                    outputs = outputs.checked_add(folder.outputs)?;
                 }
+                info.folders = count;
                 if r.byte()? != K_CODERS_UNPACK_SIZE {
                     return None;
                 }
-                for (folder, total_out) in info.folders.iter_mut().zip(outputs) {
-                    folder.unpack_sizes =
-                        (0..total_out).map(|_| r.number()).collect::<Option<_>>()?;
+                // The first folder's first output comes first.
+                for i in 0..outputs {
+                    let size = r.number()?;
+                    if i == 0 {
+                        info.first_unpack_size = Some(size);
+                    }
                 }
                 info.folder_crcs = vec![false; count];
+                info._held = super::cost::Held::new(count);
                 loop {
                     match r.byte()? {
                         K_END => break,
@@ -294,61 +326,67 @@ fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
 
 /// SubStreamsInfo after its tag, to its `kEnd`: the number of files in
 /// each folder, their sizes but the last, and the CRCs a folder's own does
-/// not give (7zFormat.txt).
+/// not give (7zFormat.txt). Nothing is kept: the counts that follow are
+/// summed as the numbers are read.
 fn substreams(r: &mut Reader<'_>, info: &Streams) -> Option<()> {
-    let mut files = vec![1u64; info.folders.len()];
+    // Sizes to skip (each file's but its folder's last), and the files
+    // whose CRC their folder's does not give.
+    let (mut sizes, mut unknown) = (0usize, 0usize);
     let mut tag = r.byte()?;
     if tag == K_NUM_UNPACK_STREAM {
-        for n in &mut files {
-            *n = r.number()?;
-        }
-        tag = r.byte()?;
-    }
-    if tag == K_SIZE {
-        for &n in &files {
-            // Each size read takes a byte at least: the header bounds this.
-            for _ in 1..n {
-                r.number()?;
+        for i in 0..info.folders {
+            let n = usize::try_from(r.number()?).ok()?;
+            sizes = sizes.checked_add(n.saturating_sub(1))?;
+            let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
+            if !known {
+                unknown = unknown.checked_add(n)?;
             }
         }
         tag = r.byte()?;
+    } else {
+        // One file each.
+        unknown = info.folder_crcs.iter().filter(|&&crc| !crc).count()
+            + info.folders.saturating_sub(info.folder_crcs.len());
     }
-    // The files whose CRC their folder's does not give: counted once,
-    // however many kCRC tags follow (the work stays linear in the header).
-    let mut unknown = None;
+    if tag == K_SIZE {
+        // Each size read takes a byte at least: the header bounds this.
+        for _ in 0..sizes {
+            r.number()?;
+        }
+        tag = r.byte()?;
+    }
+    // However many kCRC tags follow, each skips the same count: the work
+    // stays linear in the header.
     loop {
         match tag {
             K_END => return Some(()),
-            K_CRC => {
-                let count = match unknown {
-                    Some(count) => count,
-                    None => {
-                        let mut count = 0usize;
-                        for (i, &n) in files.iter().enumerate() {
-                            let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
-                            if !known {
-                                count = count.checked_add(usize::try_from(n).ok()?)?;
-                            }
-                        }
-                        *unknown.insert(count)
-                    }
-                };
-                r.skip_digests(count)?;
-            }
+            K_CRC => r.skip_digests(unknown)?,
             _ => return None,
         }
         tag = r.byte()?;
     }
 }
 
-/// A folder and the number of its output streams.
-fn folder(r: &mut Reader<'_>) -> Option<(Folder, usize)> {
+/// What the scan keeps of a folder.
+struct Folder {
+    /// Whether a coder of it is AES.
+    aes: bool,
+    /// Its coder, when it has one alone and `keep` asked for it.
+    single: Option<Coder>,
+    /// The number of its output streams.
+    outputs: usize,
+}
+
+/// A folder: its coders read, only whether one is AES kept (and, with
+/// `keep`, a lone coder).
+fn folder(r: &mut Reader<'_>, keep: bool) -> Option<Folder> {
     let count = r.number()?;
     // None is caught below: no output stream to leave unbound.
     if count > MAX_CODERS {
         return None;
     }
-    let mut coders = Vec::new();
+    let mut aes = false;
+    let mut single = None;
     let (mut total_in, mut total_out) = (0u64, 0u64);
     for _ in 0..count {
         let flags = r.byte()?;
@@ -356,7 +394,7 @@ fn folder(r: &mut Reader<'_>) -> Option<(Folder, usize)> {
         if flags & 0x80 != 0 {
             return None;
         }
-        let id = r.take(usize::from(flags & 0x0F))?.to_vec();
+        let id = r.take(usize::from(flags & 0x0F))?;
         let (inputs, outputs) = if flags & 0x10 != 0 {
             (r.number()?, r.number()?)
         } else {
@@ -369,11 +407,17 @@ fn folder(r: &mut Reader<'_>) -> Option<(Folder, usize)> {
         total_out += outputs;
         let props = if flags & 0x20 != 0 {
             let size = r.number()?;
-            r.take(usize::try_from(size).ok()?)?.to_vec()
+            r.take(usize::try_from(size).ok()?)?
         } else {
-            Vec::new()
+            &[]
         };
-        coders.push(Coder { id, props });
+        aes |= id == AES;
+        if keep && count == 1 {
+            single = Some(Coder {
+                id: id.to_vec(),
+                props: props.to_vec(),
+            });
+        }
     }
     let bind_pairs = total_out.checked_sub(1)?;
     for _ in 0..bind_pairs {
@@ -386,11 +430,11 @@ fn folder(r: &mut Reader<'_>) -> Option<(Folder, usize)> {
             r.number()?;
         }
     }
-    let folder = Folder {
-        coders,
-        unpack_sizes: Vec::new(),
-    };
-    Some((folder, usize::try_from(total_out).ok()?))
+    Some(Folder {
+        aes,
+        single,
+        outputs: usize::try_from(total_out).ok()?,
+    })
 }
 
 struct Reader<'a> {

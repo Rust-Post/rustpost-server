@@ -1953,6 +1953,39 @@ fn every_pack_streams_crc_is_skipped() {
 }
 
 #[test]
+fn a_7z_section_given_again_or_out_of_order_is_unreadable() {
+    // 7-Zip reads the pack info, the unpack info and the substreams info
+    // once each, in that order (7zIn.cpp, ReadStreamsInfo); a reader
+    // that took each block of folders as more of them kept every one
+    // (review of #42).
+    let copy = [0x01, 0x01, 0x00];
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    let pack = [0x06, 0x00, 0x01, 0x09, 16, 0x00];
+    let unpack = |folder: &[u8]| {
+        let mut out = vec![0x07, 0x0B, 0x01, 0x00];
+        out.extend_from_slice(folder);
+        out.extend_from_slice(&[0x0C, 16, 0x00]);
+        out
+    };
+    let read = |sections: &[&[u8]]| {
+        let mut streams = sections.concat();
+        streams.push(0x00);
+        sevenz::encrypted(&plain_7z(&streams), &mut fresh())
+    };
+    assert_eq!(read(&[&pack, &unpack(&aes)]), Ok(true));
+    assert_eq!(read(&[&unpack(&aes)]), Ok(true));
+    assert_eq!(read(&[&pack, &pack, &unpack(&aes)]), Err(Fail::Unreadable));
+    assert_eq!(
+        read(&[&pack, &unpack(&copy), &unpack(&aes)]),
+        Err(Fail::Unreadable)
+    );
+    assert_eq!(read(&[&unpack(&aes), &pack]), Err(Fail::Unreadable));
+    // The pack sizes once too.
+    let sizes_twice = [0x06, 0x00, 0x01, 0x09, 16, 0x09, 16, 0x00];
+    assert_eq!(read(&[&sizes_twice, &unpack(&aes)]), Err(Fail::Unreadable));
+}
+
+#[test]
 fn a_7z_section_no_writer_makes_is_unreadable() {
     let copy = [0x01, 0x01, 0x00];
     let read = |next: u8| {
