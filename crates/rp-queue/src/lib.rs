@@ -1259,4 +1259,66 @@ mod tests {
             }
         }
     }
+
+    /// docs/attachments.md 8: two addresses of one account, in domains
+    /// with different policies, in one call. Each meets its own domain's
+    /// policy before the account's one copy is shared, in either order:
+    /// the address whose domain refuses the message gets 5.7.1, not the
+    /// other address's "delivered" (review of #42).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aliases_of_one_account_each_meet_their_own_policy() {
+        use rp_mail::attachments::AttachmentPolicyChange;
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        let mail = &queue.mail;
+        let org = mail.create_org("o").await.unwrap();
+        for domain in ["a.test", "b.test"] {
+            mail.add_domain(org, domain).await.unwrap();
+        }
+        let bob = mail
+            .create_user(
+                org,
+                "bob@a.test",
+                "x",
+                rp_core::AccountId::generate().to_string(),
+            )
+            .await
+            .unwrap();
+        mail.add_alias("bob@b.test", bob.id).await.unwrap();
+        let allow = AttachmentPolicyChange {
+            enabled: true,
+            use_defaults: false,
+            extensions: vec!["pdf".into()],
+            block_encrypted: false,
+            expected_revision: 0,
+            save_id: None,
+        };
+        mail.update_attachment_policy("a.test", allow)
+            .await
+            .unwrap();
+        let message = QueuedMessage {
+            id: "m1".into(),
+            org_id: org,
+            account_id: bob.id,
+            blob_hash: rp_core::BlobHash("unused".into()),
+            size: 0,
+            mail_from: "bob@a.test".into(),
+            created_at: 0,
+            expires_at: 0,
+            done_at: None,
+        };
+        let raw = b"From: bob@a.test\r\nMIME-Version: 1.0\r\n\
+            Content-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ\r\n";
+        for rcpts in [["bob@a.test", "bob@b.test"], ["bob@b.test", "bob@a.test"]] {
+            let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
+            let outcomes = queue.deliver_local(&message, &rcpts, raw).await;
+            for (rcpt, outcome) in rcpts.iter().zip(&outcomes) {
+                let want = if rcpt == "bob@a.test" {
+                    Class::Success
+                } else {
+                    Class::Permanent
+                };
+                assert_eq!(outcome.class, want, "{rcpts:?}: {rcpt}: {outcome:?}");
+            }
+        }
+    }
 }

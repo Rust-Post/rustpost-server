@@ -1040,3 +1040,81 @@ async fn a_refused_attachment_fails_a_full_recipient_for_good() {
     assert_eq!(rcpt.status, RcptStatus::Pending);
     assert_eq!(rcpt.last_reply.as_deref(), Some("452 4.2.2 mailbox full"));
 }
+
+/// docs/attachments.md 8: two addresses of one account in domains with
+/// different policies, end to end. The address whose domain refuses the
+/// message fails with 5.7.1 while the other gets the copy, in either
+/// order. (The queue delivers each domain in a job of its own today; the
+/// order within one call is `aliases_of_one_account_each_meet_their_own_
+/// policy` in src/lib.rs.)
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_of_one_account_each_meet_their_own_domains_policy() {
+    use rp_mail::attachments::AttachmentPolicyChange;
+    let env = env().await;
+    let org = env
+        .mail
+        .org_of_domain("example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    env.mail.add_domain(org, "other.org").await.unwrap();
+    env.mail
+        .add_alias("bob@other.org", env.bob.id)
+        .await
+        .unwrap();
+    // example.org lets programs through; other.org has the defaults.
+    env.mail
+        .update_attachment_policy(
+            "example.org",
+            AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["pdf".into()],
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    let message = "From: Ana <ana@example.org>\r\nTo: bob@example.org\r\nSubject: Tool\r\n\
+        MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Type: text/plain\r\n\r\nhere\r\n\
+        --b\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n";
+    for (n, rcpts) in [
+        ["bob@example.org", "bob@other.org"],
+        ["bob@other.org", "bob@example.org"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let envelope = SubmitEnvelope {
+            mail_from: "ana@example.org".into(),
+            rcpt_to: rcpts.iter().map(|s| s.to_string()).collect(),
+        };
+        let id = env
+            .mail
+            .submit(&env.ana, envelope, Arc::new(message.as_bytes().to_vec()))
+            .await
+            .unwrap()
+            .id;
+        queue.run_once(now()).await.unwrap();
+        let rcpts = env.mail.queued_recipients(&id).await.unwrap();
+        let of = |address: &str| rcpts.iter().find(|r| r.rcpt == address).unwrap();
+        assert_eq!(
+            of("bob@example.org").status,
+            RcptStatus::Delivered,
+            "{rcpts:?}"
+        );
+        let refused = of("bob@other.org");
+        assert_eq!(refused.status, RcptStatus::Failed, "{rcpts:?}");
+        assert_eq!(
+            refused.last_reply.as_deref(),
+            Some("550 5.7.1 attachment type not allowed: run.exe")
+        );
+        assert_eq!(inbox(&env, &env.bob).await.len(), n + 1);
+    }
+}
