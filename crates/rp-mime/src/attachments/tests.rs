@@ -2767,6 +2767,19 @@ fn each_reading_starts_from_the_local_header() {
     let want = unchecked("a.zip (contains a.txt)");
     assert_eq!(scan_one("a.zip", &fits_first, &p), want);
     assert_eq!(scan_one("a.zip", &missing_first, &p), want);
+    // The same readings each time, one of them missing its data.
+    let readings = |archive: &[u8]| {
+        let read = read_zip(archive, &mut fresh()).unwrap();
+        let mut found: Vec<bool> = read
+            .entries
+            .iter()
+            .map(|e| read.extract(e, Some(1), &mut fresh()).is_ok())
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(readings(&fits_first), readings(&missing_first));
+    assert!(readings(&fits_first).contains(&false));
 }
 
 #[test]
@@ -3731,7 +3744,8 @@ fn quoted_printable_is_read_each_way_readers_read_it() {
         assert!(transfer::ambiguous_qp(body), "{body:?}");
     }
     // Readings past the parser's are charged: with room for the parser's
-    // decoding and less than one more pass, the first of them stops.
+    // decoding and the check, and less than one more pass, the first of
+    // them stops.
     let raw = encoded_part(
         &headers,
         "quoted-printable",
@@ -3741,7 +3755,7 @@ fn quoted_printable_is_read_each_way_readers_read_it() {
     let part = &meta.body.children[1];
     let body = crate::decode::body(&raw, part).len();
     let mut budget = Budget {
-        searched: MAX_SEARCHED - body - body / 2,
+        searched: MAX_SEARCHED - 2 * body - body / 2,
         ..fresh()
     };
     assert!(matches!(
@@ -5224,7 +5238,10 @@ fn the_parsers_decoding_is_charged() {
     let (_, nested) = scan_counted(&attached, &[Policy::builtin()]);
     let outer = STANDARD.encode(mail_with("a.txt", &body)).len();
     // Decoded once and checked once.
-    assert!(nested.searched >= b.searched + 2 * outer, "{nested:?} {b:?}");
+    assert!(
+        nested.searched >= b.searched + 2 * outer,
+        "{nested:?} {b:?}"
+    );
 }
 
 // --- Guards no test missed (the ninth review's seeded bugs) --------------------
