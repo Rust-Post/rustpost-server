@@ -1970,9 +1970,9 @@ pub async fn recent_from(conn: &mut Conn, account: AccountId, mailbox: MailboxId
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
-/// The columns `recent`, `deleted` and `size` for the mailbox `b` of a
-/// query, each counted only if wanted and zero otherwise. Only these
-/// fixed fragments go into the SQL.
+/// The columns `recent`, `deleted`, `size` and `deleted_storage` for the
+/// mailbox `b` of a query, each counted only if wanted and zero otherwise.
+/// Only these fixed fragments go into the SQL.
 fn count_columns(wanted: CountsWanted) -> String {
     let recent = "(SELECT count(*) FROM mailbox_message m \
          WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
@@ -1984,12 +1984,18 @@ fn count_columns(wanted: CountsWanted) -> String {
     let size = "(SELECT coalesce(sum(e.size), 0)::bigint FROM mailbox_message m \
          JOIN email e ON e.account_id = m.account_id AND e.id = m.email_id \
          WHERE m.account_id = b.account_id AND m.mailbox_id = b.id)";
+    // `\Deleted` is per mailbox: a message flagged in another mailbox
+    // does not count here.
+    let deleted_storage = "(SELECT coalesce(sum(e.size), 0)::bigint FROM mailbox_message m \
+         JOIN email e ON e.account_id = m.account_id AND e.id = m.email_id \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id AND m.deleted <> 0)";
     let pick = |on: bool, column: &'static str| if on { column } else { "0::bigint" };
     format!(
-        "{} AS recent, {} AS deleted, {} AS size",
+        "{} AS recent, {} AS deleted, {} AS size, {} AS deleted_storage",
         pick(wanted.recent, recent),
         pick(wanted.deleted, deleted),
         pick(wanted.size, size),
+        pick(wanted.deleted_storage, deleted_storage),
     )
 }
 
@@ -1999,6 +2005,7 @@ fn counts_from(row: &sqlx::postgres::PgRow) -> Result<MailboxCounts> {
         recent: count("recent")? as u32,
         deleted: count("deleted")? as u32,
         size: count("size")? as u64,
+        deleted_storage: count("deleted_storage")? as u64,
     })
 }
 
