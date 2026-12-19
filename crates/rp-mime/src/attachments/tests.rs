@@ -2578,6 +2578,14 @@ fn a_directory_is_followed_header_by_header_from_its_offset() {
         .unwrap();
     archive[local + 6] = 0;
     assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
+    // A central header walked to that is for an entry on another disk
+    // lists nothing in this piece.
+    let second = archive
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .unwrap();
+    archive[second + 34..second + 36].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(scan_one("a.zip", &archive, &strict()), None);
 }
 
 #[test]
