@@ -175,6 +175,20 @@ impl Mail {
             }
         }
         let needs_blob = !groups.is_empty() || plan.redirect_fallback.is_some();
+        // Before the bytes are written and the redirect limiter is asked:
+        // local mail that cannot fit waits, and leaves nothing behind. The
+        // store checks again in the delivery's transaction, and only its
+        // answer counts (docs/quota.md 1, rules 3 and 5).
+        if needs_blob
+            && inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
+            && !self
+                .store
+                .quota(account.id)
+                .await?
+                .fits(inbound.raw.len() as u64)
+        {
+            return Err(rp_store::StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        }
         let (blob_hash, meta) = if needs_blob {
             let meta = rp_mime::encode_meta(&rp_mime::parse(&inbound.raw));
             (

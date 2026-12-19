@@ -480,6 +480,12 @@ impl Mail {
         } = placement;
         let meta = rp_mime::encode_meta(&meta);
         let size = raw.len() as u64;
+        // Before the bytes are written: a refused write would leave them
+        // behind with nothing pointing at them. The store checks again,
+        // and only its answer counts (docs/quota.md 1, rules 2 and 3).
+        if quota == QuotaCheck::Enforce && !self.store.quota(account.id).await?.fits(size) {
+            return Err(StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        }
         let blob_hash = self.blobs.put(account.org_id, raw).await?;
         let internal_date = internal_date.unwrap_or_else(|| {
             SystemTime::now()

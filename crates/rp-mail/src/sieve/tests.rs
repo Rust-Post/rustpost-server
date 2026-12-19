@@ -877,6 +877,20 @@ fn inbound<'a>(raw: &'a [u8], from: &'a str, rcpt: &'a str) -> Inbound<'a> {
     }
 }
 
+/// Files under `dir`, at any depth.
+fn files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let path = e.path();
+            if path.is_dir() { files(&path) } else { 1 }
+        })
+        .sum()
+}
+
 async fn activate(mail: &Mail, account: &Account, script: &str) -> ScriptMeta {
     let name = format!("rules{}", mail.scripts(account).await.unwrap().len());
     let (meta, _) = mail
@@ -1016,7 +1030,7 @@ async fn the_error_notice_reaches_a_full_mailbox() {
 /// all; inbound SMTP mail is not (rule 4 decided at RCPT).
 #[tokio::test(flavor = "multi_thread")]
 async fn local_mail_meets_the_quota_and_inbound_mail_does_not() {
-    let (_dir, mail, ana) = mail().await;
+    let (dir, mail, ana) = mail().await;
     let update = crate::admin::UserUpdate {
         quota_bytes: Some(Some(10)),
         ..Default::default()
@@ -1029,6 +1043,13 @@ async fn local_mail_meets_the_quota_and_inbound_mail_does_not() {
     let error = mail.deliver_inbound(&ana, &local).await.unwrap_err();
     assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
     assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+    // Rule 3: no bytes written for it either, nor for a refused APPEND.
+    assert_eq!(files(&dir.path().join("blobs")), 0);
+    let inbox = mail.mailbox(ana.id, "INBOX").await.unwrap().unwrap();
+    let raw = Arc::new(b"Subject: x\r\n\r\nmore than ten octets\r\n".to_vec());
+    let error = mail.append(&ana, inbox.id, raw, 0, None).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(files(&dir.path().join("blobs")), 0);
     let dsn = Inbound {
         source: InboundSource::Dsn,
         ..inbound(TO_ANA, "", "ana@example.org")
