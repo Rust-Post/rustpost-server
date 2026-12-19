@@ -363,8 +363,8 @@ empty object, in `capabilities` and in the account's
 - **`Email/set` `create`** and **`Email/import`**: an email that does not
   fit in the quota gets the SetError `overQuota` in `notCreated`; the other
   emails of the call are created or refused on their own.
-- There is no JMAP push yet: the webmail polls `Quota/get` (or its `state`)
-  as it does mail.
+- There is no JMAP push yet: a client polls `Quota/get` (or its `state`)
+  as it does mail. The webmail does not show the quota yet.
 
 ## Connected apps (AI access)
 

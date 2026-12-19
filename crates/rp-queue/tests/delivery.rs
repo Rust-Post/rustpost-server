@@ -628,3 +628,38 @@ async fn the_bounce_reaches_a_full_sender() {
     );
     assert!(inbox(&env, &env.bob).await.is_empty());
 }
+
+/// Two aliases of one full account in one message: both wait, neither is
+/// recorded as delivered while nothing was stored, and once there is room
+/// the account gets one copy and both are delivered (CodeRabbit on #43).
+#[tokio::test(flavor = "multi_thread")]
+async fn aliases_of_a_full_account_wait_together() {
+    let env = env().await;
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    env.mail
+        .add_alias("robert@example.org", env.bob.id)
+        .await
+        .unwrap();
+    limit(&env, &env.bob, Some(0)).await;
+    let id = submit(&env, &["bob@example.org", "robert@example.org"]).await;
+
+    queue.run_once(now()).await.unwrap();
+    let pending = env.mail.queued_recipients(&id).await.unwrap();
+    assert_eq!(pending.len(), 2);
+    for rcpt in &pending {
+        assert_eq!(rcpt.status, RcptStatus::Pending, "{rcpt:?}");
+        assert_eq!(rcpt.last_reply.as_deref(), Some("452 4.2.2 mailbox full"));
+    }
+
+    limit(&env, &env.bob, None).await;
+    let next = pending.iter().map(|r| r.next_attempt_at).max().unwrap();
+    queue.run_once(next).await.unwrap();
+    assert_eq!(inbox(&env, &env.bob).await.len(), 1);
+    assert!(
+        statuses(&env, &id)
+            .await
+            .iter()
+            .all(|(_, status, _)| *status == RcptStatus::Delivered)
+    );
+}

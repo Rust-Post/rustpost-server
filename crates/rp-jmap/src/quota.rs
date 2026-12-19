@@ -20,7 +20,11 @@
 //!    out with it: a write in between is reported again (a spurious
 //!    update, which JMAP allows), never skipped. The limit part comes from
 //!    the same read as the data.
-//! 6. `Quota/changes` from `n` to a limit is `created`, from a limit to `n`
+//! 6. The state is the data's (RFC 8620 5.1): the email state is read again
+//!    after the quota, and the reads are repeated while a write lands in
+//!    between. Only when writes keep landing is an older state handed out,
+//!    under rule 5.
+//! 7. `Quota/changes` from `n` to a limit is `created`, from a limit to `n`
 //!    `destroyed`; between two limits it is `updated`, with
 //!    `updatedProperties` `["used"]` when only the email state differs and
 //!    `null` when the limit does. A state this server could not have
@@ -93,7 +97,7 @@ fn digits(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// What `Quota/changes` reports between two states (rule 6).
+/// What `Quota/changes` reports between two states (rule 7).
 #[derive(Debug, PartialEq, Eq)]
 enum Change {
     None,
@@ -138,16 +142,30 @@ struct Snapshot {
     used: u64,
 }
 
-/// Reads the state, then the quota (rule 5); `mail` is whether the
-/// request uses the mail capability (rule 2).
+/// Rounds of reads before an older state is handed out (rule 6).
+const SNAPSHOT_TRIES: usize = 3;
+
+/// Reads the state, then the quota, then the state again (rules 5 and 6);
+/// `mail` is whether the request uses the mail capability (rule 2).
 async fn snapshot(source: &impl Source, mail: bool) -> Result<Snapshot, MethodError> {
-    let email = source.email_state().await?;
-    let quota = source.quota().await?;
-    let limit = if mail { quota.limit } else { None };
-    Ok(Snapshot {
-        state: State { email, limit },
-        used: quota.used,
-    })
+    let mut email = source.email_state().await?;
+    let mut tries = 0;
+    loop {
+        let quota = source.quota().await?;
+        let again = source.email_state().await?;
+        tries += 1;
+        // Usage moves only with the email state, so an unchanged state
+        // means no write landed between the reads: the data is the
+        // state's. Otherwise `email` is still older than the data.
+        if again == email || tries == SNAPSHOT_TRIES {
+            let limit = if mail { quota.limit } else { None };
+            return Ok(Snapshot {
+                state: State { email, limit },
+                used: quota.used,
+            });
+        }
+        email = again;
+    }
 }
 
 impl Snapshot {
@@ -171,7 +189,7 @@ impl Snapshot {
 }
 
 /// What changed since the state `since`, the current one being `now`
-/// (rule 6).
+/// (rule 7).
 fn changes_since(since: &str, now: State) -> Result<Change, MethodError> {
     let unknown = || MethodError::new("cannotCalculateChanges", "unknown state");
     let old = State::parse(since).ok_or_else(unknown)?;
@@ -515,7 +533,7 @@ mod tests {
         snapshot.state.limit.map(|limit| (snapshot.used, limit))
     }
 
-    /// Rule 5 and 6 against a client that keeps its copy in step with
+    /// Rules 5 and 7 against a client that keeps its copy in step with
     /// `Quota/get` and `Quota/changes`: whatever `Quota/changes` does not
     /// report, the client's copy still matches the account as of the new
     /// state (usage when its email state was read, the limit when the
@@ -608,6 +626,42 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// A source whose account takes one delivery right after the first
+    /// quota read: the email state moves from 1 to 2 and usage from 0 to 10.
+    struct OneWrite {
+        reads: RefCell<u32>,
+        written: RefCell<bool>,
+    }
+
+    impl Source for OneWrite {
+        async fn email_state(&self) -> Result<Seq, MethodError> {
+            Ok(if *self.written.borrow() { 2 } else { 1 })
+        }
+
+        async fn quota(&self) -> Result<Quota, MethodError> {
+            *self.reads.borrow_mut() += 1;
+            let used = if *self.written.borrow() { 10 } else { 0 };
+            *self.written.borrow_mut() = true;
+            Ok(Quota {
+                used,
+                limit: Some(100),
+            })
+        }
+    }
+
+    /// Rule 6 (CodeRabbit on #43): the data handed out is the state's.
+    #[tokio::test]
+    async fn the_state_is_the_datas() {
+        let source = OneWrite {
+            reads: RefCell::new(0),
+            written: RefCell::new(false),
+        };
+        let snapshot = snapshot(&source, true).await.unwrap();
+        assert_eq!(snapshot.state.text(), "2-100");
+        assert_eq!(snapshot.used, 10);
+        assert_eq!(*source.reads.borrow(), 2);
     }
 
     #[tokio::test]

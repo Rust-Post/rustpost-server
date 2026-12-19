@@ -26,8 +26,12 @@ docs/crypto.md).
    reference, keyword, change log entry, queued redirect or vacation reply,
    and no moved counter. The whole transaction rolls back. What happens
    before it stays, as for any failed delivery: the message bytes in the
-   blob store (collected later), a folder a filter made with
-   `fileinto :create`, and the redirect rate limiter's tokens.
+   blob store, which stay until blob garbage collection exists
+   (docs/storage.md 1), a folder a filter made with `fileinto :create`,
+   and the redirect rate limiter's tokens. APPEND, JMAP and local
+   delivery read the quota before they write the bytes, so they leave
+   bytes behind only when another write takes the room in between (or a
+   filter files several copies); a refused note always leaves its bytes.
 4. **Mail accepted from outside is never lost to the quota.** Inbound SMTP
    decides at RCPT: an account with `quota_used + declared > quota_bytes`
    gets `452 4.2.2 mailbox full`, where `declared` is the `SIZE=` of MAIL
