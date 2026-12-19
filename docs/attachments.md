@@ -432,7 +432,9 @@ words without a close, tens of thousands of name parameters, folds and
 bare CRs, ambiguous quoted-printable, non-canonical base64, many parts, a
 body without its boundary, nested ZIPs, deflate bombs, 7z headers of
 many folders, of folders of many coders or of unpack info given again
-and again, many header fields, many empty parts) and bounds the work the
+and again, RAR 5 extra areas, 7z archive properties and unpacked
+headers, and ZIP extra fields that many headers found at many signatures
+share, many header fields, many empty parts) and bounds the work the
 scan counts (bytes read, compared, searched or written, tables set up)
 and the memory it holds (names, decoded readings, extracted entries, the
 parse of each message) by a constant times the message's size plus what
@@ -440,8 +442,11 @@ these limits allow. Because that is the scan's own count, the same test
 checks the count: each message is scanned in a process of its own, and
 the peak resident memory the operating system reports for it, past that
 of a process that only reads the message, must be at most twice what
-the scan counted plus 4 MiB. Memory the scan keeps and does not count
-fails it. Work that no limit charges, or that grows faster than the
+the scan counted plus 4 MiB (release builds); and the time the scan
+takes must be at most 400 times what a search of as many bytes as the
+work it counted takes in the same process. Memory the scan keeps and
+does not count, and passes over bytes it does not charge (one for each
+of many headers or signatures), fail it. Work that no limit charges, or that grows faster than the
 message, fails the test instead of costing time. No clock is read, so
 the test sees only the work the scan reports: a pass that reports
 nothing is invisible to it. As a backstop for those, a release build

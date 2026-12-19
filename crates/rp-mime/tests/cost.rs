@@ -11,7 +11,7 @@
 //!   `WORK_FIXED`.
 //!
 //! The scan's own count of what it holds is checked against what the
-//! process really holds: [`the_scan_holds_what_it_counts`] runs each
+//! process really holds: [`the_scan_costs_what_it_counts`] runs each
 //! message's scan in a child process and reads its peak resident memory
 //! from the operating system.
 //!
@@ -409,6 +409,115 @@ fn seven_z_coders(size: usize) -> Vec<u8> {
     message(&[attachment("a.7z", &seven_z(&h))])
 }
 
+/// A RAR 5 variable-length integer in four bytes, whatever its value.
+fn vint4(out: &mut Vec<u8>, n: usize) {
+    for i in 0..3 {
+        out.push(((n >> (7 * i)) & 0x7f) as u8 | 0x80);
+    }
+    out.push(((n >> 21) & 0x7f) as u8);
+}
+
+/// RAR 5 signatures in the first half of a file, each with a file header
+/// that runs to the end of the file, whose extra area is the same run of
+/// small records after them all: each header walks it (review of #42).
+fn rar5_extra_records(size: usize) -> Vec<u8> {
+    const BLOCK: usize = 22;
+    let raw = raw_for(size);
+    let starts = raw / 2 / BLOCK;
+    let records = (raw - starts * BLOCK) / 2;
+    let mut data = Vec::new();
+    for i in 0..starts {
+        data.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+        data.extend_from_slice(&[0; 4]);
+        // The header, from its type to the end of the file.
+        vint4(&mut data, (starts - i) * BLOCK - 16 + 2 * records);
+        // A file header with an extra area: the records.
+        data.extend_from_slice(&[0x02, 0x01]);
+        vint4(&mut data, 2 * records);
+    }
+    for _ in 0..records {
+        data.extend_from_slice(&[0x01, 0x00]);
+    }
+    message(&[attachment("a.bin", &data)])
+}
+
+/// 7z signatures in the first half of a file, each pointing at the same
+/// header after them: archive properties, as many as fit.
+fn seven_z_properties(size: usize) -> Vec<u8> {
+    let raw = raw_for(size);
+    let starts = raw / 2 / 32;
+    let shared = starts * 32;
+    let mut header = vec![0x01, 0x02];
+    while shared + header.len() + 4 < raw {
+        header.extend_from_slice(&[0x19, 0x00]);
+    }
+    header.extend_from_slice(&[0x00, 0x00]);
+    let mut data = Vec::new();
+    for i in 0..starts {
+        data.extend_from_slice(b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0");
+        data.extend_from_slice(&((shared - 32 * i - 32) as u64).to_le_bytes());
+        data.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        data.extend_from_slice(&[0; 4]);
+    }
+    data.extend_from_slice(&header);
+    message(&[attachment("a.bin", &data)])
+}
+
+/// 7z signatures in the first half of a file, each with an encoded header
+/// that stores its header in the same packed stream after them all: each
+/// unpacks it and reads what it unpacked.
+fn seven_z_unpacked_again(size: usize) -> Vec<u8> {
+    const BLOCK: usize = 32 + 27;
+    let raw = raw_for(size);
+    let starts = raw / 2 / BLOCK;
+    let shared = starts * BLOCK;
+    let mut header = vec![0x01, 0x02];
+    while shared + header.len() + 4 < raw {
+        header.extend_from_slice(&[0x19, 0x00]);
+    }
+    header.extend_from_slice(&[0x00, 0x00]);
+    let mut data = Vec::new();
+    for i in 0..starts {
+        // The packed stream, from the end of this signature header.
+        let pack_pos = (shared - BLOCK * i - 32) as u32;
+        let mut encoded = vec![0x17, 0x06];
+        number7z(&mut encoded, pack_pos);
+        encoded.extend_from_slice(&[0x01, 0x09]);
+        number7z(&mut encoded, header.len() as u32);
+        encoded.extend_from_slice(&[0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C]);
+        number7z(&mut encoded, header.len() as u32);
+        encoded.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(encoded.len(), 27);
+        data.extend_from_slice(b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0");
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+        data.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(&encoded);
+    }
+    data.extend_from_slice(&header);
+    message(&[attachment("a.bin", &data)])
+}
+
+/// Central headers one after the other, each with the largest extra field,
+/// which runs over the headers after it into as many small records as
+/// fit.
+fn zip_extra_records(size: usize) -> Vec<u8> {
+    let raw = raw_for(size);
+    let headers = raw / 2 / 46;
+    let mut data = Vec::new();
+    for _ in 0..headers {
+        data.extend_from_slice(b"PK\x01\x02");
+        data.extend_from_slice(&[0; 24]);
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&u16::MAX.to_le_bytes());
+        data.extend_from_slice(&[0; 14]);
+    }
+    while data.len() + 4 <= raw {
+        data.extend_from_slice(&[0x99, 0x99, 0, 0]);
+    }
+    message(&[attachment("a.zip", &data)])
+}
+
 /// One stored local header and as many central headers pointing at it as
 /// fit, each with a size of its own that fits: as many readings.
 fn zip_distinct_readings(size: usize) -> Vec<u8> {
@@ -574,6 +683,15 @@ fn empty_names(size: usize) -> Vec<u8> {
     message(&[attachment("photos.bin", &data)])
 }
 
+/// Generators whose messages make the scan search as much as
+/// [`MAX_SEARCHED`] allows, whatever their size.
+const SEARCH_THE_LIMIT: &[&str] = &[
+    "RAR 5 extra areas shared by many headers",
+    "7z archive properties read from many signatures",
+    "7z headers unpacked again and again",
+    "ZIP extra fields of many records",
+];
+
 fn generators() -> Vec<(&'static str, Generator)> {
     vec![
         ("empty names sharing their bytes", empty_names),
@@ -613,6 +731,19 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ("a 7z digest list of many files", seven_z_digests),
         ("7z unpack info again and again", seven_z_unpack_blocks),
         ("7z folders of 64 coders", seven_z_coders),
+        (
+            "RAR 5 extra areas shared by many headers",
+            rar5_extra_records,
+        ),
+        (
+            "7z archive properties read from many signatures",
+            seven_z_properties,
+        ),
+        (
+            "7z headers unpacked again and again",
+            seven_z_unpacked_again,
+        ),
+        ("ZIP extra fields of many records", zip_extra_records),
         ("ZIP readings of many sizes", zip_distinct_readings),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
@@ -672,7 +803,14 @@ fn the_scan_costs_at_most_linear_work_and_memory() {
     };
     let mut failures = Vec::new();
     for (name, generate) in generators() {
-        for size in [64 << 10, 256 << 10, 1 << 20] {
+        // Those that search to the limit at every size: in a debug build
+        // only the smallest, which reaches it too.
+        let sizes: &[usize] = if cfg!(debug_assertions) && SEARCH_THE_LIMIT.contains(&name) {
+            &[64 << 10]
+        } else {
+            &[64 << 10, 256 << 10, 1 << 20]
+        };
+        for &size in sizes {
             let raw = generate(size);
             let len = raw.len();
             take_work();
@@ -695,8 +833,9 @@ fn the_scan_costs_at_most_linear_work_and_memory() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Set in a child process of [`the_scan_holds_what_it_counts`]: the file
-/// of the message, and whether to scan it (`1`) or only read it (`0`).
+/// Set in a child process of [`the_scan_costs_what_it_counts`]: the file
+/// of the message, and whether to only read it (`0`), scan it once for
+/// its memory (`1`), or three times for its time (`2`).
 const CHILD: &str = "RP_MIME_COST_CHILD";
 /// Resident bytes a scan may add for each byte it counts as held: a
 /// buffer's slack past its length, a map's empty slots, the allocator's
@@ -705,6 +844,12 @@ const RESIDENT_PER_HELD: usize = 2;
 /// Resident bytes a scan may add whatever it holds: the stacks of its
 /// threads, the allocator's arenas, the pages a run touches and frees.
 const RESIDENT_FIXED: usize = 4 * MIB;
+/// Time a scan may take for each unit of work it counts, in units of the
+/// time a search takes per byte: a decoder's or a parser's step costs more
+/// than a search's.
+const TIME_PER_WORK: f64 = 400.0;
+/// Time a scan may take whatever its work: starting up, the clock's grain.
+const TIME_FIXED: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The process's peak resident memory, where the system says it of the
 /// process itself (Linux: `VmHWM`).
@@ -716,15 +861,20 @@ fn own_peak() -> Option<usize> {
 }
 
 /// What a child process held at most, as the system saw it, and what its
-/// scan counted as held.
+/// scan counted as held; the work its scan counted, the time the scan
+/// took (the best of three), and the time a search of every byte of the
+/// message took (the best of three).
 struct Peak {
     resident: usize,
     held: usize,
+    work: usize,
+    took: std::time::Duration,
+    searched: std::time::Duration,
 }
 
 /// Runs this test's child with the message in `file`: elsewhere than
 /// Linux, under time(1), which reports the child's peak.
-fn child_peak(file: &std::path::Path, scan: bool) -> Option<Peak> {
+fn child_peak(file: &std::path::Path, scan: u8) -> Option<Peak> {
     let exe = std::env::current_exe().unwrap();
     let linux = own_peak().is_some();
     let mut command = if linux {
@@ -738,13 +888,13 @@ fn child_peak(file: &std::path::Path, scan: bool) -> Option<Peak> {
     };
     command
         .args([
-            "the_scan_holds_what_it_counts",
+            "the_scan_costs_what_it_counts",
             "--exact",
             "--nocapture",
             "--test-threads",
             "1",
         ])
-        .env(CHILD, format!("{},{}", file.display(), u8::from(scan)));
+        .env(CHILD, format!("{},{scan}", file.display()));
     let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -754,7 +904,10 @@ fn child_peak(file: &std::path::Path, scan: bool) -> Option<Peak> {
         .find_map(|l| l.split_once("PEAK ").map(|(_, rest)| rest))
         .unwrap_or_else(|| panic!("{stdout}"));
     let mut fields = line.split_whitespace().map(|f| f.parse::<usize>().unwrap());
-    let (own, held) = (fields.next().unwrap(), fields.next().unwrap());
+    let mut field = || fields.next().unwrap();
+    let (own, held, work) = (field(), field(), field());
+    let nanos = |n: usize| std::time::Duration::from_nanos(n as u64);
+    let (took, searched) = (nanos(field()), nanos(field()));
     let resident = if linux {
         own
     } else {
@@ -766,19 +919,38 @@ fn child_peak(file: &std::path::Path, scan: bool) -> Option<Peak> {
             .and_then(|n| n.parse().ok())
             .unwrap_or_else(|| panic!("{stderr}"))
     };
-    Some(Peak { resident, held })
+    Some(Peak {
+        resident,
+        held,
+        work,
+        took,
+        searched,
+    })
 }
 
-/// What the scan counts as held ([`take_peak_held`]) is what it holds:
-/// each generator's message is scanned in a child process, and the peak
-/// resident memory the system reports for it, past that of a child that
-/// only reads the message, is at most `RESIDENT_PER_HELD` x the count +
-/// `RESIDENT_FIXED`, and within the bound by size of
-/// [`the_scan_costs_at_most_linear_work_and_memory`]. Memory the scan
-/// keeps and does not count (review of #42: 7z folders kept across
-/// sections) passes these lines at some size.
+/// What the scan counts as held ([`take_peak_held`]) is what it holds,
+/// and the work it counts ([`take_work`], what it charges) is what it
+/// does. Each generator's message is scanned in a child process.
+///
+/// - The peak resident memory the system reports for it, past that of a
+///   child that only reads the message, is at most `RESIDENT_PER_HELD` x
+///   the count + `RESIDENT_FIXED`, and within the bound by size of
+///   [`the_scan_costs_at_most_linear_work_and_memory`].
+/// - The time the scan takes is at most
+///   `TIME_PER_WORK` times what a search of as many bytes as the work it
+///   counted (and the message) takes, + `TIME_FIXED`: the time of a
+///   search of the message, measured in the same process, is the unit.
+///
+/// Memory the scan keeps and does not count (review of #42: 7z folders
+/// kept across sections), and passes over bytes it does not charge
+/// (review of #42: RAR 5 extra areas walked once for every signature)
+/// pass these lines at some size.
 #[test]
-fn the_scan_holds_what_it_counts() {
+#[cfg_attr(
+    debug_assertions,
+    ignore = "a scan per process per size: release builds only, as time is measured too"
+)]
+fn the_scan_costs_what_it_counts() {
     let strict = Policy {
         block_encrypted: true,
         ..Policy::builtin()
@@ -787,10 +959,41 @@ fn the_scan_holds_what_it_counts() {
         let (file, scan_it) = spec.rsplit_once(',').unwrap();
         let raw = std::fs::read(file).unwrap();
         take_peak_held();
-        if scan_it == "1" {
+        take_work();
+        let mut took = std::time::Duration::MAX;
+        // One scan for its memory (`1`), or three for their time (`2`):
+        // the memory a process keeps after a scan would add to the next.
+        let runs = match scan_it {
+            "1" => 1,
+            "2" => 3,
+            _ => 0,
+        };
+        let mut work = 0;
+        for _ in 0..runs {
+            let start = std::time::Instant::now();
             let _ = scan(&raw, &strict);
+            took = took.min(start.elapsed());
+            work = take_work();
         }
-        println!("PEAK {} {}", own_peak().unwrap_or(0), take_peak_held());
+        let held = take_peak_held();
+        let searched = (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let found = std::hint::black_box(&raw)
+                    .iter()
+                    .filter(|&&b| b == b'P')
+                    .count();
+                std::hint::black_box(found);
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        println!(
+            "PEAK {} {held} {work} {} {}",
+            own_peak().unwrap_or(0),
+            took.as_nanos().min(u128::from(u64::MAX)),
+            searched.as_nanos()
+        );
         return;
     }
     let mut failures = Vec::new();
@@ -802,27 +1005,39 @@ fn the_scan_holds_what_it_counts() {
                 std::process::id()
             ));
             std::fs::write(&file, &raw).unwrap();
-            let read = child_peak(&file, false);
-            let scanned = child_peak(&file, true);
+            let read = child_peak(&file, 0);
+            let scanned = child_peak(&file, 1);
+            let timed = child_peak(&file, 2);
             std::fs::remove_file(&file).unwrap();
-            let (Some(read), Some(scanned)) = (read, scanned) else {
+            let (Some(read), Some(scanned), Some(timed)) = (read, scanned, timed) else {
                 eprintln!("no peak memory to read on this system");
                 return;
             };
             let added = scanned.resident.saturating_sub(read.resident);
             let by_held = RESIDENT_PER_HELD * scanned.held + RESIDENT_FIXED;
             let by_size = MEMORY_PER_BYTE * raw.len() + MEMORY_FIXED;
+            // What searching as many bytes as the scan counted takes.
+            let per_byte = timed.searched.as_secs_f64() / raw.len() as f64;
+            let by_work = std::time::Duration::from_secs_f64(
+                TIME_PER_WORK * per_byte * (timed.work + raw.len()) as f64,
+            ) + TIME_FIXED;
             println!(
-                "{name} at {} bytes: resident {added}, held {}",
+                "{name} at {} bytes: resident {added}, held {}, took {:?}, work {}, \
+                 searched {:?}",
                 raw.len(),
-                scanned.held
+                scanned.held,
+                timed.took,
+                timed.work,
+                timed.searched
             );
-            if added > by_held || added > by_size {
+            if added > by_held || added > by_size || timed.took > by_work {
                 failures.push(format!(
                     "{name} at {} bytes: resident {added} (held {}, bound {by_held}; \
-                     by size {by_size})",
+                     by size {by_size}); took {:?} (work {}, bound {by_work:?})",
                     raw.len(),
-                    scanned.held
+                    scanned.held,
+                    timed.took,
+                    timed.work
                 ));
                 break;
             }
