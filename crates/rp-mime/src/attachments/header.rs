@@ -57,6 +57,8 @@ fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field
             }
         }
     }
+    // The lines, and the fields made of them, held while they are read.
+    let _lines = cost::Held::new(16 * lines.len() + 2 * header.len());
     let mut out: Vec<(String, String, String)> = Vec::new();
     for line in lines {
         let folded = line.starts_with([' ', '\t']);

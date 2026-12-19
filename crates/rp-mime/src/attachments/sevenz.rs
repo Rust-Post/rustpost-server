@@ -78,6 +78,7 @@ fn top(data: &[u8], header: &[u8], budget: &mut Budget, unpack: bool) -> Result<
                 return Err(Fail::Unreadable);
             }
             let decoded = info.unpack_first(data, budget)?;
+            let _decoded = super::cost::Held::new(decoded.len());
             top(data, &decoded, budget, false)
         }
         _ => Err(Fail::Unreadable),
@@ -248,7 +249,7 @@ fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
                                 (0..count).map(|_| r.number()).collect::<Option<_>>()?;
                         }
                         K_CRC => {
-                            r.digests(count)?;
+                            r.skip_digests(count)?;
                         }
                         _ => return None,
                     }
@@ -312,18 +313,27 @@ fn substreams(r: &mut Reader<'_>, info: &Streams) -> Option<()> {
         }
         tag = r.byte()?;
     }
+    // The files whose CRC their folder's does not give: counted once,
+    // however many kCRC tags follow (the work stays linear in the header).
+    let mut unknown = None;
     loop {
         match tag {
             K_END => return Some(()),
             K_CRC => {
-                let mut unknown = 0usize;
-                for (i, &n) in files.iter().enumerate() {
-                    let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
-                    if !known {
-                        unknown = unknown.checked_add(usize::try_from(n).ok()?)?;
+                let count = match unknown {
+                    Some(count) => count,
+                    None => {
+                        let mut count = 0usize;
+                        for (i, &n) in files.iter().enumerate() {
+                            let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
+                            if !known {
+                                count = count.checked_add(usize::try_from(n).ok()?)?;
+                            }
+                        }
+                        *unknown.insert(count)
                     }
-                }
-                r.digests(unknown)?;
+                };
+                r.skip_digests(count)?;
             }
             _ => return None,
         }
@@ -436,21 +446,44 @@ impl<'a> Reader<'a> {
     }
 
     /// A digest list: all-defined byte or a bit vector, then a CRC each.
-    /// Which of `count` items have a CRC, the CRCs skipped.
+    /// Which of `count` items (at most [`MAX_ENTRIES`]: folders) have a
+    /// CRC, the CRCs skipped.
     fn digests(&mut self, count: usize) -> Option<Vec<bool>> {
-        let defined: Vec<bool> = if self.byte()? != 0 {
-            // The CRCs first: a count the header cannot hold is refused
-            // before anything is made for it.
-            self.take(count.checked_mul(4)?)?;
-            return Some(vec![true; count]);
+        if count > MAX_ENTRIES {
+            return None;
+        }
+        let start = self.at;
+        let all = self.byte()? != 0;
+        let bits = if all {
+            &[][..]
+        } else {
+            self.take(count.div_ceil(8))?
+        };
+        let defined = (0..count)
+            .map(|i| all || bits[i / 8] & (0x80 >> (i % 8)) != 0)
+            .collect();
+        self.at = start;
+        self.skip_digests(count)?;
+        Some(defined)
+    }
+
+    /// `count` items' digests skipped, nothing kept: a bit vector is read
+    /// a byte at a time, whatever the count.
+    fn skip_digests(&mut self, count: usize) -> Option<()> {
+        let defined = if self.byte()? != 0 {
+            count
         } else {
             let bits = self.take(count.div_ceil(8))?;
-            (0..count)
-                .map(|i| bits[i / 8] & (0x80 >> (i % 8)) != 0)
-                .collect()
+            let mut defined = bits.iter().map(|b| b.count_ones() as usize).sum::<usize>();
+            // Bits past `count` in the last byte are not items.
+            if !count.is_multiple_of(8)
+                && let Some(last) = bits.last()
+            {
+                defined -= (last & (0xFF >> (count % 8))).count_ones() as usize;
+            }
+            defined
         };
-        let n = defined.iter().filter(|d| **d).count();
-        self.take(n.checked_mul(4)?)?;
-        Some(defined)
+        self.take(defined.checked_mul(4)?)?;
+        Some(())
     }
 }

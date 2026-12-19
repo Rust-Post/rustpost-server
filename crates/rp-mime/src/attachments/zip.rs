@@ -205,6 +205,10 @@ impl<'a> Archive<'a> {
     ) -> Result<Self, Fail> {
         budget.search(data.len())?;
         let found = sweep(data);
+        // What the sweep found, and the set of local headers made of it.
+        let signatures = found.locals.len() + found.centrals.len() + found.ends.len();
+        let _found =
+            super::cost::Held::new(16 * (signatures + found.all.len()) + 48 * found.locals.len());
         let ends = ends(data, &found.ends, budget)?;
         let mut readable = ends.any;
         // The walk's index, held while the archive is read.
@@ -234,7 +238,7 @@ impl<'a> Archive<'a> {
             };
             readable = true;
             header.names = bytes_of.names(budget)?;
-            held.add(bytes(&header.names));
+            held.add(bytes(&header.names) + HEADER_BYTES);
             let listed = ends.lists(at, header.disk);
             let local = ends.shifts_for(at).find_map(|shift| {
                 let local = usize::try_from(offset.checked_add(shift)?).ok()?;
@@ -260,7 +264,7 @@ impl<'a> Archive<'a> {
                 readable = true;
                 entry.names = bytes_of.names(budget)?;
                 entry.listed = followed.contains(&at);
-                held.add(2 * bytes(&entry.names));
+                held.add(2 * (bytes(&entry.names) + HEADER_BYTES));
                 locals.insert(at, entry.clone());
                 entries.insert(at, entry);
             }
@@ -278,7 +282,10 @@ impl<'a> Archive<'a> {
         let mut lost: Vec<Entry> = Vec::new();
         // The readings of each local header so far, by how they read it:
         // the entry itself (`None`) or one in `lost`.
-        let mut readings: BTreeMap<usize, Vec<(Reading, Option<usize>)>> = BTreeMap::new();
+        // Looked up by how it is read, so that matching a reading costs the
+        // same however many there are.
+        let mut readings: BTreeMap<usize, std::collections::HashMap<Reading, Option<usize>>> =
+            BTreeMap::new();
         for (header, listed, local) in centrals {
             let Some(at) = local.filter(|l| listed && entries.contains_key(l)) else {
                 lost.push(Entry {
@@ -304,7 +311,8 @@ impl<'a> Archive<'a> {
                 let own = (base.method, base.data, base.cut);
                 if base.listed && own != key {
                     let names = charged_copy(&base.names, budget, &mut held)?;
-                    known.push((own, Some(lost.len())));
+                    held.add(READING_BYTES);
+                    known.insert(own, Some(lost.len()));
                     lost.push(Entry {
                         names,
                         ..base.clone_without_names()
@@ -316,10 +324,11 @@ impl<'a> Archive<'a> {
                     ..read
                 };
                 entry.names.extend(local_names);
-                known.push((key, None));
+                held.add(READING_BYTES);
+                known.insert(key, None);
                 continue;
             }
-            match known.iter().find(|(k, _)| *k == key).map(|(_, at)| *at) {
+            match known.get(&key).copied() {
                 Some(None) => {
                     entry.encrypted |= read.encrypted;
                     entry.names.extend(header.names);
@@ -331,7 +340,8 @@ impl<'a> Archive<'a> {
                 None => {
                     let mut names = header.names;
                     names.extend(charged_copy(&base.names, budget, &mut held)?);
-                    known.push((key, Some(lost.len())));
+                    held.add(READING_BYTES);
+                    known.insert(key, Some(lost.len()));
                     lost.push(Entry { names, ..read });
                 }
             }
@@ -488,6 +498,13 @@ pub(super) fn inflate_in_steps(fed: &[u8], limit: usize, step: usize) -> (Vec<u8
 /// short.
 type Reading = (u16, Option<(usize, usize)>, bool);
 
+/// What a header's entry holds besides its names (its fields, its place
+/// in the lists and maps that keep it), for [`Held`](super::cost::Held).
+const HEADER_BYTES: usize = 192;
+
+/// What a reading's place in the index of readings holds, for [`Held`](super::cost::Held).
+const READING_BYTES: usize = 64;
+
 /// `names` again, each charged as a name and held.
 fn charged_copy(
     names: &[String],
@@ -621,22 +638,39 @@ pub(super) fn walk_index_len(data: &[u8]) -> usize {
     ends.walked.len() + ends.shared.len()
 }
 
+/// Whether the end records of `data` list a central header at `at` for
+/// an entry on disk `disk` (tests).
+#[cfg(test)]
+pub(super) fn listed_by_ends(data: &[u8], at: usize, disk: u32) -> bool {
+    let found = sweep(data);
+    ends(data, &found.ends, &mut Budget::default()).is_ok_and(|ends| ends.lists(at, disk))
+}
+
 fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
     let mut directories = Vec::new();
     let mut walked = std::collections::HashMap::new();
     let mut shared = HashSet::new();
     let mut any = false;
+    let mut walks = Vec::new();
     for &eocd in records {
         let Some((shift, (start, end, disk), offset)) = shift(data, eocd, budget)? else {
             continue;
         };
         any = true;
         directories.push((start, end, shift, disk));
-        // Readers find a directory by its size before the end record (its
-        // range, above), or, when that leads nowhere, by its offset: from
-        // there they read one central header after the other until
-        // something else.
-        let mut at = usize::try_from(offset).unwrap_or(usize::MAX);
+        walks.push((end, usize::try_from(offset).unwrap_or(usize::MAX), disk));
+    }
+    // Readers find a directory by its size before the end record (its
+    // range, above), or, when that leads nowhere, by its offset: from there
+    // they read one central header after the other until something else,
+    // or the record. The walks go farthest-reaching first: one that meets
+    // what an earlier walk of its disk (or of two disks) reached has
+    // nothing more to learn, since that walk went at least as far. So
+    // what is listed does not depend on the order of the records, and
+    // each central header is walked at most twice.
+    walks.sort_unstable_by(|a, b| b.cmp(a));
+    for (end, offset, disk) in walks {
+        let mut at = offset;
         while at < end {
             budget.search(CENTRAL.len())?;
             if !has(data, at, CENTRAL) {

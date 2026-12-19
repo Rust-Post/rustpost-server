@@ -166,6 +166,8 @@ struct Model {
     rep_len: Len,
     state: usize,
     reps: [usize; 4],
+    /// The literal table, held while the model lives.
+    _held: super::cost::Held,
 }
 
 /// Literal context, literal position and position bits from the
@@ -187,6 +189,7 @@ impl Model {
         let mut literal = std::mem::take(&mut self.literal);
         literal.clear();
         literal.resize(0x300 << (lc + lp), PROB_INIT);
+        // The old table's hold goes as the new one's comes.
         *self = Self::new_with(lc, lp, pb, literal);
     }
 
@@ -195,7 +198,9 @@ impl Model {
     }
 
     fn new_with(lc: u32, lp: u32, pb: u32, literal: Vec<u16>) -> Self {
+        let held = super::cost::Held::new(2 * literal.len());
         Self {
+            _held: held,
             lc,
             lp,
             pb,

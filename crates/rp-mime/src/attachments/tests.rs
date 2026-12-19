@@ -1883,6 +1883,37 @@ fn main_7z_streams_after_additional_ones_with_substreams_are_read() {
 }
 
 #[test]
+fn substream_crcs_are_asked_only_for_files_their_folder_does_not_check() {
+    // One stored folder; main streams of one AES folder after.
+    let copy = [0x01, 0x01, 0x00];
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    let build = |folder_crc: bool, files: u8, crcs: usize| {
+        let mut additional = streams_with(&copy, 1);
+        additional.pop(); // the StreamsInfo's kEnd, after the substreams
+        if folder_crc {
+            // Before the unpack info's kEnd: the folder's CRC.
+            let end = additional.len() - 1;
+            additional.splice(end..end, [0x0A, 0x01, 0x11, 0x11, 0x11, 0x11]);
+        }
+        additional.extend_from_slice(&[0x08, 0x0D, files, 0x0A, 0x01]);
+        additional.extend(std::iter::repeat_n(0x11u8, 4 * crcs));
+        additional.extend_from_slice(&[0x00, 0x00]);
+        let mut header = vec![0x01, 0x03];
+        header.extend_from_slice(&additional);
+        header.push(0x04);
+        header.extend_from_slice(&streams_with(&aes, 1));
+        header.push(0x00);
+        sevenz::encrypted(&seven_z(&header), &mut fresh())
+    };
+    // One file whose folder gives its CRC: none asked.
+    assert_eq!(build(true, 1, 0), Ok(true));
+    // One file, no folder CRC: one asked.
+    assert_eq!(build(false, 1, 1), Ok(true));
+    // Two files: both asked, the folder's CRC notwithstanding.
+    assert_eq!(build(true, 2, 2), Ok(true));
+}
+
+#[test]
 fn a_7z_section_no_writer_makes_is_unreadable() {
     let copy = [0x01, 0x01, 0x00];
     let read = |next: u8| {
@@ -1932,8 +1963,8 @@ fn checking_a_body_is_charged_like_decoding_it() {
         transfer::readings(&raw, part, &mut budget),
         Err(Fail::Limit)
     ));
-    // And an attached message's: its base64 is checked once its decoding
-    // is charged.
+    // And the check of an attached message's base64, in `consistent` (its
+    // decoding's own charge is the_parsers_decoding_is_charged's).
     let inner = message(&[]);
     let raw = message(&[("Content-Type: message/rfc822", &inner)]);
     let meta = crate::parse(&raw);
@@ -2796,6 +2827,99 @@ fn readings_that_agree_keep_every_encryption() {
 }
 
 #[test]
+fn a_reading_of_its_own_keeps_every_encryption_of_those_that_agree_with_it() {
+    // Readings 5, 4, 4: the second 4 agrees with the first and says it is
+    // encrypted.
+    let mut archive = read_by("a.txt", 5, b"hello", &[5, 4, 4]);
+    let third = archive
+        .windows(4)
+        .rposition(|w| w == b"PK\x01\x02")
+        .unwrap();
+    archive[third + 8] = 1;
+    assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn the_scanners_working_memory_is_held() {
+    let peak_of = |f: &dyn Fn()| {
+        cost::take_peak_held();
+        f();
+        cost::take_peak_held()
+    };
+    // A ZIP's headers: each entry's fields and names, what the sweep
+    // found, the readings.
+    let names: Vec<String> = (0..100).map(|i| format!("n{i:04}.txt")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|n| file(n, b"")).collect();
+    let archive = zip(&entries);
+    let name_bytes = NAME_OVERHEAD + 9;
+    let headers = 100 * (192 + name_bytes) + 2 * 100 * (192 + name_bytes);
+    let found = 16 * (201 + 201) + 48 * 100;
+    let readings = 64 * 100;
+    let peak = peak_of(&|| drop(read_zip(&archive, &mut fresh()).unwrap()));
+    assert!(
+        peak >= headers + found + readings,
+        "{peak} {headers} {found} {readings}"
+    );
+    // A header block's lines.
+    let header = "a:b\r\n".repeat(1000);
+    let peak = peak_of(&|| {
+        let _ = header::sweep(header.as_bytes(), &mut fresh());
+    });
+    assert!(peak >= 16 * 1000 + 2 * header.len(), "{peak}");
+    // An LZMA model's literal table (lc 3, lp 0: 0x300 << 3 entries).
+    let packed = fixture("lzma-header.7z");
+    let peak = peak_of(&|| {
+        let _ = sevenz::encrypted(&packed, &mut fresh());
+    });
+    assert!(peak >= 2 * (0x300 << 3), "{peak}");
+    // A 7z header unpacked (stored): the header it gives.
+    let mut plain = vec![0x01, 0x00];
+    plain.resize(5000, 0);
+    let mut encoded = vec![0x17, 0x06, 0x00, 0x01, 0x09];
+    encoded.extend_from_slice(&[0x80 | (5000u16 >> 8) as u8, (5000u16 & 0xFF) as u8]);
+    encoded.extend_from_slice(&[0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C]);
+    encoded.extend_from_slice(&[0x80 | (5000u16 >> 8) as u8, (5000u16 & 0xFF) as u8]);
+    encoded.extend_from_slice(&[0x00, 0x00]);
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&plain);
+    archive.extend_from_slice(&encoded);
+    assert_eq!(sevenz::encrypted(&archive, &mut fresh()), Ok(false));
+    let peak = peak_of(&|| {
+        let _ = sevenz::encrypted(&archive, &mut fresh());
+    });
+    assert!(peak >= plain.len(), "{peak}");
+}
+
+#[test]
+fn the_walk_index_is_held() {
+    // Central headers only (no local header: no reading), found by a walk
+    // from the offset, or not found at all (an offset into nothing): the
+    // archives differ by the walk's index alone.
+    let names: Vec<String> = (0..200).map(|i| format!("{i}.txt")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|n| file(n, b"")).collect();
+    let full = zip(&entries);
+    let first = full.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let eocd = full.len() - 22;
+    let centrals = full[first..eocd].to_vec();
+    let with = |offset: u32| [centrals.clone(), walked_record(0, offset)].concat();
+    let peak = |archive: &[u8]| {
+        cost::take_peak_held();
+        let read = read_zip(archive, &mut fresh()).unwrap();
+        let peak = cost::take_peak_held();
+        drop(read);
+        peak
+    };
+    let walked = with(0);
+    let unwalked = with(1);
+    assert_eq!(zip::walk_index_len(&walked), 200);
+    assert_eq!(zip::walk_index_len(&unwalked), 0);
+    assert!(peak(&walked) >= peak(&unwalked) + 32 * 200);
+}
+
+#[test]
 fn a_reading_of_its_own_holds_and_charges_its_names() {
     // A long local name, and readings that each differ: each keeps the
     // central header's name and the local header's again, charged to the
@@ -2961,6 +3085,109 @@ fn the_walk_index_holds_each_central_header_at_most_twice() {
         archive.extend_from_slice(&other);
     }
     assert!(zip::walk_index_len(&archive) <= 2 * 100);
+}
+
+/// An end record of disk `disk` whose directory starts at `offset`, with
+/// a size that lists nothing (3): only a walk from the offset finds it.
+fn walked_record(disk: u16, offset: u32) -> Vec<u8> {
+    let mut out = b"PK\x05\x06".to_vec();
+    out.extend_from_slice(&disk.to_le_bytes());
+    out.extend_from_slice(&[0; 6]);
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn a_shorter_walk_does_not_stop_a_longer_one() {
+    // a.txt at 0; its central header c1 at 37, whose comment holds an end
+    // record R1 (disk 0, offset 37) that walks c1 only; c2, the same entry
+    // with the encrypted flag; the last end record R4 (disk 0, offset 37)
+    // walks c1 and c2.
+    let base = zip(&[file("a.txt", b"hi")]);
+    let central = base[37..37 + 51].to_vec();
+    let mut c1 = central.clone();
+    c1[32..34].copy_from_slice(&22u16.to_le_bytes());
+    c1.extend(walked_record(0, 37));
+    let mut c2 = central;
+    c2[8..10].copy_from_slice(&1u16.to_le_bytes());
+    let archive = [base[..37].to_vec(), c1, c2, walked_record(0, 37)].concat();
+    assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
+}
+
+#[test]
+fn what_walks_list_does_not_depend_on_the_order_of_the_records() {
+    // Six central headers, each with room in its comment for an end
+    // record; four records (two disks, offsets into the chain) put in
+    // random places: each central header is listed for a disk exactly
+    // when the walks would list it one by one.
+    let base = zip(&[file("a.txt", b"hi")]);
+    let central = base[37..37 + 51].to_vec();
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    for _ in 0..300 {
+        let records: Vec<(u16, usize)> =
+            (0..4).map(|_| (next(2) as u16, next(6) as usize)).collect();
+        // Which comment (0..6) or the end (6) each record goes in.
+        let places: Vec<usize> = (0..4).map(|_| next(7) as usize).collect();
+        // Lay the chain out first to know where each header is.
+        let mut starts = Vec::new();
+        let mut at = 37;
+        for slot in 0..6 {
+            starts.push(at);
+            let inside = places.iter().filter(|p| **p == slot).count();
+            at += 51 + 22 * inside;
+        }
+        let mut archive = base[..37].to_vec();
+        for slot in 0..6 {
+            let mut c = central.clone();
+            let inside: Vec<usize> = (0..4).filter(|i| places[*i] == slot).collect();
+            c[32..34].copy_from_slice(&((22 * inside.len()) as u16).to_le_bytes());
+            for i in inside {
+                c.extend(walked_record(records[i].0, starts[records[i].1] as u32));
+            }
+            archive.extend(c);
+        }
+        for i in (0..4).filter(|i| places[*i] == 6) {
+            archive.extend(walked_record(records[i].0, starts[records[i].1] as u32));
+        }
+        // Each record walked on its own, to where it is.
+        let mut disks: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); 6];
+        for w in archive
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"PK\x05\x06")
+            .map(|(p, _)| p)
+        {
+            let disk = u32::from(u16::from_le_bytes([archive[w + 4], archive[w + 5]]));
+            let offset = u32::from_le_bytes(archive[w + 16..w + 20].try_into().unwrap()) as usize;
+            let mut at = offset;
+            while at < w {
+                let Some(slot) = starts.iter().position(|s| *s == at) else {
+                    break;
+                };
+                disks[slot].insert(disk);
+                at +=
+                    46 + 5 + usize::from(u16::from_le_bytes([archive[at + 32], archive[at + 33]]));
+            }
+        }
+        for (slot, &start) in starts.iter().enumerate() {
+            for disk in 0..3u32 {
+                let want = disks[slot].len() >= 2 || disks[slot].iter().eq([disk].iter());
+                assert_eq!(
+                    zip::listed_by_ends(&archive, start, disk),
+                    want,
+                    "slot {slot} disk {disk}: {records:?} {places:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

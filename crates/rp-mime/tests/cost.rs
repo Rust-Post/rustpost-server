@@ -291,6 +291,94 @@ fn end_records_of_disks(size: usize, disks: u16) -> Vec<u8> {
     message(&[attachment("a.zip", &out)])
 }
 
+/// A 7z archive whose next header is `header`.
+fn seven_z(header: &[u8]) -> Vec<u8> {
+    let mut out = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(header);
+    out
+}
+
+/// A 7z NUMBER of at most 28 bits, in four bytes.
+fn number7z(out: &mut Vec<u8>, n: u32) {
+    out.push(0xE0 | (n >> 24) as u8);
+    out.extend_from_slice(&n.to_le_bytes()[..3]);
+}
+
+/// Additional streams of many stored folders, each with its CRC, then as
+/// many kCRC tags in their SubStreamsInfo as the size allows: each tag
+/// asks which files have no CRC.
+fn seven_z_crc_tags(size: usize) -> Vec<u8> {
+    let folders = (raw_for(size) / 16) as u32;
+    let tags = raw_for(size) / 4;
+    let mut h = vec![0x01, 0x03, 0x07, 0x0B];
+    number7z(&mut h, folders);
+    h.push(0x00);
+    for _ in 0..folders {
+        h.extend_from_slice(&[0x01, 0x01, 0x00]);
+    }
+    h.push(0x0C);
+    h.extend(std::iter::repeat_n(0x10u8, folders as usize));
+    h.extend_from_slice(&[0x0A, 0x01]);
+    h.extend(std::iter::repeat_n(0u8, 4 * folders as usize));
+    h.extend_from_slice(&[0x00, 0x08]);
+    for _ in 0..tags {
+        h.extend_from_slice(&[0x0A, 0x01]);
+    }
+    h.extend_from_slice(&[0x00, 0x00, 0x00]);
+    message(&[attachment("a.7z", &seven_z(&h))])
+}
+
+/// SubStreamsInfo of one folder holding eight files for every byte of a
+/// digest bit vector that fills the size.
+fn seven_z_digests(size: usize) -> Vec<u8> {
+    let bytes = raw_for(size).saturating_sub(64);
+    let mut h = vec![
+        0x01, 0x03, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C, 0x10, 0x00,
+    ];
+    h.extend_from_slice(&[0x08, 0x0D]);
+    number7z(&mut h, (8 * bytes) as u32);
+    h.extend_from_slice(&[0x0A, 0x00]);
+    h.extend(std::iter::repeat_n(0u8, bytes));
+    h.extend_from_slice(&[0x00, 0x00, 0x00]);
+    message(&[attachment("a.7z", &seven_z(&h))])
+}
+
+/// One stored local header and as many central headers pointing at it as
+/// fit, each with a size of its own that fits: as many readings.
+fn zip_distinct_readings(size: usize) -> Vec<u8> {
+    let count = raw_for(size) / 50;
+    let mut out = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(b"a");
+    out.extend(std::iter::repeat_n(b'x', count));
+    let mut central = Vec::new();
+    for i in 0..count {
+        let len = (count - i) as u32;
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00");
+        central.extend_from_slice(&[0; 8]);
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&1u16.to_le_bytes());
+        central.extend_from_slice(&[0; 12]);
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(b"a");
+    }
+    let offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0\xFF\xFF\xFF\xFF");
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    message(&[attachment("a.zip", &out)])
+}
+
 fn nested_zips(size: usize) -> Vec<u8> {
     let mut data = vec![b'z'; raw_for(size) / 2];
     for level in 0..6 {
@@ -453,6 +541,12 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ("end records of many disks", |n| {
             end_records_of_disks(n, u16::MAX)
         }),
+        (
+            "7z SubStreamsInfo of many folders and kCRC tags",
+            seven_z_crc_tags,
+        ),
+        ("a 7z digest list of many files", seven_z_digests),
+        ("ZIP readings of many sizes", zip_distinct_readings),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
             let mut raw = message(&[attachment("a.txt", b"hi")]);
@@ -465,7 +559,10 @@ fn generators() -> Vec<(&'static str, Generator)> {
 
 /// A backstop for work no count sees (a quadratic pass that reports
 /// nothing): in a release build, each generator's 1 MiB message scans in
-/// well under two seconds. Debug builds are too slow to say anything.
+/// well under two seconds, and in at most eight times what its 256 KiB
+/// message takes (four times the bytes; a quadratic pass takes sixteen),
+/// with 5 ms of room for the clock. Debug builds are too slow to say
+/// anything.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -476,12 +573,27 @@ fn each_mebibyte_scans_quickly_in_release() {
         block_encrypted: true,
         ..Policy::builtin()
     };
+    let time = |raw: &[u8]| {
+        // The best of three: what the scan takes, not what the machine
+        // did meanwhile.
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let _ = scan(raw, &strict);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
     for (name, generate) in generators() {
-        let raw = generate(1 << 20);
-        let start = std::time::Instant::now();
-        let _ = scan(&raw, &strict);
-        let took = start.elapsed();
+        let quarter = time(&generate(256 << 10));
+        let took = time(&generate(1 << 20));
         assert!(took < std::time::Duration::from_secs(2), "{name}: {took:?}");
+        let bound = quarter * 8 + std::time::Duration::from_millis(5);
+        assert!(
+            took <= bound,
+            "{name}: {took:?} at 1 MiB, {quarter:?} at 256 KiB"
+        );
     }
 }
 
