@@ -1911,6 +1911,18 @@ fn substream_crcs_are_asked_only_for_files_their_folder_does_not_check() {
     assert_eq!(build(false, 1, 1), Ok(true));
     // Two files: both asked, the folder's CRC notwithstanding.
     assert_eq!(build(true, 2, 2), Ok(true));
+    // A bit vector whose last byte has bits past the files: they are no
+    // files, and ask for no CRC.
+    let mut additional = streams_with(&copy, 1);
+    additional.pop();
+    additional.extend_from_slice(&[0x08, 0x0D, 0x01, 0x0A, 0x00, 0xFF, 0x11, 0x11, 0x11, 0x11]);
+    additional.extend_from_slice(&[0x00, 0x00]);
+    let mut header = vec![0x01, 0x03];
+    header.extend_from_slice(&additional);
+    header.push(0x04);
+    header.extend_from_slice(&streams_with(&aes, 1));
+    header.push(0x00);
+    assert_eq!(sevenz::encrypted(&seven_z(&header), &mut fresh()), Ok(true));
 }
 
 #[test]
