@@ -390,14 +390,20 @@ async fn the_openapi_document_describes_the_section() {
 async fn a_custom_list_must_be_sent_and_be_ascii() {
     let env = env().await;
     let root = env.login("root@example.org").await;
-    let body = json!({ "enabled": true, "useDefaults": false, "blockEncrypted": false,
-        "expectedRevision": 0 });
-    let (status, problem) = env.send("PUT", PATH, Some(body), &root).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        problem["errors"],
-        json!([{ "field": "extensions", "code": "value.required" }])
-    );
+    // Left out, or null, which is the same.
+    for extensions in [None, Some(json!(null))] {
+        let mut body = json!({ "enabled": true, "useDefaults": false, "blockEncrypted": false,
+            "expectedRevision": 0 });
+        if let Some(value) = extensions {
+            body["extensions"] = value;
+        }
+        let (status, problem) = env.send("PUT", PATH, Some(body), &root).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            problem["errors"],
+            json!([{ "field": "extensions", "code": "value.required" }])
+        );
+    }
     // The Kelvin sign would lower-case into `k`.
     let (status, problem) = env
         .send(

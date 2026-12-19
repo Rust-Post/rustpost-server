@@ -69,8 +69,9 @@ impl From<PolicyRecord> for AttachmentPolicy {
 pub struct UpdateAttachmentPolicy {
     pub enabled: bool,
     pub use_defaults: bool,
-    /// Required when `useDefaults` is false (`value.required`), ignored
-    /// when it is true (but still absent, null or a list of strings). Trimmed, lower-cased, a leading dot removed,
+    /// Required when `useDefaults` is false (`value.required`; `null` is
+    /// as left out), ignored when it is true (but still absent, null or a
+    /// list of strings). Trimmed, lower-cased, a leading dot removed,
     /// duplicates dropped; each 1 to 32 ASCII characters of `a-z`, `0-9`,
     /// `-` and `_`; at most 500.
     #[serde(default)]
