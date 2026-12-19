@@ -1864,6 +1864,91 @@ fn plain_7z(streams: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn main_7z_streams_after_additional_ones_with_substreams_are_read() {
+    // Additional streams of one stored folder holding two files (their
+    // SubStreamsInfo), then main streams of one AES folder.
+    let copy = [0x01, 0x01, 0x00];
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    let mut additional = streams_with(&copy, 1);
+    additional.pop(); // its kEnd comes after the substreams
+    additional.extend_from_slice(&[0x08, 0x0D, 0x02, 0x09, 0x05, 0x0A, 0x01]);
+    additional.extend_from_slice(&[0; 8]);
+    additional.extend_from_slice(&[0x00, 0x00]);
+    let mut header = vec![0x01, 0x03];
+    header.extend_from_slice(&additional);
+    header.push(0x04);
+    header.extend_from_slice(&streams_with(&aes, 1));
+    header.push(0x00);
+    assert_eq!(sevenz::encrypted(&seven_z(&header), &mut fresh()), Ok(true));
+}
+
+#[test]
+fn a_7z_section_no_writer_makes_is_unreadable() {
+    let copy = [0x01, 0x01, 0x00];
+    let read = |next: u8| {
+        let mut header = vec![0x01, 0x03];
+        header.extend_from_slice(&streams_with(&copy, 1));
+        header.extend_from_slice(&[next, 0x00]);
+        sevenz::encrypted(&seven_z(&header), &mut fresh())
+    };
+    // After the additional streams: the files' names, or the end, or
+    // something no header holds.
+    assert_eq!(read(0x05), Ok(false));
+    assert_eq!(read(0x00), Ok(false));
+    assert_eq!(read(0x42), Err(Fail::Unreadable));
+}
+
+#[test]
+fn checking_a_body_is_charged_like_decoding_it() {
+    // Room for decoding a base64 body, none for checking it.
+    let encoded = STANDARD.encode(b"hello there");
+    let raw = encoded_part(&named("a.bin"), "base64", &encoded);
+    let meta = crate::parse(&raw);
+    let part = &meta.body.children[1];
+    let body = crate::decode::body(&raw, part).len();
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - body,
+        ..fresh()
+    };
+    assert!(matches!(
+        transfer::readings(&raw, part, &mut budget),
+        Err(Fail::Limit)
+    ));
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - 2 * body,
+        ..fresh()
+    };
+    assert!(transfer::readings(&raw, part, &mut budget).is_ok());
+}
+
+#[test]
+fn a_rar_signature_with_nothing_after_it_is_no_archive() {
+    assert_eq!(
+        rar::encrypted(b"Rar!\x1a\x07\x00", &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+    assert_eq!(
+        rar::encrypted(b"Rar!\x1a\x07\x01\x00", &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+    // Named so, it cannot be checked.
+    assert_eq!(
+        scan_one("a.rar", b"Rar!\x1a\x07\x00", &strict()),
+        unchecked("a.rar")
+    );
+}
+
+#[test]
+fn a_rar5_number_past_64_bits_is_unreadable() {
+    let mut max = vec![0xFF; 9];
+    max.push(0x01);
+    assert_eq!(rar::vint(&max, 0), Ok((u64::MAX, 10)));
+    let mut over = vec![0x80; 9];
+    over.push(0x02);
+    assert_eq!(rar::vint(&over, 0), Err(Fail::Unreadable));
+}
+
+#[test]
 fn seven_zip_headers_out_of_shape_are_unreadable() {
     let read = |archive: Vec<u8>| sevenz::encrypted(&archive, &mut fresh());
     // A folder of one AES coder reads as encrypted.
@@ -2268,8 +2353,12 @@ fn a_zip64_record_is_looked_for_only_where_it_should_be() {
     let raw = message(&[(&named("a.zip"), &archive)]);
     let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
     assert_eq!(kind_name(refusal), blocked("a.zip (contains run.exe)"));
-    // One sweep of the archive and the MIME headers, no more.
-    assert!(work.searched < 2 * archive.len() + raw.len(), "{work:?}");
+    // One sweep of the archive, the MIME headers, the body decoded and
+    // checked: no probe per decoy.
+    assert!(
+        work.searched < 2 * archive.len() + 2 * raw.len(),
+        "{work:?}"
+    );
 }
 
 // --- Seeded property test: work stays within section 4 --------------------
@@ -2535,6 +2624,54 @@ fn each_listed_central_header_gives_its_own_reading() {
 }
 
 #[test]
+fn a_streaming_reader_reads_the_local_header_as_it_says() {
+    // data.txt is deflated (a ZIP holding run.exe); the directory says it
+    // is stored. A reader that follows the directory sees deflate bytes,
+    // one that streams the local headers inflates it.
+    let inner = zip(&[file("run.exe", b"MZ")]);
+    let archive = zip(&[Z {
+        deflate: true,
+        ..file("data.txt", &inner)
+    }]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let mut stored = archive.clone();
+    stored[central + 10..central + 12].copy_from_slice(&0u16.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &stored, &Policy::builtin()),
+        blocked("a.zip (contains data.txt (contains run.exe))")
+    );
+}
+
+#[test]
+fn a_directory_size_that_runs_past_the_end_is_missing_data() {
+    // The local header fits; the directory says more than there is. A
+    // reader that follows the directory finds nothing (after a stub, so
+    // that no streaming reader reaches the local header).
+    let stub = [b'S'; 16];
+    let mut archive = zip_after(&stub, &[file("notes.txt", b"hello")]);
+    let central = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    archive[central + 20..central + 24].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains notes.txt)")
+    );
+}
+
+#[test]
+fn readings_that_agree_are_one_whatever_their_order() {
+    // Readings A, B, B and B, B, A of one local header: two readings
+    // each time, the local name charged once more each time.
+    let count = |sizes: &[u32]| {
+        let archive = read_by("a.txt", 5, b"hello", sizes);
+        let mut budget = fresh();
+        let read = read_zip(&archive, &mut budget).unwrap();
+        (read.entries.len(), budget.name_count)
+    };
+    assert_eq!(count(&[5, 4, 4]), count(&[4, 4, 5]));
+    assert_eq!(count(&[5, 4, 4]).0, 2);
+}
+
+#[test]
 fn a_later_directory_gives_its_own_reading() {
     // The first directory says data.txt is packed with a method no reader
     // knows; the last, which readers use, says deflated.
@@ -2764,6 +2901,24 @@ fn a_unicode_path_before_an_extra_field_cut_by_the_end_is_read() {
         scan_one("a.zip", &archive, &p),
         blocked("a.zip (contains run.exe)")
     );
+}
+
+#[test]
+fn the_walk_index_holds_each_central_header_at_most_twice() {
+    // A directory of 100 headers, found only by its offset, and 300 end
+    // records each on a disk of its own.
+    let names: Vec<String> = (0..100).map(|i| format!("{i}.txt")).collect();
+    let entries: Vec<Z<'_>> = names.iter().map(|n| file(n, b"")).collect();
+    let mut archive = zip(&entries);
+    let eocd = archive.len() - 22;
+    archive[eocd + 12..eocd + 16].copy_from_slice(&3u32.to_le_bytes());
+    let record = archive[eocd..].to_vec();
+    for disk in 1..300u16 {
+        let mut other = record.clone();
+        other[4..6].copy_from_slice(&disk.to_le_bytes());
+        archive.extend_from_slice(&other);
+    }
+    assert!(zip::walk_index_len(&archive) <= 2 * 100);
 }
 
 #[test]
@@ -3727,6 +3882,16 @@ fn encoded_words_are_read_in_linear_work_and_charged() {
     let (refusal, work) = scan_counted(&raw, &[Policy::builtin()]);
     assert_eq!(refusal.map(|r| r.kind), Some(RefusalKind::Unchecked));
     assert!(work.searched <= MAX_SEARCHED, "{work:?}");
+}
+
+#[test]
+fn the_names_a_parameter_list_makes_are_charged_as_they_are_made() {
+    // Short values, more than the names they may make: the limit stops
+    // making them, not only keeping them.
+    let value = "filename=a;".repeat(MAX_NAMES / 2 + 1);
+    let mut budget = fresh();
+    assert_eq!(header::parameters(&value, &mut budget), Err(Fail::Limit));
+    assert_eq!(budget.name_count, MAX_NAMES);
 }
 
 #[test]
@@ -4763,9 +4928,26 @@ fn a_directory_that_gives_the_right_size_makes_an_entry_whole() {
         unchecked("a.zip (contains inner.zip)")
     );
     // Whole, a deflate stream without its final block is damaged: not
-    // read as far as it goes, as an entry cut short would be.
+    // read as far as it goes, as an entry cut short would be. (After a
+    // stub, so that no streaming reader reaches the local header and
+    // reads it cut short.)
     let inner = zip(&[file("evil.exe", b"MZ")]);
     let flushed = sync_flushed(&inner);
+    let stub = [b'S'; 16];
+    let mut archive = zip_after(
+        &stub,
+        &[Z {
+            method: Some(8),
+            ..file("inner.bin", &flushed)
+        }],
+    );
+    archive[16 + 18..16 + 22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.bin)")
+    );
+    // A streaming reader that reaches it reads it cut short, as far as
+    // it goes: evil.exe.
     let mut archive = zip(&[Z {
         method: Some(8),
         ..file("inner.bin", &flushed)
@@ -4773,7 +4955,7 @@ fn a_directory_that_gives_the_right_size_makes_an_entry_whole() {
     archive[18..22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
     assert_eq!(
         scan_one("a.zip", &archive, &Policy::builtin()),
-        unchecked("a.zip (contains inner.bin)")
+        blocked("a.zip (contains inner.bin (contains evil.exe))")
     );
 }
 

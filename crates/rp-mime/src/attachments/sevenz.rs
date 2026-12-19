@@ -25,6 +25,8 @@ const K_SUBSTREAMS_INFO: u8 = 0x08;
 const K_SIZE: u8 = 0x09;
 const K_CRC: u8 = 0x0A;
 const K_FOLDER: u8 = 0x0B;
+const K_NUM_UNPACK_STREAM: u8 = 0x0D;
+const K_FILES_INFO: u8 = 0x05;
 const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
 const K_ENCODED_HEADER: u8 = 0x17;
 
@@ -68,7 +70,7 @@ fn top(data: &[u8], header: &[u8], budget: &mut Budget, unpack: bool) -> Result<
     match r.byte() {
         Some(K_HEADER) => plain_header(&mut r).ok_or(Fail::Unreadable),
         Some(K_ENCODED_HEADER) => {
-            let info = streams(&mut r).ok_or(Fail::Unreadable)?;
+            let info = streams(&mut r, false).ok_or(Fail::Unreadable)?;
             if info.encrypted() {
                 return Ok(true);
             }
@@ -97,15 +99,22 @@ fn plain_header(r: &mut Reader<'_>) -> Option<bool> {
     }
     if r.peek()? == K_ADDITIONAL_STREAMS_INFO {
         r.byte()?;
-        if streams(r)?.encrypted() {
+        // Read to its end, its substreams too: the main streams follow.
+        if streams(r, true)?.encrypted() {
             return Some(true);
         }
     }
-    if r.peek()? == K_MAIN_STREAMS_INFO {
-        r.byte()?;
-        return Some(streams(r)?.encrypted());
+    match r.peek()? {
+        K_MAIN_STREAMS_INFO => {
+            r.byte()?;
+            Some(streams(r, false)?.encrypted())
+        }
+        // No main streams: the files' names, or the end.
+        K_FILES_INFO | K_END => Some(false),
+        // Anything else is no header 7-Zip writes: what comes next is
+        // not known to name no coder.
+        _ => None,
     }
-    Some(false)
 }
 
 struct Coder {
@@ -124,6 +133,8 @@ struct Streams {
     pack_pos: u64,
     pack_sizes: Vec<u64>,
     folders: Vec<Folder>,
+    /// Which folders' unpacked CRC the unpack info gives.
+    folder_crcs: Vec<bool>,
 }
 
 impl Streams {
@@ -212,13 +223,20 @@ impl Streams {
     }
 }
 
-/// StreamsInfo: pack info, folders, and the start of substreams info,
-/// where reading stops (nothing after it names a coder).
-fn streams(r: &mut Reader<'_>) -> Option<Streams> {
+/// StreamsInfo: pack info, folders, and substreams info. With `whole`,
+/// the substreams info is read and the closing `kEnd` required, so that
+/// what follows is where it is (additional streams, before the main
+/// ones); without, reading stops at it (nothing after it names a coder).
+fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
     let mut info = Streams::default();
     loop {
         match r.byte()? {
-            K_END | K_SUBSTREAMS_INFO => return Some(info),
+            K_END => return Some(info),
+            K_SUBSTREAMS_INFO if !whole => return Some(info),
+            K_SUBSTREAMS_INFO => {
+                substreams(r, &info)?;
+                return (r.byte()? == K_END).then_some(info);
+            }
             K_PACK_INFO => {
                 info.pack_pos = r.number()?;
                 let count = r.count()?;
@@ -229,7 +247,9 @@ fn streams(r: &mut Reader<'_>) -> Option<Streams> {
                             info.pack_sizes =
                                 (0..count).map(|_| r.number()).collect::<Option<_>>()?;
                         }
-                        K_CRC => r.digests(count)?,
+                        K_CRC => {
+                            r.digests(count)?;
+                        }
                         _ => return None,
                     }
                 }
@@ -257,16 +277,57 @@ fn streams(r: &mut Reader<'_>) -> Option<Streams> {
                     folder.unpack_sizes =
                         (0..total_out).map(|_| r.number()).collect::<Option<_>>()?;
                 }
+                info.folder_crcs = vec![false; count];
                 loop {
                     match r.byte()? {
                         K_END => break,
-                        K_CRC => r.digests(count)?,
+                        K_CRC => info.folder_crcs = r.digests(count)?,
                         _ => return None,
                     }
                 }
             }
             _ => return None,
         }
+    }
+}
+
+/// SubStreamsInfo after its tag, to its `kEnd`: the number of files in
+/// each folder, their sizes but the last, and the CRCs a folder's own does
+/// not give (7zFormat.txt).
+fn substreams(r: &mut Reader<'_>, info: &Streams) -> Option<()> {
+    let mut files = vec![1u64; info.folders.len()];
+    let mut tag = r.byte()?;
+    if tag == K_NUM_UNPACK_STREAM {
+        for n in &mut files {
+            *n = r.number()?;
+        }
+        tag = r.byte()?;
+    }
+    if tag == K_SIZE {
+        for &n in &files {
+            // Each size read takes a byte at least: the header bounds this.
+            for _ in 1..n {
+                r.number()?;
+            }
+        }
+        tag = r.byte()?;
+    }
+    loop {
+        match tag {
+            K_END => return Some(()),
+            K_CRC => {
+                let mut unknown = 0usize;
+                for (i, &n) in files.iter().enumerate() {
+                    let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
+                    if !known {
+                        unknown = unknown.checked_add(usize::try_from(n).ok()?)?;
+                    }
+                }
+                r.digests(unknown)?;
+            }
+            _ => return None,
+        }
+        tag = r.byte()?;
     }
 }
 
@@ -375,16 +436,21 @@ impl<'a> Reader<'a> {
     }
 
     /// A digest list: all-defined byte or a bit vector, then a CRC each.
-    fn digests(&mut self, count: usize) -> Option<()> {
-        let defined = if self.byte()? != 0 {
-            count
+    /// Which of `count` items have a CRC, the CRCs skipped.
+    fn digests(&mut self, count: usize) -> Option<Vec<bool>> {
+        let defined: Vec<bool> = if self.byte()? != 0 {
+            // The CRCs first: a count the header cannot hold is refused
+            // before anything is made for it.
+            self.take(count.checked_mul(4)?)?;
+            return Some(vec![true; count]);
         } else {
             let bits = self.take(count.div_ceil(8))?;
             (0..count)
-                .filter(|i| bits[i / 8] & (0x80 >> (i % 8)) != 0)
-                .count()
+                .map(|i| bits[i / 8] & (0x80 >> (i % 8)) != 0)
+                .collect()
         };
-        self.take(defined.checked_mul(4)?)?;
-        Some(())
+        let n = defined.iter().filter(|d| **d).count();
+        self.take(n.checked_mul(4)?)?;
+        Some(defined)
     }
 }

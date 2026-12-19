@@ -90,6 +90,10 @@ fn rar4(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
             Rar4Block::Broken => return Err(Fail::Unreadable),
         }
     }
+    // A signature and nothing after it: no block was read, no archive.
+    if blocks == 0 {
+        return Err(Fail::Unreadable);
+    }
     Ok(false)
 }
 
@@ -143,13 +147,18 @@ fn rar4_block(data: &[u8], at: usize) -> Rar4Block {
 }
 
 /// A RAR 5 variable-length integer: seven bits a byte, low first.
-fn vint(data: &[u8], at: usize) -> Result<(u64, usize), Fail> {
+pub(super) fn vint(data: &[u8], at: usize) -> Result<(u64, usize), Fail> {
     let mut value = 0u64;
     for i in 0..10 {
         let byte = *data
             .get(at.checked_add(i).ok_or(Fail::Unreadable)?)
             .ok_or(Fail::Unreadable)?;
-        value |= u64::from(byte & 0x7f) << (7 * i);
+        let bits = u64::from(byte & 0x7f);
+        // The tenth byte has room for one bit: more would not fit in 64.
+        if i == 9 && bits > 1 {
+            return Err(Fail::Unreadable);
+        }
+        value |= bits << (7 * i);
         if byte & 0x80 == 0 {
             return Ok((value, i + 1));
         }
@@ -158,6 +167,10 @@ fn vint(data: &[u8], at: usize) -> Result<(u64, usize), Fail> {
 }
 
 fn rar5(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
+    // A signature and nothing after it: no header, no archive.
+    if data.is_empty() {
+        return Err(Fail::Unreadable);
+    }
     let mut at = 0usize;
     while at < data.len() {
         budget.entries(1)?;

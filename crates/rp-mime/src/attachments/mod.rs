@@ -838,13 +838,13 @@ impl Scanner<'_> {
             // The bytes the parser read the message from are the bytes
             // checked; a message other readers decode otherwise is not the
             // one checked.
-            let source = crate::nested_source(raw, node);
-            // Decoding read the body: charged like a search.
-            if let std::borrow::Cow::Owned(_) = &source
-                && let Err(fail) = self.budget.search(crate::decode::body(raw, node).len())
-            {
+            // Decoding reads the body: charged like a search, before it
+            // runs (a message read in place is not decoded).
+            let decoded = nested.body.offset_header < node.offset_body;
+            if decoded && let Err(fail) = self.budget.search(crate::decode::body(raw, node).len()) {
                 return self.fail(&path, fail);
             }
+            let source = crate::nested_source(raw, node);
             let _source = match &source {
                 std::borrow::Cow::Owned(decoded) => cost::Held::new(decoded.len()),
                 std::borrow::Cow::Borrowed(_) => cost::Held::default(),

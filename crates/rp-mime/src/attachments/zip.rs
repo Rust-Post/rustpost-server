@@ -207,6 +207,8 @@ impl<'a> Archive<'a> {
         let found = sweep(data);
         let ends = ends(data, &found.ends, budget)?;
         let mut readable = ends.any;
+        // The walk's index, held while the archive is read.
+        let _walked = super::cost::Held::new(32 * (ends.walked.len() + ends.shared.len()));
         let local_set: BTreeSet<usize> = found.locals.iter().copied().collect();
         let mut held = super::cost::Held::default();
         let bytes = |names: &[String]| {
@@ -273,7 +275,10 @@ impl<'a> Archive<'a> {
         // that agree (method, data, cut short) are one entry, with every
         // name; one that differs is an entry of its own, with its central
         // header's names and the local header's, charged again.
-        let mut lost = Vec::new();
+        let mut lost: Vec<Entry> = Vec::new();
+        // The readings of each local header so far, by how they read it:
+        // the entry itself (`None`) or one in `lost`.
+        let mut readings: BTreeMap<usize, Vec<(Reading, Option<usize>)>> = BTreeMap::new();
         for (header, listed, local) in centrals {
             let Some(at) = local.filter(|l| listed && entries.contains_key(l)) else {
                 lost.push(Entry {
@@ -291,24 +296,44 @@ impl<'a> Archive<'a> {
                 continue;
             };
             let read = reading(base, &header, data);
+            let key = (read.method, read.data, read.cut);
+            let known = readings.entry(at).or_default();
             if !entry.central {
+                // A streaming reader follows the local header itself: when
+                // the directory reads it otherwise, that is a reading too.
+                let own = (base.method, base.data, base.cut);
+                if base.listed && own != key {
+                    let names = charged_copy(&base.names, budget, &mut held)?;
+                    known.push((own, Some(lost.len())));
+                    lost.push(Entry {
+                        names,
+                        ..base.clone_without_names()
+                    });
+                }
                 let local_names = std::mem::take(&mut entry.names);
                 *entry = Entry {
                     names: header.names,
                     ..read
                 };
                 entry.names.extend(local_names);
-            } else if (read.method, read.data, read.cut) == (entry.method, entry.data, entry.cut) {
-                entry.encrypted |= read.encrypted;
-                entry.names.extend(header.names);
-            } else {
-                let mut names = header.names;
-                for name in &base.names {
-                    budget.names(name.len())?;
-                    names.push(name.clone());
+                known.push((key, None));
+                continue;
+            }
+            match known.iter().find(|(k, _)| *k == key).map(|(_, at)| *at) {
+                Some(None) => {
+                    entry.encrypted |= read.encrypted;
+                    entry.names.extend(header.names);
                 }
-                held.add(bytes(&base.names));
-                lost.push(Entry { names, ..read });
+                Some(Some(i)) => {
+                    lost[i].encrypted |= read.encrypted;
+                    lost[i].names.extend(header.names);
+                }
+                None => {
+                    let mut names = header.names;
+                    names.extend(charged_copy(&base.names, budget, &mut held)?);
+                    known.push((key, Some(lost.len())));
+                    lost.push(Entry { names, ..read });
+                }
             }
         }
         if !readable {
@@ -459,6 +484,39 @@ pub(super) fn inflate_in_steps(fed: &[u8], limit: usize, step: usize) -> (Vec<u8
     }
 }
 
+/// How an entry is read: its method, its data, and whether it is cut
+/// short.
+type Reading = (u16, Option<(usize, usize)>, bool);
+
+/// `names` again, each charged as a name and held.
+fn charged_copy(
+    names: &[String],
+    budget: &mut Budget,
+    held: &mut super::cost::Held,
+) -> Result<Vec<String>, Fail> {
+    let mut copy = Vec::with_capacity(names.len());
+    for name in names {
+        budget.names(name.len())?;
+        held.add(super::NAME_OVERHEAD + name.len());
+        copy.push(name.clone());
+    }
+    Ok(copy)
+}
+
+impl Entry {
+    fn clone_without_names(&self) -> Self {
+        Self {
+            names: Vec::new(),
+            encrypted: self.encrypted,
+            listed: self.listed,
+            central: self.central,
+            cut: self.cut,
+            method: self.method,
+            data: self.data,
+        }
+    }
+}
+
 /// How a listed central header reads the local header `base` (as it is,
 /// before any reading): its method and encryption, and its size, which
 /// the directory knows better than a local header with a descriptor; data
@@ -469,10 +527,11 @@ fn reading(base: &Entry, header: &Header, data: &[u8]) -> Entry {
             .ok()
             .filter(|len| start.checked_add(*len).is_some_and(|end| end <= data.len()))
     };
+    // The directory gives the size: data it says is there and is not is
+    // missing, whatever the local header says.
     let (range, cut) = match base.data {
         Some((start, _)) if let Some(len) = fits(start) => (Some((start, len)), false),
-        Some(_) if base.cut => (None, false),
-        other => (other, base.cut),
+        _ => (None, false),
     };
     Entry {
         names: Vec::new(),
@@ -499,10 +558,14 @@ struct Ends {
     /// The directories' byte ranges, merged and sorted.
     ranges: Vec<(usize, usize)>,
     /// Central headers a reader reaches by walking a directory header by
-    /// header from the offset an end record gives, each with the disk of
-    /// every end record that reaches it: the order of the records does not
-    /// matter.
-    walked: HashSet<(usize, u32)>,
+    /// header from the offset an end record gives, with the disk of the
+    /// first end record that reaches it...
+    walked: std::collections::HashMap<usize, u32>,
+    /// ... and those that end records of two disks or more reach, listed
+    /// whatever their disk: what a reader follows depends on which record
+    /// it reads. Neither depends on the order of the records, and each
+    /// holds a central header at most once.
+    shared: HashSet<usize>,
     /// Some end record could be read.
     any: bool,
 }
@@ -517,7 +580,7 @@ impl Ends {
         if inside {
             return self.own(at).is_none_or(|(_, this)| this == disk);
         }
-        self.walked.contains(&(at, disk))
+        self.shared.contains(&at) || self.walked.get(&at) == Some(&disk)
     }
 
     /// The directory a central header at `at` is in: the nearest one
@@ -543,9 +606,25 @@ impl Ends {
     }
 }
 
+/// How many central headers the directory walks hold, counted once for
+/// each disk they keep (tests: the index is bounded by the headers).
+#[cfg(test)]
+pub(super) fn walk_index_len(data: &[u8]) -> usize {
+    let found = sweep(data);
+    let ends = ends(data, &found.ends, &mut Budget::default()).unwrap_or_else(|_| Ends {
+        directories: Vec::new(),
+        ranges: Vec::new(),
+        walked: Default::default(),
+        shared: Default::default(),
+        any: false,
+    });
+    ends.walked.len() + ends.shared.len()
+}
+
 fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
     let mut directories = Vec::new();
-    let mut walked = HashSet::new();
+    let mut walked = std::collections::HashMap::new();
+    let mut shared = HashSet::new();
     let mut any = false;
     for &eocd in records {
         let Some((shift, (start, end, disk), offset)) = shift(data, eocd, budget)? else {
@@ -563,10 +642,18 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
             if !has(data, at, CENTRAL) {
                 break;
             }
-            // A chain walked already for this disk goes on as it did: once
-            // is enough.
-            if !walked.insert((at, disk)) {
-                break;
+            // A chain walked already goes on as it did: walked for this
+            // disk, or shared already, there is nothing more to learn.
+            match walked.get(&at) {
+                None => {
+                    walked.insert(at, disk);
+                }
+                Some(&first) if first == disk => break,
+                Some(_) => {
+                    if !shared.insert(at) {
+                        break;
+                    }
+                }
             }
             let lengths = [28, 30, 32].map(|f| u16_at(data, at + f).map_or(0, usize::from));
             at = at.saturating_add(CENTRAL_LEN + lengths.iter().sum::<usize>());
@@ -585,6 +672,7 @@ fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fai
         directories,
         ranges: merged,
         walked,
+        shared,
         any,
     })
 }

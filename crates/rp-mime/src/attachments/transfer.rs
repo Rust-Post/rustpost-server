@@ -31,11 +31,15 @@ pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Resu
     // Decoding reads the body: charged like a search, before it runs.
     budget.search(body.len())?;
     let parser = encoding.decode(body).into_owned();
-    if matches!(encoding, Encoding::Base64) && !canonical_base64(body) {
-        return Ok(Decoded::Unclear(parser));
+    // So does each check of it.
+    if matches!(encoding, Encoding::Base64) {
+        budget.search(body.len())?;
+        if !canonical_base64(body) {
+            return Ok(Decoded::Unclear(parser));
+        }
     }
     let mut all = vec![parser];
-    if matches!(encoding, Encoding::QuotedPrintable) && ambiguous_qp(body) {
+    if matches!(encoding, Encoding::QuotedPrintable) && validated(body, budget, ambiguous_qp)? {
         for keep_bad in [true, false] {
             for loose_break in [true, false] {
                 budget.search(body.len())?;
@@ -70,8 +74,8 @@ pub(super) fn consistent(
         return Ok(matches!(encoding, Encoding::None));
     };
     match encoding {
-        Encoding::Base64 => Ok(canonical_base64(body)),
-        Encoding::QuotedPrintable if ambiguous_qp(body) => {
+        Encoding::Base64 => validated(body, budget, canonical_base64),
+        Encoding::QuotedPrintable if validated(body, budget, ambiguous_qp)? => {
             for keep_bad in [true, false] {
                 for loose_break in [true, false] {
                     budget.search(body.len())?;
@@ -86,6 +90,12 @@ pub(super) fn consistent(
         }
         _ => Ok(true),
     }
+}
+
+/// `check` of `body`, charged as a search of it first.
+fn validated(body: &[u8], budget: &mut Budget, check: fn(&[u8]) -> bool) -> Result<bool, Fail> {
+    budget.search(body.len())?;
+    Ok(check(body))
 }
 
 /// Base64 every decoder reads the same: once space, tab, CR and LF are

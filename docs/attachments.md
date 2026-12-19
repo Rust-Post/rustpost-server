@@ -130,7 +130,13 @@ as one.
    what another reading left, so their order does not matter; one of its
    own keeps its central header's names and the local header's, charged
    again. A central header reached by walking a directory is listed for
-   the disk of every end record that reaches it, whatever their order. Only a listed entry is refused as
+   the disk of the end record that reaches it; one that end records of
+   two disks reach is listed whatever its disk (readers differ in which
+   record they read), whatever the order of the records. A streaming
+   reader follows the local header itself: when a directory reads it
+   otherwise, that is a reading of its own too. A directory whose size
+   runs past the end of the bytes says the data is there in full, and it
+   is not: missing (rule 4). Only a listed entry is refused as
    encrypted (with a method ZIP defines) or is claimed to be an archive by
    its name or first bytes, and only one a central header lists counts as
    missing when its data is not there. A deflate stream is whole only when

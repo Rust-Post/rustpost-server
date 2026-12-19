@@ -114,19 +114,25 @@ pub fn sweep(header: &[u8], budget: &mut Budget) -> Result<Swept, Fail> {
     for bare_cr in [false, true] {
         for field in fields(header, bare_cr, budget)? {
             for value in &field.values {
-                let (more, into_location) = match field.name.as_str() {
-                    "content-type" | "content-disposition" => (parameters(value, budget)?, false),
+                // The parameters' names are charged as they are made; the
+                // other fields' names here.
+                let (more, into_location, charged) = match field.name.as_str() {
+                    "content-type" | "content-disposition" => {
+                        (parameters(value, budget)?, false, true)
+                    }
                     "content-name" | "x-sun-data-name" => {
-                        (words(unquote(value.trim()), budget)?, false)
+                        (words(unquote(value.trim()), budget)?, false, false)
                     }
                     "content-location" => match location_name(&unquote(value.trim())) {
-                        Some(last) => (words(last, budget)?, true),
+                        Some(last) => (words(last, budget)?, true, false),
                         None => continue,
                     },
                     _ => continue,
                 };
                 for name in &more {
-                    budget.names(name.len())?;
+                    if !charged {
+                        budget.names(name.len())?;
+                    }
                     held.add(super::NAME_OVERHEAD + name.len());
                 }
                 if into_location {
@@ -214,12 +220,21 @@ struct Parameter {
 
 /// Every `name` and `filename` parameter in a field value, wherever it is
 /// (after `;`, `,`, white space or anything else that is not part of a
-/// longer parameter name), and the names they make.
-fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
+/// longer parameter name), and the names they make. Each name made is
+/// charged as a name before it is kept, so the name limits bound what is
+/// made, not only what is returned; the values found, at most a few per
+/// byte searched, are held.
+pub(super) fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     budget.search(value.len())?;
     let lower = value.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut found = Vec::new();
+    let mut held = cost::Held::default();
+    let mut keep = |found: &mut Vec<Parameter>, p: Parameter, _: &mut Budget| {
+        held.add(super::NAME_OVERHEAD + p.value.len());
+        found.push(p);
+        Ok::<(), Fail>(())
+    };
     let mut at = 0;
     while at < bytes.len() {
         let rest = &lower[at..];
@@ -278,27 +293,41 @@ fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>, Fail> {
         // or another parameter after it) and to a `,` before it; a quoted
         // one holds its commas (`"Example.com, LLC.pdf"`).
         if !quoted_value && let Some(cut) = text.split_whitespace().next().filter(|c| *c != text) {
-            found.push(Parameter {
-                base,
-                section,
-                extended,
-                value: cut.to_owned(),
-            });
+            let value = cut.to_owned();
+            keep(
+                &mut found,
+                Parameter {
+                    base,
+                    section,
+                    extended,
+                    value,
+                },
+                budget,
+            )?;
         }
         if !quoted_value && let Some((cut, _)) = text.split_once(',') {
-            found.push(Parameter {
+            let value = cut.trim().to_owned();
+            keep(
+                &mut found,
+                Parameter {
+                    base,
+                    section,
+                    extended,
+                    value,
+                },
+                budget,
+            )?;
+        }
+        keep(
+            &mut found,
+            Parameter {
                 base,
                 section,
                 extended,
-                value: cut.trim().to_owned(),
-            });
-        }
-        found.push(Parameter {
-            base,
-            section,
-            extended,
-            value: text,
-        });
+                value: text,
+            },
+            budget,
+        )?;
         at = pos + used.max(1);
     }
     names_of(found, budget)
@@ -325,8 +354,8 @@ fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<Strin
                     .or_default()
                     .push((p.extended, p.value));
             }
-            None if p.extended => names.extend(extended(&p.value, budget)?),
-            None => names.extend(words(p.value, budget)?),
+            None if p.extended => kept(&mut names, extended(&p.value, budget)?, budget)?,
+            None => kept(&mut names, words(p.value, budget)?, budget)?,
         }
     }
     for parts in sections.values() {
@@ -353,10 +382,19 @@ fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<Strin
             }
             budget.search(joined.len())?;
             let text = decode_charset(charset.as_deref(), &joined);
-            names.extend(words(text, budget)?);
+            kept(&mut names, words(text, budget)?, budget)?;
         }
     }
     Ok(names)
+}
+
+/// `more` kept in `names`, each charged as a name first.
+fn kept(names: &mut Vec<String>, more: Vec<String>, budget: &mut Budget) -> Result<(), Fail> {
+    for name in more {
+        budget.names(name.len())?;
+        names.push(name);
+    }
+    Ok(())
 }
 
 /// `charset'language'rest`: the charset, and the rest; a value without

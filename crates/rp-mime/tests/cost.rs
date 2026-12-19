@@ -263,6 +263,12 @@ fn central_readings(size: usize, differ: bool) -> Vec<u8> {
 /// many end records as fit, their disks alternating: each disk walks the
 /// directory once.
 fn alternating_disks(size: usize) -> Vec<u8> {
+    end_records_of_disks(size, 2)
+}
+
+/// [`alternating_disks`] with each record on a disk of its own, up to
+/// `disks` of them.
+fn end_records_of_disks(size: usize, disks: u16) -> Vec<u8> {
     let mut central = Vec::new();
     while central.len() < raw_for(size) / 2 {
         central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00");
@@ -280,7 +286,7 @@ fn alternating_disks(size: usize) -> Vec<u8> {
         out.extend_from_slice(&3u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        disk ^= 1;
+        disk = (disk + 1) % disks;
     }
     message(&[attachment("a.zip", &out)])
 }
@@ -444,6 +450,9 @@ fn generators() -> Vec<(&'static str, Generator)> {
             central_readings(n, false)
         }),
         ("end records of alternating disks", alternating_disks),
+        ("end records of many disks", |n| {
+            end_records_of_disks(n, u16::MAX)
+        }),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
             let mut raw = message(&[attachment("a.txt", b"hi")]);
