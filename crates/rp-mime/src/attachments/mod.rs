@@ -755,7 +755,8 @@ impl Scanner<'_> {
     }
 
     fn message(&mut self, raw: &[u8]) -> Flow {
-        let (meta, doubtful) = crate::parse_checked(raw);
+        let (meta, doubtful, records) = crate::parse_checked(raw);
+        let _parsed = cost::Held::new(parsed_bytes(&meta, records));
         if doubtful {
             self.unchecked(&[]);
         }
@@ -784,16 +785,24 @@ impl Scanner<'_> {
         // The sweep's names and mail-parser's, which decodes what the
         // sweep may not (other charsets, lax encoded words).
         let mut names = swept.names;
-        let mut seen: std::collections::HashSet<String> = names.iter().cloned().collect();
-        for name in part_names(node) {
-            if !name.is_empty() && !seen.contains(name) {
-                if let Err(fail) = self.budget.names(name.len()) {
-                    return self.fail(&[], fail);
+        let more = {
+            // Borrowed, and held while it lives.
+            let given = part_names(node);
+            let _set = cost::Held::new(cost::SET_ENTRY * (names.len() + given.len()));
+            let mut seen: std::collections::HashSet<&str> =
+                names.iter().map(String::as_str).collect();
+            let mut more = Vec::new();
+            for name in given {
+                if !name.is_empty() && seen.insert(name) {
+                    if let Err(fail) = self.budget.names(name.len()) {
+                        return self.fail(&[], fail);
+                    }
+                    more.push(name.to_owned());
                 }
-                seen.insert(name.to_owned());
-                names.push(name.to_owned());
             }
-        }
+            more
+        };
+        names.extend(more);
         // An inline web resource (a page's script or image, named by its
         // URL) is no attachment: its `Content-Location` names nothing.
         let web_resource = (node.media_type.eq_ignore_ascii_case("text")
@@ -931,7 +940,8 @@ impl Scanner<'_> {
         if let Err(fail) = self.budget.search(data.len()) {
             return self.fail(&[], fail);
         }
-        let (meta, _) = crate::parse_checked(data);
+        let (meta, _, records) = crate::parse_checked(data);
+        let _parsed = cost::Held::new(parsed_bytes(&meta, records));
         if !named && !meta.body.is_multipart() && meta.body.nested.is_none() {
             return Ok(());
         }
@@ -1095,6 +1105,78 @@ impl Scanner<'_> {
         }
         Ok(())
     }
+}
+
+/// What parsing a message held at most, for [`cost::Held`]: the parser's
+/// record of each part and header field (`records`: how many of each),
+/// which it drops once the metadata is made, and the metadata, which the
+/// scan keeps while it walks the parts. A message of many short parts or
+/// fields makes both many times its size (review of #42).
+fn parsed_bytes(meta: &crate::MessageMeta, records: (usize, usize)) -> usize {
+    /// The parser's record of a part, and of a field, with their spare
+    /// room.
+    const PARSER_PART: usize = 128;
+    const PARSER_FIELD: usize = 64;
+    fn text(text: &str) -> usize {
+        cost::ALLOCATION + text.len()
+    }
+    fn some(value: &Option<String>) -> usize {
+        value.as_deref().map_or(0, text)
+    }
+    fn pairs(list: &[(String, String)]) -> usize {
+        cost::ALLOCATION + list.iter().map(|(a, b)| text(a) + text(b)).sum::<usize>()
+    }
+    fn addresses(list: &[crate::Addr]) -> usize {
+        cost::ALLOCATION
+            + list
+                .iter()
+                .map(|a| std::mem::size_of::<crate::Addr>() + some(&a.name) + some(&a.address))
+                .sum::<usize>()
+    }
+    fn message(meta: &crate::MessageMeta) -> usize {
+        let envelope = &meta.envelope;
+        let lists = [
+            &envelope.from,
+            &envelope.sender,
+            &envelope.reply_to,
+            &envelope.to,
+            &envelope.cc,
+            &envelope.bcc,
+        ];
+        let groups: usize = envelope
+            .groups
+            .values()
+            .flatten()
+            .map(|g| cost::ALLOCATION + some(&g.name) + addresses(&g.members))
+            .sum();
+        std::mem::size_of::<crate::MessageMeta>()
+            + some(&envelope.date)
+            + some(&envelope.subject)
+            + some(&envelope.in_reply_to)
+            + some(&envelope.message_id)
+            + lists.into_iter().map(|l| addresses(l)).sum::<usize>()
+            + groups
+            + node(&meta.body)
+    }
+    fn node(part: &crate::BodyNode) -> usize {
+        std::mem::size_of::<crate::BodyNode>()
+            + text(&part.media_type)
+            + text(&part.media_subtype)
+            + pairs(&part.params)
+            + some(&part.content_id)
+            + some(&part.description)
+            + some(&part.encoding)
+            + part
+                .disposition
+                .as_ref()
+                .map_or(0, |(kind, params)| text(kind) + pairs(params))
+            + part.language.iter().map(|l| text(l)).sum::<usize>()
+            + some(&part.location)
+            + part.children.iter().map(node).sum::<usize>()
+            + part.nested.as_deref().map_or(0, message)
+    }
+    let (parts, fields) = records;
+    PARSER_PART * parts + PARSER_FIELD * fields + message(meta)
 }
 
 /// Whether `data` starts with a header field (`name:`, the name printable

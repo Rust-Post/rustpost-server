@@ -400,16 +400,20 @@ pub fn parse(raw: &[u8]) -> MessageMeta {
 /// part's end depends on the reader: a delimiter found in the middle of a
 /// line, or a missing delimiter or close delimiter where the part does not
 /// run to the end of its message as an RFC 2046 reader would read it.
-pub(crate) fn parse_checked(raw: &[u8]) -> (MessageMeta, bool) {
+///
+/// Also how many parts and header fields the parser recorded, of every
+/// message in `raw`: what it held, for the attachment scan's count.
+pub(crate) fn parse_checked(raw: &[u8]) -> (MessageMeta, bool, (usize, usize)) {
     match MessageParser::new().parse(raw) {
         Some(message) => {
             let mut meta = meta_of(message.root_part().message());
             meta.protection = protection(raw, &meta);
             let root = message.root_part();
             let end = root.offset_end();
-            (meta, doubtful(root, end))
+            let records = (message.parts().len(), message.header_count());
+            (meta, doubtful(root, end), records)
         }
-        None => (parse(raw), false),
+        None => (parse(raw), false, (0, 0)),
     }
 }
 

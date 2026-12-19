@@ -9,7 +9,9 @@
 //! charges itself: work or memory counted here and not charged there is
 //! the class of bug these tests look for, so they bound these counts, not
 //! the budget's. (The workspace forbids unsafe code, so a counting global
-//! allocator is not available; this counts the scan's own buffers.)
+//! allocator is not available; this counts the scan's own buffers, and
+//! `tests/cost.rs` checks the count against the resident memory the
+//! operating system reports for a scan in a process of its own.)
 
 use std::cell::Cell;
 
@@ -18,6 +20,16 @@ thread_local! {
     static HELD: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
 }
+
+/// What one allocation costs whatever its size: the allocator's record
+/// of it and the rounding of its size. Counted for every short string or
+/// list the scan keeps one of per item, where the bytes alone would be
+/// a few.
+pub(crate) const ALLOCATION: usize = 32;
+
+/// What a set of strings holds for each one besides the string: its
+/// slot, with the empty slots a hash table keeps, and its hash.
+pub(crate) const SET_ENTRY: usize = 48;
 
 /// Notes `n` units of work: bytes read, compared, written or searched.
 pub(crate) fn work(n: usize) {

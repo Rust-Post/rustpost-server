@@ -471,13 +471,18 @@ fn inflate(fed: &[u8], limit: usize) -> (Vec<u8>, usize, bool) {
 pub(super) fn inflate_in_steps(fed: &[u8], limit: usize, step: usize) -> (Vec<u8>, usize, bool) {
     let mut inflater = Decompress::new(false);
     let mut out = Vec::new();
+    // The output is held as it grows, whether or not the stream gets to
+    // its end: a bomb fills it to the limit before it is given up.
+    let mut held = super::cost::Held::default();
     let read = |inflater: &Decompress| usize::try_from(inflater.total_in()).unwrap_or(usize::MAX);
     loop {
         if out.len() >= limit {
             out.truncate(limit);
             return (out, read(&inflater), false);
         }
+        let before = out.capacity();
         out.reserve_exact(step.max(1).min(limit - out.len()));
+        held.add(out.capacity() - before);
         let (before_in, before_out) = (inflater.total_in(), inflater.total_out());
         let rest = fed.get(read(&inflater)..).unwrap_or_default();
         match inflater.decompress_vec(rest, &mut out, FlushDecompress::None) {

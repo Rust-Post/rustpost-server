@@ -10,6 +10,11 @@
 //!   or written, and tables set up) <= `WORK_PER_BYTE` x size +
 //!   `WORK_FIXED`.
 //!
+//! The scan's own count of what it holds is checked against what the
+//! process really holds: [`the_scan_holds_what_it_counts`] runs each
+//! message's scan in a child process and reads its peak resident memory
+//! from the operating system.
+//!
 //! No clock is read. The fixed parts are what section 4's limits allow
 //! whatever the size; the parts per byte are what the readings of rule 2
 //! multiply a message by. Work that grows faster than the message, or that
@@ -150,6 +155,20 @@ fn many_parts(size: usize) -> Vec<u8> {
     let part = "Content-Type: application/zip; name=\"a.zip\"\r\n\r\nPK\x03\x04".to_owned();
     let count = raw_for(size) / (part.len() + 8);
     message(&vec![part; count])
+}
+
+/// A part whose header is as many short fields as fit: each is a record
+/// of the parser's.
+fn many_fields(size: usize) -> Vec<u8> {
+    let fields = "a:b\r\n".repeat(raw_for(size) / 5);
+    message(&[format!(
+        "Content-Type: application/octet-stream; name=\"a.bin\"\r\n{fields}\r\nhi"
+    )])
+}
+
+/// As many empty parts as fit.
+fn empty_parts(size: usize) -> Vec<u8> {
+    message(&vec![String::new(); raw_for(size) / 8])
 }
 
 fn unbounded_body(size: usize) -> Vec<u8> {
@@ -346,6 +365,50 @@ fn seven_z_digests(size: usize) -> Vec<u8> {
     message(&[attachment("a.7z", &seven_z(&h))])
 }
 
+/// Main streams whose unpack info comes again and again, each time with
+/// as many folders of one coder as a count allows (review of #42): a
+/// reader that adds each block's folders to the last keeps them all.
+fn seven_z_unpack_blocks(size: usize) -> Vec<u8> {
+    let raw = raw_for(size);
+    let per = (raw / 4).min(50_000) as u32;
+    let mut h = vec![0x01, 0x04];
+    while h.len() + 3 * per as usize + 16 < raw {
+        h.extend_from_slice(&[0x07, 0x0B]);
+        number7z(&mut h, per);
+        h.push(0x00);
+        for _ in 0..per {
+            h.extend_from_slice(&[0x01, 0x00]);
+        }
+        h.push(0x0C);
+        h.extend(std::iter::repeat_n(0x01u8, per as usize));
+        h.push(0x00);
+    }
+    h.push(0x00);
+    message(&[attachment("a.7z", &seven_z(&h))])
+}
+
+/// Main streams of as many folders as fit, each of 64 coders (the most)
+/// chained by their bind pairs: four bytes of header for each coder and
+/// the size of its output.
+fn seven_z_coders(size: usize) -> Vec<u8> {
+    let folder_len = 1 + 64 + 2 * 63;
+    let folders = (raw_for(size) / (folder_len + 64)).clamp(1, 50_000) as u32;
+    let mut h = vec![0x01, 0x04, 0x07, 0x0B];
+    number7z(&mut h, folders);
+    h.push(0x00);
+    for _ in 0..folders {
+        h.push(64);
+        h.extend(std::iter::repeat_n(0x00u8, 64));
+        for i in 0..63u8 {
+            h.extend_from_slice(&[i + 1, i]);
+        }
+    }
+    h.push(0x0C);
+    h.extend(std::iter::repeat_n(0x01u8, 64 * folders as usize));
+    h.extend_from_slice(&[0x00, 0x00]);
+    message(&[attachment("a.7z", &seven_z(&h))])
+}
+
 /// One stored local header and as many central headers pointing at it as
 /// fit, each with a size of its own that fits: as many readings.
 fn zip_distinct_readings(size: usize) -> Vec<u8> {
@@ -528,6 +591,8 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ("quoted-printable read four ways", quoted_printable),
         ("base64 not canonical", base64_not_canonical),
         ("many parts", many_parts),
+        ("many header fields", many_fields),
+        ("many empty parts", empty_parts),
         ("a body without its boundary", unbounded_body),
         ("nested ZIPs", nested_zips),
         ("one entry read many ways", readings_of_one_entry),
@@ -546,6 +611,8 @@ fn generators() -> Vec<(&'static str, Generator)> {
             seven_z_crc_tags,
         ),
         ("a 7z digest list of many files", seven_z_digests),
+        ("7z unpack info again and again", seven_z_unpack_blocks),
+        ("7z folders of 64 coders", seven_z_coders),
         ("ZIP readings of many sizes", zip_distinct_readings),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
@@ -620,6 +687,142 @@ fn the_scan_costs_at_most_linear_work_and_memory() {
                 failures.push(format!(
                     "{name} at {len} bytes: peak {peak} (bound {memory_bound}), \
                      work {work} (bound {work_bound})"
+                ));
+                break;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Set in a child process of [`the_scan_holds_what_it_counts`]: the file
+/// of the message, and whether to scan it (`1`) or only read it (`0`).
+const CHILD: &str = "RP_MIME_COST_CHILD";
+/// Resident bytes a scan may add for each byte it counts as held: a
+/// buffer's slack past its length, a map's empty slots, the allocator's
+/// own records.
+const RESIDENT_PER_HELD: usize = 2;
+/// Resident bytes a scan may add whatever it holds: the stacks of its
+/// threads, the allocator's arenas, the pages a run touches and frees.
+const RESIDENT_FIXED: usize = 4 * MIB;
+
+/// The process's peak resident memory, where the system says it of the
+/// process itself (Linux: `VmHWM`).
+fn own_peak() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// What a child process held at most, as the system saw it, and what its
+/// scan counted as held.
+struct Peak {
+    resident: usize,
+    held: usize,
+}
+
+/// Runs this test's child with the message in `file`: elsewhere than
+/// Linux, under time(1), which reports the child's peak.
+fn child_peak(file: &std::path::Path, scan: bool) -> Option<Peak> {
+    let exe = std::env::current_exe().unwrap();
+    let linux = own_peak().is_some();
+    let mut command = if linux {
+        std::process::Command::new(&exe)
+    } else if std::path::Path::new("/usr/bin/time").exists() {
+        let mut command = std::process::Command::new("/usr/bin/time");
+        command.arg("-l").arg(&exe);
+        command
+    } else {
+        return None;
+    };
+    command
+        .args([
+            "the_scan_holds_what_it_counts",
+            "--exact",
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .env(CHILD, format!("{},{}", file.display(), u8::from(scan)));
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    let line = stdout
+        .lines()
+        .find_map(|l| l.split_once("PEAK ").map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let mut fields = line.split_whitespace().map(|f| f.parse::<usize>().unwrap());
+    let (own, held) = (fields.next().unwrap(), fields.next().unwrap());
+    let resident = if linux {
+        own
+    } else {
+        // time -l: "<bytes>  maximum resident set size".
+        stderr
+            .lines()
+            .find(|l| l.contains("maximum resident set size"))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{stderr}"))
+    };
+    Some(Peak { resident, held })
+}
+
+/// What the scan counts as held ([`take_peak_held`]) is what it holds:
+/// each generator's message is scanned in a child process, and the peak
+/// resident memory the system reports for it, past that of a child that
+/// only reads the message, is at most `RESIDENT_PER_HELD` x the count +
+/// `RESIDENT_FIXED`, and within the bound by size of
+/// [`the_scan_costs_at_most_linear_work_and_memory`]. Memory the scan
+/// keeps and does not count (review of #42: 7z folders kept across
+/// sections) passes these lines at some size.
+#[test]
+fn the_scan_holds_what_it_counts() {
+    let strict = Policy {
+        block_encrypted: true,
+        ..Policy::builtin()
+    };
+    if let Ok(spec) = std::env::var(CHILD) {
+        let (file, scan_it) = spec.rsplit_once(',').unwrap();
+        let raw = std::fs::read(file).unwrap();
+        take_peak_held();
+        if scan_it == "1" {
+            let _ = scan(&raw, &strict);
+        }
+        println!("PEAK {} {}", own_peak().unwrap_or(0), take_peak_held());
+        return;
+    }
+    let mut failures = Vec::new();
+    for (index, (name, generate)) in generators().into_iter().enumerate() {
+        for size in [64 << 10, 256 << 10, 1 << 20] {
+            let raw = generate(size);
+            let file = std::env::temp_dir().join(format!(
+                "rp-mime-cost-{}-{index}-{size}.eml",
+                std::process::id()
+            ));
+            std::fs::write(&file, &raw).unwrap();
+            let read = child_peak(&file, false);
+            let scanned = child_peak(&file, true);
+            std::fs::remove_file(&file).unwrap();
+            let (Some(read), Some(scanned)) = (read, scanned) else {
+                eprintln!("no peak memory to read on this system");
+                return;
+            };
+            let added = scanned.resident.saturating_sub(read.resident);
+            let by_held = RESIDENT_PER_HELD * scanned.held + RESIDENT_FIXED;
+            let by_size = MEMORY_PER_BYTE * raw.len() + MEMORY_FIXED;
+            println!(
+                "{name} at {} bytes: resident {added}, held {}",
+                raw.len(),
+                scanned.held
+            );
+            if added > by_held || added > by_size {
+                failures.push(format!(
+                    "{name} at {} bytes: resident {added} (held {}, bound {by_held}; \
+                     by size {by_size})",
+                    raw.len(),
+                    scanned.held
                 ));
                 break;
             }

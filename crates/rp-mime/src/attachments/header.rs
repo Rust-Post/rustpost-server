@@ -29,7 +29,11 @@ struct Field {
 
 /// The fields of a header block, with lines split at CRLF and LF, or also
 /// at a bare CR.
-fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field>, Fail> {
+fn fields(
+    header: &[u8],
+    bare_cr: bool,
+    budget: &mut Budget,
+) -> Result<(Vec<Field>, cost::Held), Fail> {
     budget.search(header.len())?;
     let text = String::from_utf8_lossy(header);
     let mut lines: Vec<&str> = Vec::new();
@@ -57,13 +61,18 @@ fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field
             }
         }
     }
-    // The lines, and the fields made of them, held while they are read.
-    let _lines = cost::Held::new(16 * lines.len() + 2 * header.len());
-    let mut out: Vec<(String, String, String)> = Vec::new();
+    // The lines, and the fields made of them, held while they are read:
+    // each field is a record and three strings, which a header of short
+    // fields (`a:b`) makes 50 times its size (review of #42).
+    let mut held = cost::Held::new(16 * lines.len() + 2 * header.len());
+    let mut out: Vec<Field> = Vec::new();
     for line in lines {
         let folded = line.starts_with([' ', '\t']);
         match out.last_mut() {
-            Some((_, kept, removed)) if folded => {
+            Some(Field {
+                values: [kept, removed],
+                ..
+            }) if folded => {
                 kept.push_str(line);
                 removed.push_str(line.trim_start_matches([' ', '\t']));
             }
@@ -71,26 +80,26 @@ fn fields(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<Field
                 let Some((name, value)) = line.split_once(':') else {
                     continue;
                 };
-                out.push((name.trim().to_ascii_lowercase(), value.into(), value.into()));
+                held.add(FIELD_BYTES);
+                out.push(Field {
+                    name: name.trim().to_ascii_lowercase(),
+                    values: [value.into(), value.into()],
+                });
             }
         }
     }
-    Ok(out
-        .into_iter()
-        .map(|(name, kept, removed)| Field {
-            name,
-            values: [kept, removed],
-        })
-        .collect())
+    Ok((out, held))
 }
+
+/// What a [`Field`] holds besides its text: the record, twice over for
+/// its list's spare room, and its three strings' allocations.
+const FIELD_BYTES: usize = 2 * std::mem::size_of::<Field>() + 3 * cost::ALLOCATION;
 
 /// The names of the fields, lower case, with lines split at CRLF and LF
 /// or also at a bare CR.
 pub fn field_names(header: &[u8], bare_cr: bool, budget: &mut Budget) -> Result<Vec<String>, Fail> {
-    Ok(fields(header, bare_cr, budget)?
-        .into_iter()
-        .map(|f| f.name)
-        .collect())
+    let (fields, _held) = fields(header, bare_cr, budget)?;
+    Ok(fields.into_iter().map(|f| f.name).collect())
 }
 
 /// The names a part's header block gives, in every reading, each once.
@@ -114,7 +123,8 @@ pub fn sweep(header: &[u8], budget: &mut Budget) -> Result<Swept, Fail> {
     let mut located = Vec::new();
     let mut held = cost::Held::default();
     for bare_cr in [false, true] {
-        for field in fields(header, bare_cr, budget)? {
+        let (fields, _fields) = fields(header, bare_cr, budget)?;
+        for field in fields {
             for value in &field.values {
                 // The parameters' names are charged as they are made; the
                 // other fields' names here.
@@ -160,12 +170,20 @@ pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
     ))
 }
 
-/// Each name once, in the order found, without empty ones.
+/// Each name once, in the order found, without empty ones. The set that
+/// finds the ones seen borrows them, and is held.
 fn unique(names: Vec<String>) -> Vec<String> {
+    let _set = cost::Held::new(cost::SET_ENTRY * names.len());
     let mut seen = HashSet::new();
+    let first: Vec<bool> = names
+        .iter()
+        .map(|name| !name.is_empty() && seen.insert(name.as_str()))
+        .collect();
+    drop(seen);
     names
         .into_iter()
-        .filter(|name| !name.is_empty() && seen.insert(name.clone()))
+        .zip(first)
+        .filter_map(|(name, first)| first.then_some(name))
         .collect()
 }
 
@@ -220,6 +238,10 @@ struct Parameter {
     value: String,
 }
 
+/// What a [`Parameter`] holds besides its value: the record, twice over
+/// for its list's spare room, and its value's allocation.
+const PARAMETER_BYTES: usize = 2 * std::mem::size_of::<Parameter>() + cost::ALLOCATION;
+
 /// Every `name` and `filename` parameter in a field value, wherever it is
 /// (after `;`, `,`, white space or anything else that is not part of a
 /// longer parameter name), and the names they make. Each name made is
@@ -233,7 +255,7 @@ pub(super) fn parameters(value: &str, budget: &mut Budget) -> Result<Vec<String>
     let mut found = Vec::new();
     let mut held = cost::Held::default();
     let mut keep = |found: &mut Vec<Parameter>, p: Parameter, _: &mut Budget| {
-        held.add(super::NAME_OVERHEAD + p.value.len());
+        held.add(PARAMETER_BYTES + p.value.len());
         found.push(p);
         Ok::<(), Fail>(())
     };
@@ -343,6 +365,8 @@ type Sections = BTreeMap<u32, Vec<(bool, String)>>;
 /// parameter's sections joined in order.
 fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<String>, Fail> {
     let mut names = Vec::new();
+    // The names made, held while the parameters still are.
+    let mut held = cost::Held::default();
     // Every value of a section given twice is kept: readers take the
     // first or the last.
     let mut sections: BTreeMap<&str, Sections> = BTreeMap::new();
@@ -356,8 +380,10 @@ fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<Strin
                     .or_default()
                     .push((p.extended, p.value));
             }
-            None if p.extended => kept(&mut names, extended(&p.value, budget)?, budget)?,
-            None => kept(&mut names, words(p.value, budget)?, budget)?,
+            None if p.extended => {
+                kept(&mut names, extended(&p.value, budget)?, budget, &mut held)?;
+            }
+            None => kept(&mut names, words(p.value, budget)?, budget, &mut held)?,
         }
     }
     for parts in sections.values() {
@@ -384,16 +410,22 @@ fn names_of(parameters: Vec<Parameter>, budget: &mut Budget) -> Result<Vec<Strin
             }
             budget.search(joined.len())?;
             let text = decode_charset(charset.as_deref(), &joined);
-            kept(&mut names, words(text, budget)?, budget)?;
+            kept(&mut names, words(text, budget)?, budget, &mut held)?;
         }
     }
     Ok(names)
 }
 
 /// `more` kept in `names`, each charged as a name first.
-fn kept(names: &mut Vec<String>, more: Vec<String>, budget: &mut Budget) -> Result<(), Fail> {
+fn kept(
+    names: &mut Vec<String>,
+    more: Vec<String>,
+    budget: &mut Budget,
+    held: &mut cost::Held,
+) -> Result<(), Fail> {
     for name in more {
         budget.names(name.len())?;
+        held.add(super::NAME_OVERHEAD + name.len());
         names.push(name);
     }
     Ok(())
