@@ -93,7 +93,9 @@ struct Step {
     /// A redirect's delivery is local mail meeting the quota (docs/quota.md
     /// 1, rule 5): 1, no room at all (refused before anything is built);
     /// 2, room for one copy of the two it files (refused by the store's
-    /// transaction, after the redirect's write was sent).
+    /// transaction, after the redirect's write was sent); 3, no room, and
+    /// the redirect alone (it stores nothing, and passes; past the rate,
+    /// its fallback copy is refused before its bytes are written).
     quota: u8,
     scan_ms: u8,
     fail_put: u8,
@@ -216,11 +218,11 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             redirect: rng.below(2) == 0,
             reply: rng.below(3) != 0,
             prepare_ms: [0, 30, 60][rng.below(3) as usize],
-            quota: [0, 0, 1, 2][rng.below(4) as usize],
+            quota: [0, 0, 1, 2, 3][rng.below(5) as usize],
             scan_ms: [0, 30, 60][rng.below(3) as usize],
-            // Often a put fails: in a delivery the first is the message's,
-            // the second the redirect's, the third an automatic reply's
-            // (after the redirect is built); in a submission, the first.
+            // Often a put fails: in a delivery the first is the redirect's,
+            // the second the message's (once the redirect is asked), the
+            // third an automatic reply's; in a submission, the first.
             fail_put: if rng.below(2) == 0 {
                 1 + rng.below(3) as u8
             } else {
@@ -251,7 +253,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             let mut script = String::from(
                 "require [\"vacation\", \"copy\", \"fileinto\", \"imap4flags\", \"mailbox\"];\r\n",
             );
-            if s.quota > 0 {
+            if s.quota == 1 || s.quota == 2 {
                 // A copy kept, and with room for one only, a second one.
                 script.push_str("redirect :copy \"bo@else.test\";\r\nkeep;\r\n");
                 script.push_str("fileinto :create :flags \"\\\\Seen\" \"Kept\";\r\n");
@@ -265,7 +267,7 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
             if s.quota > 0 {
                 let used = mail.quota(account.id).await.unwrap().used;
                 let size = TO_ANA.len() as u64;
-                let room = if s.quota == 1 { 0 } else { size + size / 2 };
+                let room = if s.quota == 2 { size + size / 2 } else { 0 };
                 let update = crate::admin::UserUpdate {
                     quota_bytes: Some(Some(used + room)),
                     ..Default::default()
@@ -353,6 +355,20 @@ async fn the_rate_follows_the_queue_whenever_the_caller_goes_away() {
                 fail(
                     &trace,
                     format!("step {step}: past the rate, rows {rows}, given back {back}"),
+                );
+            }
+            // Past the rate with no room, the redirect's fallback copy is
+            // refused for room before any bytes are written (docs/quota.md
+            // 1, rule 3).
+            let puts = blobs.puts.load(Ordering::SeqCst);
+            if s.redirect
+                && s.quota == 3
+                && outcome.is_ok()
+                && (puts > 0 || !matches!(&outcome, Ok(Err(e)) if e.contains("OverQuota")))
+            {
+                fail(
+                    &trace,
+                    format!("step {step}: a fallback without room, puts {puts}, {outcome:?}"),
                 );
             }
             accounts.push(account);

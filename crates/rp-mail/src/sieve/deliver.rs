@@ -207,23 +207,81 @@ impl Mail {
                 None => groups.push((keywords.clone(), vec![*id])),
             }
         }
-        let needs_blob = !groups.is_empty() || plan.redirect_fallback.is_some();
         // Before the bytes are written and the redirect limiter is asked:
         // local mail that cannot fit waits, and leaves nothing behind. The
         // store checks again in the delivery's transaction, and only its
-        // answer counts (docs/quota.md 1, rules 3 and 5).
-        // Only filings: a redirect fallback is stored only when the daily
-        // cap stops the redirect, and the store checks it then.
-        if !groups.is_empty()
-            && inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
-            && !self
-                .store
-                .quota(account.id)
-                .await?
-                .fits(inbound.raw.len() as u64)
-        {
-            return Err(rp_store::StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        // answer counts (docs/quota.md 1, rules 3 and 5). Here, the
+        // filings; the redirect's fallback below, once it is known to be
+        // kept.
+        if !groups.is_empty() {
+            self.refuse_without_room(account, inbound).await?;
         }
+
+        // Redirects: one queue message for every target.
+        let mut redirect = None;
+        // Whether the redirect was refused here (its attachment, or the
+        // rate), so that its fallback is kept.
+        let mut fallback_kept = false;
+        if !plan.redirects.is_empty() {
+            let cost = u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX);
+            let copy = notice::redirect_copy(
+                &inbound.raw,
+                inbound.rcpt,
+                &self.policy.hostname,
+                &plan.redirects,
+                now,
+            );
+            let to = plan
+                .redirects
+                .iter()
+                .map(|to| (to.clone(), recipient_domain(to)))
+                .collect();
+            let from = plan.redirect_from.clone();
+            // The copy is checked under the policy of the address that
+            // received the message (docs/attachments.md rule 6), then
+            // counted against the account's rate.
+            let queued = self
+                .queued(
+                    account,
+                    &from,
+                    to,
+                    copy,
+                    PolicyOf::Recipient(inbound.rcpt),
+                    Some(cost),
+                    SubmitOrigin::filter(),
+                    now,
+                )
+                .await;
+            let kept = match queued {
+                Ok(queued) => {
+                    for to in &plan.redirects {
+                        tracing::info!(account = %account.id, to = %to, "filter redirect");
+                    }
+                    redirect = Some(queued);
+                    None
+                }
+                Err(MailError::RateLimited) => Some(Note::RedirectLimit),
+                Err(MailError::Attachment(_)) => Some(Note::RedirectAttachment),
+                Err(error) => return Err(error),
+            };
+            if let Some(note) = kept {
+                trace.notes.push(note.as_str());
+                fallback_kept = plan.redirect_fallback.is_some();
+            }
+        }
+        // A fallback kept here is a filing like the others, and meets the
+        // same check before its bytes are written. One the store's daily
+        // cap keeps instead is known only in the delivery's transaction,
+        // which checks it then: its bytes are written before, as they must
+        // be for a copy that may be stored.
+        if fallback_kept && groups.is_empty() {
+            self.refuse_without_room(account, inbound).await?;
+        }
+
+        // The bytes, written once for every copy, after the redirect was
+        // asked: a failure here drops a redirect whose write was not sent,
+        // and its rate goes back (RateCharge rule 1).
+        let needs_blob = !groups.is_empty() || plan.redirect_fallback.is_some();
         let (blob_hash, meta) = if needs_blob {
             let meta = rp_mime::encode_meta(&rp_mime::parse(&inbound.raw));
             (
@@ -288,8 +346,6 @@ impl Mail {
             })
             .collect();
 
-        // Redirects: one queue message for every target.
-        let mut redirect = None;
         let mut redirect_fallback = plan.redirect_fallback.as_ref().map(|t| {
             let id = match t.mailbox {
                 TargetMailbox::Id(id) => id,
@@ -301,54 +357,8 @@ impl Mail {
         // What the plan stores before a redirect's fallback: a fallback
         // stored here or by the store's daily limit comes after these.
         let stored_count = emails.len();
-        if !plan.redirects.is_empty() {
-            let cost = u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX);
-            let copy = notice::redirect_copy(
-                &inbound.raw,
-                inbound.rcpt,
-                &self.policy.hostname,
-                &plan.redirects,
-                now,
-            );
-            let to = plan
-                .redirects
-                .iter()
-                .map(|to| (to.clone(), recipient_domain(to)))
-                .collect();
-            let from = plan.redirect_from.clone();
-            // The copy is checked under the policy of the address that
-            // received the message (docs/attachments.md rule 6), then
-            // counted against the account's rate.
-            let queued = self
-                .queued(
-                    account,
-                    &from,
-                    to,
-                    copy,
-                    PolicyOf::Recipient(inbound.rcpt),
-                    Some(cost),
-                    SubmitOrigin::filter(),
-                    now,
-                )
-                .await;
-            let kept = match queued {
-                Ok(queued) => {
-                    for to in &plan.redirects {
-                        tracing::info!(account = %account.id, to = %to, "filter redirect");
-                    }
-                    redirect = Some(queued);
-                    None
-                }
-                Err(MailError::RateLimited) => Some(Note::RedirectLimit),
-                Err(MailError::Attachment(_)) => Some(Note::RedirectAttachment),
-                Err(error) => return Err(error),
-            };
-            if let Some(note) = kept {
-                trace.notes.push(note.as_str());
-                if let Some(email) = redirect_fallback.take() {
-                    emails.push(email);
-                }
-            }
+        if fallback_kept && let Some(email) = redirect_fallback.take() {
+            emails.push(email);
         }
 
         // The automatic reply, if its claim succeeds.
@@ -536,6 +546,21 @@ impl Mail {
     ) -> Result<DeliveryOutcome> {
         let plan = self.plan_delivery(account, inbound).await?;
         self.execute_delivery(account, inbound, plan).await
+    }
+
+    /// Refuses local mail that does not fit in the account (docs/quota.md
+    /// 1, rule 3), before anything of it is written.
+    async fn refuse_without_room(&self, account: &Account, inbound: &Inbound<'_>) -> Result<()> {
+        if inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
+            && !self
+                .store
+                .quota(account.id)
+                .await?
+                .fits(inbound.raw.len() as u64)
+        {
+            return Err(rp_store::StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        }
+        Ok(())
     }
 
     fn empty_delivery(&self, account: &Account, now: i64) -> NewDelivery {

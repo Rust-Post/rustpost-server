@@ -33,7 +33,10 @@ docs/crypto.md).
    nothing was written (docs/attachments.md 8). APPEND, JMAP and local
    delivery read the quota before they write the bytes, so they leave
    bytes behind only when another write takes the room in between (or a
-   filter files several copies); a refused note always leaves its bytes.
+   filter files several copies, or a redirect's fallback copy is kept by
+   the daily redirect limit, which only the transaction knows); a refused
+   note always leaves its bytes. A fallback kept because the redirect was
+   refused before (its attachment, or the rate) is read like any filing.
 4. **Mail accepted from outside is never lost to the quota.** Inbound SMTP
    decides at RCPT: an account with `quota_used + declared > quota_bytes`
    gets `452 4.2.2 mailbox full`, where `declared` is the `SIZE=` of MAIL

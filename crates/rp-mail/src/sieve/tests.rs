@@ -1607,6 +1607,60 @@ async fn a_redirect_refused_with_its_delivery_for_room_gives_its_rate_back() {
     assert!(again.trace.redirected.is_some(), "{:?}", again.trace.notes);
 }
 
+/// Files under `dir`, the blob store's among them.
+fn files_in(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                files_in(&entry.path())
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+/// docs/quota.md 1, rule 3: a plan that only redirects, whose redirect is
+/// refused (here by the rate), keeps the message instead; when that copy
+/// does not fit, the delivery waits and its bytes are not written, as
+/// for any filing (review of #42).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_copy_that_does_not_fit_writes_no_bytes() {
+    let (dir, mail, ana, _store) = mail_with_rate_of_one().await;
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    // The redirect takes the rate.
+    let first = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert!(first.trace.redirected.is_some(), "{:?}", first.trace.notes);
+    let used = mail.quota(ana.id).await.unwrap().used;
+    let limit = |bytes: Option<u64>| crate::admin::UserUpdate {
+        quota_bytes: Some(bytes),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, limit(Some(used)))
+        .await
+        .unwrap();
+    let files = files_in(dir.path());
+    // Bytes of their own: no blob written before has them.
+    let other = [TO_ANA, b"y\r\n"].concat();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(&other, "eva@example.org", "ana@example.org")
+    };
+    let error = mail.deliver_inbound(&ana, &local).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(files_in(dir.path()), files);
+    // With room, the copy is kept.
+    mail.update_user(None, ana.id, limit(None)).await.unwrap();
+    let kept = mail.deliver_inbound(&ana, &local).await.unwrap();
+    assert_eq!(kept.stored.len(), 1, "{:?}", kept.trace.notes);
+    assert!(kept.trace.notes.contains(&"redirect_limit"));
+}
+
 /// A redirect whose delivery fails once its write was sent keeps what it
 /// took from the rate: the write may have committed (RateCharge rule 2).
 /// Tried again, the redirect is past the rate.
