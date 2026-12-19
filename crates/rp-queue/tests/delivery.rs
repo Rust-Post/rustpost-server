@@ -564,3 +564,67 @@ async fn busy_host_is_backed_off() {
         "{rcpt:?}"
     );
 }
+
+async fn limit(env: &Env, account: &Account, bytes: Option<u64>) {
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(bytes),
+        ..Default::default()
+    };
+    env.mail
+        .update_user(None, account.id, update)
+        .await
+        .unwrap();
+}
+
+/// docs/quota.md 1, rule 5: local mail to a full mailbox waits on the
+/// queue's schedule, stores nothing meanwhile, and arrives once there is
+/// room.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mail_waits_for_room() {
+    let env = env().await;
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    limit(&env, &env.bob, Some(0)).await;
+    let id = submit(&env, &["bob@example.org"]).await;
+
+    queue.run_once(now()).await.unwrap();
+    assert!(inbox(&env, &env.bob).await.is_empty());
+    assert_eq!(env.mail.quota(env.bob.id).await.unwrap().used, 0);
+    let rcpt = &env.mail.queued_recipients(&id).await.unwrap()[0];
+    assert_eq!(rcpt.status, RcptStatus::Pending);
+    assert_eq!(rcpt.last_reply.as_deref(), Some("452 4.2.2 mailbox full"));
+
+    limit(&env, &env.bob, None).await;
+    queue.run_once(rcpt.next_attempt_at).await.unwrap();
+    assert_eq!(inbox(&env, &env.bob).await.len(), 1);
+    assert_eq!(statuses(&env, &id).await[0].1, RcptStatus::Delivered);
+}
+
+/// Rule 6: the failure notice reaches a sender whose own mailbox is
+/// full, and says why the mail failed.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bounce_reaches_a_full_sender() {
+    let env = env().await;
+    let fake = fake::start(Script::default()).await;
+    let queue = queue(&env, &fake, None);
+    limit(&env, &env.bob, Some(0)).await;
+    limit(&env, &env.ana, Some(0)).await;
+    let id = submit(&env, &["bob@example.org"]).await;
+    let created = env
+        .mail
+        .queued_message(&id)
+        .await
+        .unwrap()
+        .unwrap()
+        .created_at;
+    queue.run_once(created + 5 * DAY).await.unwrap();
+    assert_eq!(statuses(&env, &id).await[0].1, RcptStatus::Failed);
+    let messages = inbox(&env, &env.ana).await;
+    assert_eq!(messages.len(), 1, "no failure notice");
+    assert!(
+        messages[0].contains("452 4.2.2 mailbox full"),
+        "{}",
+        messages[0]
+    );
+    assert!(inbox(&env, &env.bob).await.is_empty());
+}

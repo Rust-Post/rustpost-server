@@ -651,7 +651,18 @@ impl Queue {
             verdict: None,
             trace: Some(message.id.clone()),
         };
-        let outcome = self.mail.deliver_inbound(account, &inbound).await?;
+        let outcome = match self.mail.deliver_inbound(account, &inbound).await {
+            Ok(outcome) => outcome,
+            // Nothing was stored: local mail waits for room on the queue's
+            // schedule (docs/quota.md 1, rule 5).
+            Err(error) if error.refusal() == Some(rp_mail::Refusal::OverQuota) => {
+                return Ok(Outcome {
+                    detail: "452 4.2.2 mailbox full".into(),
+                    ..Outcome::temporary("4.2.2", "mailbox full")
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(match outcome.rejected {
             Some(reject) => Outcome::local(Class::Permanent, "5.7.1", &reject.smtp_text()),
             None if outcome.discarded => Outcome::local(

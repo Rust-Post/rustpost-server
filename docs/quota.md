@@ -24,15 +24,22 @@ docs/crypto.md).
    writes running at once cannot both pass on the same room.
 3. **A refused write leaves nothing behind:** no email, placement, blob
    reference, keyword, change log entry, queued redirect or vacation reply,
-   and no moved counter. The whole transaction rolls back.
+   and no moved counter. The whole transaction rolls back. What happens
+   before it stays, as for any failed delivery: the message bytes in the
+   blob store (collected later), a folder a filter made with
+   `fileinto :create`, and the redirect rate limiter's tokens.
 4. **Mail accepted from outside is never lost to the quota.** Inbound SMTP
    decides at RCPT: an account with `quota_used + declared > quota_bytes`
    gets `452 4.2.2 mailbox full`, where `declared` is the `SIZE=` of MAIL
    FROM, at least 1. A recipient accepted at RCPT is stored after DATA
-   even past the limit (rule 6 bounds by how much). At DATA, when every
-   recipient whose filters would store the message is now full for its
-   real size, the whole message gets `452 4.2.2 mailbox full`; when only
-   some are, all are delivered.
+   even past the limit (rule 6 bounds by how much). At DATA, when no
+   recipient can take the message, because each one's filters refuse it
+   or would store it in a mailbox now without room for its real size,
+   the whole message gets `452 4.2.2 mailbox full`. When one recipient can
+   (it has room, or its filters discard or only redirect the message),
+   every recipient gets it: SMTP has no way to refuse one recipient after
+   DATA, and refusing all would hold up the others behind one full
+   mailbox and make the sender repeat the message to them.
 5. **Local mail waits for room.** The queue delivers mail from local
    senders to local accounts under rule 2. A recipient over quota is a
    temporary failure, `4.2.2 mailbox full`, retried on the queue schedule
@@ -44,9 +51,11 @@ docs/crypto.md).
    notices (Sieve error notices). Each adds at most one message per
    delivery, at most `max_message_size`.
 7. **Taking things away always works.** EXPUNGE, `Email/set` destroy,
-   MOVE, flag and keyword changes, mailbox deletion, and an assistant
-   replacing its own note (the old one goes first in the same transaction)
-   are never refused for quota, however far over the limit the account is.
+   MOVE, COPY into another mailbox (the same email, no new usage), flag
+   and keyword changes and mailbox deletion are never refused for quota,
+   however far over the limit the account is. An assistant replacing its
+   own note frees the old note first, in the same transaction, and the
+   new one is then checked as any note.
 8. **A limit below usage is allowed.** Lowering `quota_bytes` deletes
    nothing; rule 2 refuses new writes until the user frees room. A limit of
    0 refuses every write of rule 2 and every inbound RCPT.
@@ -74,7 +83,7 @@ docs/crypto.md).
 |---|---|
 | IMAP APPEND, JMAP `Email/set` create, `Email/import` | `Enforce` |
 | IMAP COPY (only a new email counts, rule 1) | `Enforce` |
-| MCP `write_note` | `Enforce`, after the replaced note is gone |
+| MCP `write_note` | `Enforce`, after the note it replaces is gone |
 | Queue, local sender to local account (`InboundSource::Local`) | `Enforce`; refusal is `4.2.2` temporary |
 | Inbound SMTP (`InboundSource::Smtp`) | RCPT and DATA checks of rule 4, then `Exempt` |
 | DSN to a local sender (`InboundSource::Dsn`) | `Exempt` |
@@ -88,7 +97,10 @@ quota can still send.
 ## 4. Protocols
 
 **SMTP.** `452 4.2.2 mailbox full` at RCPT and at DATA (rule 4). RFC 3463
-X.2.2 is "a persistent transient failure", hence 4.2.2, not 5.2.2.
+X.2.2 is "a persistent transient failure", hence 4.2.2, not 5.2.2. The
+message trace records both as a `rejected` event with reason
+`mailbox_full` (docs/admin-api.md). The queue's local deliveries record
+`452 4.2.2 mailbox full` as the attempt's reply.
 
 **IMAP** (RFC 9208). CAPABILITY adds `QUOTA QUOTA=RES-STORAGE`; there is
 no `QUOTASET`.

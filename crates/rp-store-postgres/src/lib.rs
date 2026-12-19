@@ -99,6 +99,8 @@ mod note;
 #[cfg(test)]
 mod note_tests;
 mod oauth;
+#[cfg(test)]
+mod quota_tests;
 mod sched_queue;
 mod tls;
 #[cfg(test)]

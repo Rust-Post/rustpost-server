@@ -988,6 +988,58 @@ async fn creating_a_refused_name_fails_the_script() {
     assert_eq!(mail.mailboxes(ana.id).await.unwrap().len(), before);
 }
 
+/// docs/quota.md 1, rule 6: the server's notice of a script error is
+/// stored even in a full mailbox, as the inbound message it is about.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_error_notice_reaches_a_full_mailbox() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require [\"fileinto\", \"mailbox\"];\r\nfileinto :create \"Cafe\u{301}\";\r\n",
+    )
+    .await;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(0)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.trace.result, "error");
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
+}
+
+/// Rule 5: local mail is refused whole when it does not fit, filters and
+/// all; inbound SMTP mail is not (rule 4 decided at RCPT).
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mail_meets_the_quota_and_inbound_mail_does_not() {
+    let (_dir, mail, ana) = mail().await;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(10)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(TO_ANA, "eva@example.org", "ana@example.org")
+    };
+    let error = mail.deliver_inbound(&ana, &local).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+    let dsn = Inbound {
+        source: InboundSource::Dsn,
+        ..inbound(TO_ANA, "", "ana@example.org")
+    };
+    mail.deliver_inbound(&ana, &dsn).await.unwrap();
+    mail.deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn out_of_office_replies_once_per_sender() {
     let (_dir, mail, ana) = mail().await;
