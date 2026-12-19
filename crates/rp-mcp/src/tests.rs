@@ -2034,7 +2034,14 @@ async fn send_email_submits_and_keeps_a_sent_copy() {
     assert!(raw.contains("Subject: Lunch?"), "{raw}");
     assert!(raw.contains("At one.\r\nAna"), "{raw}");
     assert!(raw.contains("From: Ana Ruiz <ana@example.org>"), "{raw}");
-    assert!(!raw.to_lowercase().contains("bcc"), "{raw}");
+    // No Bcc field and no hidden address. Not a search for the letters
+    // "bcc": the random hex of the Message-ID holds them now and then.
+    assert!(
+        !raw.lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("bcc:")),
+        "{raw}"
+    );
+    assert!(!raw.contains("boss@example.com"), "{raw}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
