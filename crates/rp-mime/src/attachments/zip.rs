@@ -233,6 +233,9 @@ impl<'a> Archive<'a> {
         let mut centrals = Vec::new();
         for &at in &found.centrals {
             count(at, budget)?;
+            // Its name and extra field, read for ZIP64 values and names:
+            // charged before they are.
+            budget.search(name_and_extra(data, at, CENTRAL_LEN, 28))?;
             let Some((mut header, offset, bytes_of)) = central(data, at) else {
                 continue;
             };
@@ -260,6 +263,7 @@ impl<'a> Archive<'a> {
             if !pointed.contains(&at) {
                 count(at, budget)?;
             }
+            budget.search(name_and_extra(data, at, LOCAL_LEN, 26))?;
             if let Some((mut entry, bytes_of)) = local_entry(data, at, &found.all) {
                 readable = true;
                 entry.names = bytes_of.names(budget)?;
@@ -925,12 +929,11 @@ struct NameBytes<'a> {
 }
 
 impl NameBytes<'_> {
-    /// The header's name and its Info-ZIP Unicode path. The bytes read are
-    /// charged as searched before they are, and each name as kept: headers
-    /// may share the same bytes, so no name is free because another header
-    /// already read it.
+    /// The header's name and its Info-ZIP Unicode path, each charged as
+    /// kept. The bytes read were charged as searched before the header
+    /// was ([`name_and_extra`]): headers may share the same bytes, so no
+    /// name is free because another header already read it.
     fn names(&self, budget: &mut Budget) -> Result<Vec<String>, Fail> {
-        budget.search(self.name.len() + self.extra.len())?;
         let mut names = Vec::new();
         let paths = extra_fields(self.extra)
             .filter(|(id, _)| *id == EXTRA_UNICODE_PATH)
@@ -941,6 +944,23 @@ impl NameBytes<'_> {
         }
         Ok(names)
     }
+}
+
+/// How many bytes of the name and extra field of the header at `at` are
+/// in `data`: what reading the header searches. `fixed` is the length of
+/// its fixed part, `lengths` where the two lengths are in it.
+fn name_and_extra(data: &[u8], at: usize, fixed: usize, lengths: usize) -> usize {
+    let len = |off: usize| {
+        at.checked_add(off)
+            .and_then(|off| u16_at(data, off))
+            .map_or(0, usize::from)
+    };
+    let start = at.saturating_add(fixed).min(data.len());
+    let end = start
+        .saturating_add(len(lengths))
+        .saturating_add(len(lengths + 2))
+        .min(data.len());
+    end - start
 }
 
 /// The name of an Info-ZIP Unicode path field: a version, the CRC of the

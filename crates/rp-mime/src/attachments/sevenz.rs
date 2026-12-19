@@ -41,11 +41,10 @@ const DEFLATE: &[u8] = &[0x04, 0x01, 0x08];
 const MAX_CODERS: u64 = 64;
 
 /// Whether the archive's coders include AES. Reading the header (each
-/// try of a signature reads one) and unpacking it count against the
-/// budget.
+/// try of a signature reads one), unpacking it and reading what it
+/// unpacked to count against the budget.
 pub fn encrypted(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
     let header = next_header(data).ok_or(Fail::Unreadable)?;
-    budget.search(header.len())?;
     top(data, header, budget, true)
 }
 
@@ -66,6 +65,8 @@ fn next_header(data: &[u8]) -> Option<&[u8]> {
 /// A header or an encoded header. `unpack`: the encoded header may be
 /// unpacked and read (only the first one is; 7-Zip never packs twice).
 fn top(data: &[u8], header: &[u8], budget: &mut Budget, unpack: bool) -> Result<bool, Fail> {
+    // Each header read, the one unpacked too, is charged before it is.
+    budget.search(header.len())?;
     let mut r = Reader::new(header);
     match r.byte() {
         Some(K_HEADER) => plain_header(&mut r).ok_or(Fail::Unreadable),

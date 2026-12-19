@@ -174,7 +174,7 @@ fn rar5(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
     let mut at = 0usize;
     while at < data.len() {
         budget.entries(1)?;
-        match rar5_header(data, at)? {
+        match rar5_header(data, at, budget)? {
             Header::Encrypted => return Ok(true),
             Header::End => return Ok(false),
             Header::Next(next) => at = next,
@@ -193,7 +193,10 @@ enum Header {
     Next(usize),
 }
 
-fn rar5_header(data: &[u8], at: usize) -> Result<Header, Fail> {
+/// A RAR 5 header, its extra area walked record by record: charged as
+/// searched before it is walked, since headers found at many signatures
+/// may share one extra area as long as the attachment (review of #42).
+fn rar5_header(data: &[u8], at: usize, budget: &mut Budget) -> Result<Header, Fail> {
     // CRC32 (4), header size (vint), then the header from its type on.
     let (size, n) = vint(data, advance(at, 4)?)?;
     let start = advance(at, 4)?.checked_add(n).ok_or(Fail::Unreadable)?;
@@ -218,6 +221,7 @@ fn rar5_header(data: &[u8], at: usize) -> Result<Header, Fail> {
         RAR5_FILE | RAR5_SERVICE if extra > 0 => {
             let extra = usize::try_from(extra).map_err(|_| Fail::Unreadable)?;
             let from = header.len().checked_sub(extra).ok_or(Fail::Unreadable)?;
+            budget.search(extra)?;
             let mut records = &header[from..];
             while !records.is_empty() {
                 let (len, n) = vint(records, 0)?;

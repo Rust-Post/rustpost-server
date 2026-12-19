@@ -1986,6 +1986,26 @@ fn a_7z_section_given_again_or_out_of_order_is_unreadable() {
 }
 
 #[test]
+fn a_7z_folder_count_past_the_entry_limit_is_unreadable() {
+    // As many stored folders as the count says, and their sizes: at the
+    // entry limit the header reads; one past it, it does not.
+    let read = |count: usize| {
+        let mut h = vec![0x01, 0x04, 0x07, 0x0B, 0xE0 | (count >> 24) as u8];
+        h.extend_from_slice(&(count as u32).to_le_bytes()[..3]);
+        h.push(0x00);
+        for _ in 0..count {
+            h.extend_from_slice(&[0x01, 0x01, 0x00]);
+        }
+        h.push(0x0C);
+        h.extend(std::iter::repeat_n(0x10u8, count));
+        h.extend_from_slice(&[0x00, 0x00, 0x00]);
+        sevenz::encrypted(&seven_z(&h), &mut fresh())
+    };
+    assert_eq!(read(MAX_ENTRIES), Ok(false));
+    assert_eq!(read(MAX_ENTRIES + 1), Err(Fail::Unreadable));
+}
+
+#[test]
 fn a_7z_section_no_writer_makes_is_unreadable() {
     let copy = [0x01, 0x01, 0x00];
     let read = |next: u8| {
@@ -3528,6 +3548,47 @@ fn rar5_headers_are_counted() {
     let mut budget = fresh();
     assert_eq!(rar::encrypted(&rar5(false, false), &mut budget), Ok(false));
     assert_eq!(budget.entries, 3);
+}
+
+#[test]
+fn a_rar5_extra_area_is_charged_before_it_is_walked() {
+    // A file header whose extra area is 10,000 small records: walking it
+    // is a search of its bytes, charged before (review of #42: headers at
+    // many signatures can share one extra area as long as the file).
+    let mut out = b"Rar!\x1a\x07\x01\x00".to_vec();
+    let records: Vec<(u64, &[u8])> = vec![(3, &[][..]); 10_000];
+    out.extend(rar5_header(2, &[0, 0, 0, 0, 0, 0], &records, &[]));
+    let mut budget = fresh();
+    assert_eq!(rar::encrypted(&out, &mut budget), Ok(false));
+    assert!(budget.searched >= 2 * 10_000, "{budget:?}");
+    // With less left than the area, it is not walked: a limit.
+    let mut budget = Budget {
+        searched: MAX_SEARCHED - 100,
+        ..fresh()
+    };
+    assert_eq!(rar::encrypted(&out, &mut budget), Err(Fail::Limit));
+}
+
+#[test]
+fn an_unpacked_7z_header_is_charged_before_it_is_read() {
+    // A header stored in a packed stream of 5,000 bytes: the encoded
+    // header and the header it unpacks to are each searched once read.
+    let mut plain = vec![0x01, 0x00];
+    plain.resize(5000, 0);
+    let mut encoded = vec![0x17, 0x06, 0x00, 0x01, 0x09];
+    encoded.extend_from_slice(&[0x80 | (5000u16 >> 8) as u8, (5000u16 & 0xFF) as u8]);
+    encoded.extend_from_slice(&[0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C]);
+    encoded.extend_from_slice(&[0x80 | (5000u16 >> 8) as u8, (5000u16 & 0xFF) as u8]);
+    encoded.extend_from_slice(&[0x00, 0x00]);
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&plain);
+    archive.extend_from_slice(&encoded);
+    let mut budget = fresh();
+    assert_eq!(sevenz::encrypted(&archive, &mut budget), Ok(false));
+    assert!(budget.searched >= encoded.len() + plain.len(), "{budget:?}");
 }
 
 #[test]
