@@ -673,10 +673,11 @@ in both: CAPABILITY, and the UID in every unsolicited FETCH.
 - `UNSELECT` with no mailbox selected is `BAD` (6.4.2, and RFC 3691).
 - STATUS (6.3.11) answers `DELETED`, the messages with `\Deleted`, and
   `SIZE` (RFC 8438, announced as `STATUS=SIZE`), the sum of the messages'
-  `RFC822.SIZE`, which 8438 asks it to be at least; past 32 bits too. An
-  item the server does not know, such as `DELETED-STORAGE` (RFC 9208,
-  which comes with QUOTA), makes the command `BAD`; it used to be left out
-  of the answer. These counts, and `RECENT`, are counted from the
+  `RFC822.SIZE`, which 8438 asks it to be at least; past 32 bits too. It
+  also answers `DELETED-STORAGE`, which comes with `QUOTA=RES-STORAGE`
+  (section 11). An item the server does not know makes the command `BAD`;
+  it used to be left out of the answer. These counts, and `RECENT`, are
+  counted from the
   mailbox's messages when asked for (`Store::mailbox_counts`), in the
   statement that reads the mailbox's other counters, so one answer
   describes one state; no counter is stored, so none can drift and no
@@ -766,11 +767,54 @@ counted), 1024 keys, 65536 ranges in its sequence sets together, and 64
 KiB in its strings together (search strings, header names, keywords and
 the charset). Past any of them the command gets BAD.
 
-## 11. Tests
+## 11. QUOTA
+
+The server announces `QUOTA` and `QUOTA=RES-STORAGE` (RFC 9208), in both
+modes and with the IMAP4rev2 switch on or off. It does not announce
+`QUOTASET`: limits are set by an administrator (docs/quota.md). The rules
+and the store's side are in docs/quota.md; the commands are in
+`crates/rp-imap/src/quota.rs`.
+
+- GETQUOTA, GETQUOTAROOT and SETQUOTA need a login, like SELECT: before
+  it they get `NO authenticate first` and tell nothing (RFC 9208 8).
+- An account with a limit has one quota root, named `""`, over all its
+  mailboxes. `GETQUOTAROOT <mailbox>` answers `* QUOTAROOT <mailbox> ""`
+  and `* QUOTA "" (STORAGE <used> <limit>)`. The mailbox need not exist
+  (4.1.2). Its name comes back as the session writes names: modified
+  UTF-7 for IMAP4rev1, UTF-8 after `ENABLE IMAP4rev2`.
+- An account without a limit has no root. GETQUOTAROOT answers
+  `* QUOTAROOT <mailbox>` alone, and `GETQUOTA ""` gets
+  `NO [NONEXISTENT]`, as GETQUOTA of any other name does.
+- STORAGE counts units of 1024 octets. Usage rounds up and the limit
+  rounds down, so a client never reads more room than there is: 1 octet
+  used is 1, a limit of 1023 octets is 0.
+- Usage and limit come from one read of the account row per command
+  (`Mail::quota`), so the two numbers are of one moment.
+- `SETQUOTA` gets `NO [NOPERM]`.
+- STATUS and LIST-STATUS answer `DELETED-STORAGE` (5.1, which
+  `QUOTA=RES-STORAGE` requires): the sum of `RFC822.SIZE` of the
+  mailbox's messages with `\Deleted`, in octets. 5.1 allows this form
+  when the exact space an EXPUNGE frees is costly to find: a message in
+  another mailbox too frees nothing. `\Deleted` is per mailbox, so a
+  message counts only in the mailbox where it has the flag. It is counted
+  from the messages in the statement that reads the other counts, like
+  `DELETED` and `SIZE` (section 9).
+- APPEND and COPY that do not fit get `NO [OVERQUOTA] mailbox full`
+  (4.3.1) and change nothing: no message, no UID, no usage. A COPY of
+  several messages is one transaction, so it is refused whole even when
+  some of them would fit. A COPY only adds usage when it has to make a new
+  email, because the target already holds the message; a COPY into
+  another mailbox adds a placement of the same email, which counts once.
+- MOVE, EXPUNGE, STORE and DELETE are never refused for the quota,
+  however far over it the account is.
+- There is no MULTIAPPEND or CATENATE, so APPEND stores one message.
+
+## 12. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples; the extended LIST
-  forms with the ones RFC 5258 refuses; STATUS items, `DELETED` and `SIZE`
-  among them, and the unknown ones refused; SEARCH's result options and
+  forms with the ones RFC 5258 refuses; STATUS items, `DELETED`, `SIZE`
+  and `DELETED-STORAGE` among them, and the unknown ones refused; the
+  QUOTA commands, with a root name never read as a mailbox name; SEARCH's result options and
   `$` in the examples of RFC 9051 6.4.4, RFC 4731 and RFC 5182, literals
   inside SEARCH, `number64`, the refusals and each limit, and the
   differential tests against imap-codec described in section 10; literals
@@ -789,7 +833,8 @@ the charset). Past any of them the command gets BAD.
   parsers, as pattern and as reference.
 - `crates/rp-store` conformance: conditional flag changes, tombstones (and
   the first removal among some UIDs), recent messages claimed once, also
-  by sessions asking at once, and the `DELETED` and `SIZE` counts through
+  by sessions asking at once, and the `DELETED`, `SIZE` and
+  `DELETED-STORAGE` counts through
   STORE, COPY, MOVE, EXPUNGE and a JMAP destroy, the same alone and in a
   listing.
 - `crates/rp-imap` tests: SEARCHRES with every example of RFC 9051
@@ -832,7 +877,12 @@ the charset). Past any of them the command gets BAD.
   the default configuration, the capability list in full with the switch
   on and off and unchanged by login and ENABLE, `message/global` in each
   mode's BODYSTRUCTURE, `ENABLE IMAP4rev2` with the switch off and on, UNSELECT with nothing
-  selected, STATUS and LIST-STATUS `DELETED` and `SIZE`, IMAP4rev2's names
+  selected, STATUS and LIST-STATUS `DELETED`, `SIZE` and
+  `DELETED-STORAGE`, the QUOTA commands (section 11: before login, a
+  limited and an unlimited account, a mailbox that does not exist in each
+  mode's names, the rounding, SETQUOTA, APPEND and COPY over the quota
+  changing nothing, a COPY refused whole, and STORE, MOVE and EXPUNGE far
+  over it), IMAP4rev2's names
   (UTF-8 quoted strings from an IMAP4rev1 client, one mailbox as each mode
   names it in every response that carries a name, a command pipelined
   behind `ENABLE IMAP4rev2`, and random Net-Unicode names created in

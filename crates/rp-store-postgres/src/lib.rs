@@ -99,6 +99,8 @@ mod note;
 #[cfg(test)]
 mod note_tests;
 mod oauth;
+#[cfg(test)]
+mod quota_tests;
 mod sched_queue;
 mod tls;
 #[cfg(test)]
@@ -346,6 +348,10 @@ impl Store for PostgresStore {
 
     async fn deliver(&self, email: NewEmail) -> Result<Delivered> {
         write!(self, |c| ops::deliver(c, email))
+    }
+
+    async fn quota(&self, account: AccountId) -> Result<rp_store::Quota> {
+        read!(self, |c| ops::quota(c, account))
     }
 
     async fn store_flags(

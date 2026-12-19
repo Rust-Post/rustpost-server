@@ -183,8 +183,9 @@ week or so.
   them in the directory. Changes take effect at once for every user of the
   organization. Domain admins may change it for users of their domains.
 
-- `quotaBytes: null` means unlimited. v1 stores and shows quota; delivery does
-  not enforce it yet.
+- `quotaBytes: null` means unlimited. The quota is enforced as
+  docs/quota.md describes: mail the user stores is refused past it, inbound
+  mail waits (`452 4.2.2`). Setting it below `usedBytes` deletes nothing.
 - A disabled user cannot sign in (web, IMAP, SMTP submission) and their open
   web sessions end; mail to them is still accepted.
 - Changing the password ends the user's other web sessions.
@@ -580,7 +581,7 @@ belong to a kind are absent. Clients ignore kinds they do not know.
 | `delivered` | both | `recipient`, `mailbox` (the folder's role: `inbox`, `junk`, `trash`, `archive`, … or `other`), `path`, and `local: true` in outbound traces | stored in that folder; one event per folder. Traces written before mail filters have `inbox` or `junk` and no `path` |
 | `redirected` | both | `recipient`, `to` (addresses), `queueId` | the filter queued a redirected copy; the copy has its own outbound trace with `submitted.source: "filter"` |
 | `autoreply` | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (`not_stored`, `spam`, `null_sender`, `own_address`, `auto_submitted`, `list`, `bulk`, `automated_sender`, `not_addressed`, `recent`, `limit`; null when sent), `queueId` | an automatic reply was or was not sent; a sent one has its own outbound trace with `submitted.source: "autoreply"` and a null sender |
-| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve` (stage `data`); `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it |
+| `rejected` | inbound | `recipient` (null after DATA), `stage` (`rcpt` \| `data`), `reason`, `reply` | refused with `reply`. `reason`: `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked`, `mailbox_full` (stage `rcpt`), `spam`, `dmarc`, `dnsbl`, `blocked`, `sieve`, `mailbox_full` (stage `data`); `blocked` is the administrator's block list, `sieve` means every recipient's filter refused it, `mailbox_full` that the recipient (stage `rcpt`) or every recipient that would store it (stage `data`) is over quota |
 | `deferred` | inbound | `recipient`, `reply` | we could not store it and answered 4xx |
 | `submitted` | outbound | `account`, `source`, `clientIp` (null for web), `tls` (bool) | a signed-in user handed it in |
 | `queued` | outbound | `queueId` | it is in the outbound queue |
