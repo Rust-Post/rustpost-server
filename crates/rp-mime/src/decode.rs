@@ -64,7 +64,7 @@ fn encoding(node: &BodyNode) -> Encoding {
     transfer_encoding(node).unwrap_or(Encoding::None)
 }
 
-fn body<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
+pub(crate) fn body<'a>(raw: &'a [u8], node: &BodyNode) -> &'a [u8] {
     raw.get(node.offset_body as usize..node.offset_end as usize)
         .unwrap_or_default()
 }
@@ -101,7 +101,7 @@ pub fn transfer_decoded(raw: &[u8], node: &BodyNode) -> Option<Vec<u8>> {
 
 /// The decoder for the part's Content-Transfer-Encoding: no field is 7bit,
 /// which leaves the body as it is; otherwise see [`mechanism`].
-fn transfer_encoding(node: &BodyNode) -> Option<Encoding> {
+pub(crate) fn transfer_encoding(node: &BodyNode) -> Option<Encoding> {
     node.encoding
         .as_deref()
         .map_or(Some(Encoding::None), mechanism)

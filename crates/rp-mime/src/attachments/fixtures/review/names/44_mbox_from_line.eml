@@ -1,0 +1,8 @@
+From a@b Mon Jan  1 00:00:00 2024
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: application/octet-stream; name=evil.exe
+
+TVqQAA==

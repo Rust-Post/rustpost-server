@@ -83,6 +83,8 @@ impl Request {
                 Some(VACATION_RESPONSE) => vacation = true,
                 Some(RUSTPOST_SIEVE) => rustpost_sieve = true,
                 Some(RUSTPOST_NOTES) => notes = true,
+                // A hint in the session; no method uses it.
+                Some(crate::RUSTPOST_ATTACHMENTS) => {}
                 Some(QUOTA) => quota = true,
                 Some(other) => {
                     return Err(RequestError {

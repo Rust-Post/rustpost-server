@@ -5,6 +5,7 @@
 //! IMAP and JMAP read without touching the blob.
 
 mod as_text;
+pub mod attachments;
 mod build;
 mod decode;
 mod protection;
@@ -26,7 +27,9 @@ pub use search::{body_text, date_day, header_text};
 
 pub use structure::{Part, Structure, has_attachment};
 
-use mail_parser::{AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef};
+use mail_parser::{
+    AddressList, HeaderForm, HeaderName, MessageParser, MessagePart, MessageRef, PartFlags,
+};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -389,6 +392,47 @@ pub fn parse(raw: &[u8]) -> MessageMeta {
             protection: Protection::None,
         },
     }
+}
+
+/// [`parse`], and whether the message's structure is in doubt for the
+/// attachment scan (docs/attachments.md rule 4): the parser stopped at one
+/// of its limits (depth, part count, nesting of encoded messages), or a
+/// part's end depends on the reader: a delimiter found in the middle of a
+/// line, or a missing delimiter or close delimiter where the part does not
+/// run to the end of its message as an RFC 2046 reader would read it.
+///
+/// Also how many parts and header fields the parser recorded, of every
+/// message in `raw`: what it held, for the attachment scan's count.
+pub(crate) fn parse_checked(raw: &[u8]) -> (MessageMeta, bool, (usize, usize)) {
+    match MessageParser::new().parse(raw) {
+        Some(message) => {
+            let mut meta = meta_of(message.root_part().message());
+            meta.protection = protection(raw, &meta);
+            let root = message.root_part();
+            let end = root.offset_end();
+            let records = (message.parts().len(), message.header_count());
+            (meta, doubtful(root, end), records)
+        }
+        None => (parse(raw), false, (0, 0)),
+    }
+}
+
+/// Whether `part` or a part under it is in doubt; `end` is where its
+/// message ends, in the bytes its offsets count in.
+fn doubtful(part: MessagePart<'_>, end: u32) -> bool {
+    let flags = part.flags();
+    let open =
+        flags.contains(PartFlags::MISSING_DELIMITER) || flags.contains(PartFlags::UNTERMINATED);
+    flags.contains(PartFlags::LIMIT_REACHED)
+        || flags.contains(PartFlags::NESTING_LIMIT)
+        || flags.contains(PartFlags::FALLBACK_DELIMITER)
+        || (open && part.offset_end() < end)
+        || part.children().any(|child| doubtful(child, end))
+        || part.nested().is_some_and(|message| {
+            let root = message.root_part();
+            let end = root.offset_end();
+            doubtful(root, end)
+        })
 }
 
 pub fn encode_meta(meta: &MessageMeta) -> String {

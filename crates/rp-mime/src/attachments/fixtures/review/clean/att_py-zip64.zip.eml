@@ -1,0 +1,21 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain; charset=utf-8
+
+hello
+--b0
+Content-Type: application/zip; name="py-zip64.zip"
+Content-Disposition: attachment; filename="py-zip64.zip"
+Content-Transfer-Encoding: base64
+
+UEsDBC0AAAAIAAAAIQBxEQf+//////////8HABQAYmlnLnR4dAEAEACghgEAAAAAAHIAAAAAAAAA
+7cExAQAAAMKg2otvDQ+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgFcD
+UEsBAi0DLQAAAAgAAAAhAHERB/5yAAAAoIYBAAcAAAAAAAAAAAAAAIABAAAAAGJpZy50eHRQSwUG
+AAAAAAEAAQA1AAAAqwAAAAAA
+--b0--

@@ -8,11 +8,19 @@ use super::plan::{
     MAX_REPLIES_PER_DAY, Note, TargetMailbox,
 };
 use super::{lift, store_error};
-use crate::{Account, Mail, Refusal, Result, SubmitOrigin, unix_now};
+use crate::outbound::{Draft, Outgoing, PolicyOf};
+use crate::{Account, Mail, MailError, Refusal, Result, SubmitOrigin, unix_now};
 use rp_core::{MailboxId, domain_of, normalize_address};
 use rp_store::sieve::{NewDelivery, ReplyClaim, ReplyWritten, ScriptErrorRecord};
-use rp_store::{KeywordSet, Mailbox, NewEmail, NewQueuedMessage};
+use rp_store::{KeywordSet, Mailbox, NewEmail};
 use std::sync::Arc;
+
+/// The normalised domain of an address, for a queue row.
+fn recipient_domain(address: &str) -> String {
+    domain_of(address)
+        .map(normalize_address)
+        .unwrap_or_default()
+}
 
 fn unique() -> String {
     uuid::Uuid::now_v7().simple().to_string()
@@ -29,11 +37,21 @@ fn union(a: &KeywordSet, b: &KeywordSet) -> KeywordSet {
 }
 
 /// A message queued in the delivery transaction, and what to trace for it
-/// once that commits.
+/// once that commits. What it took from the rate follows `RateCharge`'s
+/// rules (crate::outbound): given back if dropped before
+/// [`Outgoing::sending`], kept once the transaction was sent, and given
+/// back after that only by [`Outgoing::not_written`].
 struct Queued {
-    message: NewQueuedMessage,
-    raw: Arc<Vec<u8>>,
+    outgoing: Outgoing,
     origin: SubmitOrigin,
+}
+
+impl std::ops::Deref for Queued {
+    type Target = Outgoing;
+
+    fn deref(&self) -> &Outgoing {
+        &self.outgoing
+    }
 }
 
 impl Mail {
@@ -75,10 +93,25 @@ impl Mail {
                         &unique(),
                         now,
                     );
-                    notices.push(
-                        self.queued(account, "", &sender, bytes, SubmitOrigin::filter(), now)
-                            .await?,
-                    );
+                    // Headers only, from us: under the built-in list.
+                    let to = vec![(sender.clone(), recipient_domain(&sender))];
+                    let origin = SubmitOrigin::filter();
+                    match self
+                        .queued(account, "", to, bytes, PolicyOf::Notice, None, origin, now)
+                        .await
+                    {
+                        Ok(queued) => notices.push(queued),
+                        // Unreachable today, kept as a defence: the notice
+                        // is ours, carries the refused message's header as
+                        // text (no file of its own) and is checked under
+                        // the built-in list, which nothing in it can meet.
+                        // Should that change, the notice is not sent.
+                        Err(MailError::Attachment(refusal)) => {
+                            tracing::warn!(account = %account.id, reason = %refusal.ascii_text(),
+                                "a filter's refusal notice was refused; not sent");
+                        }
+                        Err(error) => return Err(error),
+                    }
                     let kind = if reject.extended { "ereject" } else { "reject" };
                     trace.notice = Some((kind, sender.clone()));
                 } else {
@@ -90,12 +123,12 @@ impl Mail {
             let mut queue_ids = Vec::new();
             if !notices.is_empty() {
                 let delivery = NewDelivery {
-                    notices: notices.iter().map(|q| q.message.clone()).collect(),
+                    notices: notices.iter().map(|q| q.message().clone()).collect(),
                     ..self.empty_delivery(account, now)
                 };
                 lift(self.sieve_store().deliver_planned(delivery).await)?;
                 for q in notices {
-                    queue_ids.push(q.message.id.clone());
+                    queue_ids.push(q.message().id.clone());
                     self.trace_queued(account, &q, now);
                 }
                 self.wakeup.notify_one();
@@ -174,23 +207,81 @@ impl Mail {
                 None => groups.push((keywords.clone(), vec![*id])),
             }
         }
-        let needs_blob = !groups.is_empty() || plan.redirect_fallback.is_some();
         // Before the bytes are written and the redirect limiter is asked:
         // local mail that cannot fit waits, and leaves nothing behind. The
         // store checks again in the delivery's transaction, and only its
-        // answer counts (docs/quota.md 1, rules 3 and 5).
-        // Only filings: a redirect fallback is stored only when the daily
-        // cap stops the redirect, and the store checks it then.
-        if !groups.is_empty()
-            && inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
-            && !self
-                .store
-                .quota(account.id)
-                .await?
-                .fits(inbound.raw.len() as u64)
-        {
-            return Err(rp_store::StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        // answer counts (docs/quota.md 1, rules 3 and 5). Here, the
+        // filings; the redirect's fallback below, once it is known to be
+        // kept.
+        if !groups.is_empty() {
+            self.refuse_without_room(account, inbound).await?;
         }
+
+        // Redirects: one queue message for every target.
+        let mut redirect = None;
+        // Whether the redirect was refused here (its attachment, or the
+        // rate), so that its fallback is kept.
+        let mut fallback_kept = false;
+        if !plan.redirects.is_empty() {
+            let cost = u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX);
+            let copy = notice::redirect_copy(
+                &inbound.raw,
+                inbound.rcpt,
+                &self.policy.hostname,
+                &plan.redirects,
+                now,
+            );
+            let to = plan
+                .redirects
+                .iter()
+                .map(|to| (to.clone(), recipient_domain(to)))
+                .collect();
+            let from = plan.redirect_from.clone();
+            // The copy is checked under the policy of the address that
+            // received the message (docs/attachments.md rule 6), then
+            // counted against the account's rate.
+            let queued = self
+                .queued(
+                    account,
+                    &from,
+                    to,
+                    copy,
+                    PolicyOf::Recipient(inbound.rcpt),
+                    Some(cost),
+                    SubmitOrigin::filter(),
+                    now,
+                )
+                .await;
+            let kept = match queued {
+                Ok(queued) => {
+                    for to in &plan.redirects {
+                        tracing::info!(account = %account.id, to = %to, "filter redirect");
+                    }
+                    redirect = Some(queued);
+                    None
+                }
+                Err(MailError::RateLimited) => Some(Note::RedirectLimit),
+                Err(MailError::Attachment(_)) => Some(Note::RedirectAttachment),
+                Err(error) => return Err(error),
+            };
+            if let Some(note) = kept {
+                trace.notes.push(note.as_str());
+                fallback_kept = plan.redirect_fallback.is_some();
+            }
+        }
+        // A fallback kept here is a filing like the others, and meets the
+        // same check before its bytes are written. One the store's daily
+        // cap keeps instead is known only in the delivery's transaction,
+        // which checks it then: its bytes are written before, as they must
+        // be for a copy that may be stored.
+        if fallback_kept && groups.is_empty() {
+            self.refuse_without_room(account, inbound).await?;
+        }
+
+        // The bytes, written once for every copy, after the redirect was
+        // asked: a failure here drops a redirect whose write was not sent,
+        // and its rate goes back (RateCharge rule 1).
+        let needs_blob = !groups.is_empty() || plan.redirect_fallback.is_some();
         let (blob_hash, meta) = if needs_blob {
             let meta = rp_mime::encode_meta(&rp_mime::parse(&inbound.raw));
             (
@@ -255,8 +346,6 @@ impl Mail {
             })
             .collect();
 
-        // Redirects: one queue message for every target.
-        let mut redirect = None;
         let mut redirect_fallback = plan.redirect_fallback.as_ref().map(|t| {
             let id = match t.mailbox {
                 TargetMailbox::Id(id) => id,
@@ -265,65 +354,53 @@ impl Mail {
             new_email(&[id], &t.keywords, plan.imip, false)
         });
         let mut emails = emails;
-        if !plan.redirects.is_empty() {
-            let cost = u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX);
-            if self
-                .policy
-                .limiter
-                .try_acquire(&account.id.to_string(), cost)
-            {
-                let copy = notice::redirect_copy(
-                    &inbound.raw,
-                    inbound.rcpt,
-                    &self.policy.hostname,
-                    &plan.redirects,
-                    now,
-                );
-                let from = plan.redirect_from.clone();
-                let mut queued = self
-                    .queued(account, &from, "", copy, SubmitOrigin::filter(), now)
-                    .await?;
-                queued.message.recipients = plan
-                    .redirects
-                    .iter()
-                    .map(|to| {
-                        let domain = domain_of(to).map(normalize_address).unwrap_or_default();
-                        (to.clone(), domain)
-                    })
-                    .collect();
-                for to in &plan.redirects {
-                    tracing::info!(account = %account.id, to = %to, "filter redirect");
-                }
-                redirect = Some(queued);
-            } else {
-                trace.notes.push(Note::RedirectLimit.as_str());
-                if let Some(email) = redirect_fallback.take() {
-                    emails.push(email);
-                }
-            }
+        // What the plan stores before a redirect's fallback: a fallback
+        // stored here or by the store's daily limit comes after these.
+        let stored_count = emails.len();
+        if fallback_kept && let Some(email) = redirect_fallback.take() {
+            emails.push(email);
         }
 
         // The automatic reply, if its claim succeeds.
         let mut reply = None;
         if let Some(planned) = &plan.reply {
             let bytes = notice::reply_message(planned, &self.policy.hostname, &unique(), now);
+            let to = vec![(planned.to.clone(), recipient_domain(&planned.to))];
+            // Under the policy of the address it is sent from, though its
+            // envelope sender is null (docs/attachments.md rule 6).
             let queued = self
                 .queued(
                     account,
                     "",
-                    &planned.to,
+                    to,
                     bytes,
+                    PolicyOf::Author(&planned.from),
+                    None,
                     SubmitOrigin::auto_reply(),
                     now,
                 )
-                .await?;
+                .await;
+            let queued = match queued {
+                Ok(queued) => Some(queued),
+                Err(MailError::Attachment(_)) => {
+                    trace.autoreply = Some(AutoReplyTrace {
+                        source: planned.source.as_str(),
+                        to: planned.to.clone(),
+                        sent: false,
+                        reason: Some("attachment"),
+                        queue_id: None,
+                    });
+                    None
+                }
+                Err(error) => return Err(error),
+            };
             let interval = i64::try_from(planned.interval_seconds).unwrap_or(i64::MAX);
             let claim = ReplyClaim {
                 tracking_key: planned.tracking_key.clone(),
                 recipient: planned.to.clone(),
                 expires_at: now.saturating_add(interval),
             };
-            reply = Some((queued, claim));
+            reply = queued.map(|queued| (queued, claim));
         }
 
         let script_error = match (&plan.error, plan.script) {
@@ -337,12 +414,11 @@ impl Mail {
         let policy = Self::policy_of(&lift(
             self.sieve_store().sieve_delivery_context(account.id).await,
         )?);
-        let stored_count = emails.len();
         let delivery = NewDelivery {
             account_id: account.id,
             now,
             emails,
-            redirect: redirect.as_ref().map(|q| q.message.clone()),
+            redirect: redirect.as_ref().map(|q| q.message().clone()),
             redirect_count: u32::try_from(plan.redirects.len()).unwrap_or(u32::MAX),
             redirect_fallback: if redirect.is_some() {
                 redirect_fallback
@@ -350,25 +426,48 @@ impl Mail {
                 None
             },
             max_redirects_per_day: policy.max_redirects_per_day,
-            reply: reply.as_ref().map(|(q, c)| (q.message.clone(), c.clone())),
+            reply: reply
+                .as_ref()
+                .map(|(q, c)| (q.message().clone(), c.clone())),
             max_replies_per_day: MAX_REPLIES_PER_DAY,
             notices: Vec::new(),
             script_error,
         };
-        let written = self
-            .sieve_store()
-            .deliver_planned(delivery)
-            .await
-            .map_err(store_error)?;
+        // The write that may queue the redirect is sent: from here on its
+        // rate stays taken, unless the answer says it was not written
+        // (docs/attachments.md rule 6; a cancelled write may commit).
+        if let Some(q) = redirect.as_mut() {
+            q.outgoing.sending();
+        }
+        let written = match self.sieve_store().deliver_planned(delivery).await {
+            Ok(written) => written,
+            Err(error) => {
+                // A refusal (a full mailbox, docs/quota.md 1, rule 3) is the
+                // store's answer that the transaction wrote nothing: the
+                // redirect's rate goes back (RateCharge rule 3). Any other
+                // error may come after a commit: the rate stays taken.
+                let refused = matches!(
+                    error,
+                    rp_store::sieve::SieveStoreError::Refused(_)
+                        | rp_store::sieve::SieveStoreError::Store(rp_store::StoreError::Refused(_))
+                );
+                if refused && let Some(q) = redirect {
+                    q.outgoing.not_written();
+                }
+                return Err(store_error(error));
+            }
+        };
         self.changed(account.id);
 
         let mut queue_ids = Vec::new();
-        if let Some(q) = &redirect {
+        if let Some(q) = redirect {
             if written.redirect_queued {
-                queue_ids.push(q.message.id.clone());
-                self.trace_queued(account, q, now);
-                trace.redirected = Some((plan.redirects.clone(), q.message.id.clone()));
+                queue_ids.push(q.message().id.clone());
+                self.trace_queued(account, &q, now);
+                trace.redirected = Some((plan.redirects.clone(), q.message().id.clone()));
             } else {
+                // Not written (the daily limit): what it took goes back.
+                q.outgoing.not_written();
                 trace.notes.push(Note::RedirectDailyLimit.as_str());
             }
         }
@@ -380,7 +479,7 @@ impl Mail {
                 ReplyWritten::None => (false, None),
             };
             if sent {
-                queue_ids.push(q.message.id.clone());
+                queue_ids.push(q.message().id.clone());
                 self.trace_queued(account, q, now);
             }
             trace.autoreply = Some(AutoReplyTrace {
@@ -388,7 +487,7 @@ impl Mail {
                 to: planned.to.clone(),
                 sent,
                 reason,
-                queue_id: sent.then(|| q.message.id.clone()),
+                queue_id: sent.then(|| q.message().id.clone()),
             });
         }
         if !queue_ids.is_empty() {
@@ -449,6 +548,21 @@ impl Mail {
         self.execute_delivery(account, inbound, plan).await
     }
 
+    /// Refuses local mail that does not fit in the account (docs/quota.md
+    /// 1, rule 3), before anything of it is written.
+    async fn refuse_without_room(&self, account: &Account, inbound: &Inbound<'_>) -> Result<()> {
+        if inbound.source.quota_check() == rp_store::QuotaCheck::Enforce
+            && !self
+                .store
+                .quota(account.id)
+                .await?
+                .fits(inbound.raw.len() as u64)
+        {
+            return Err(rp_store::StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        }
+        Ok(())
+    }
+
     fn empty_delivery(&self, account: &Account, now: i64) -> NewDelivery {
         NewDelivery {
             account_id: account.id,
@@ -475,54 +589,47 @@ impl Mail {
         }
     }
 
-    /// Signs and stores an outgoing message and describes its queue row.
-    /// `from` is the envelope sender ("" for a null sender); `to` is the
-    /// single recipient, if there is one.
+    /// Queues `bytes` through [`Mail::outgoing`], which signs them and
+    /// checks them against `policy` (`Attachment` when refused). `from` is
+    /// the envelope sender ("" for a null sender).
+    #[allow(clippy::too_many_arguments)]
     async fn queued(
         &self,
         account: &Account,
         from: &str,
-        to: &str,
+        recipients: Vec<(String, String)>,
         bytes: Vec<u8>,
+        policy: PolicyOf<'_>,
+        rate: Option<u32>,
         origin: SubmitOrigin,
         now: i64,
     ) -> Result<Queued> {
-        let signed = self.sign_outbound(bytes, from).await?;
-        let raw = Arc::new(signed);
-        let blob_hash = self.blobs.put(account.org_id, raw.clone()).await?;
-        let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
-        let recipients = if to.is_empty() {
-            Vec::new()
-        } else {
-            let domain = domain_of(to).map(normalize_address).unwrap_or_default();
-            vec![(to.to_owned(), domain)]
-        };
-        Ok(Queued {
-            message: NewQueuedMessage {
-                id: unique(),
-                org_id: account.org_id,
-                account_id: account.id,
-                blob_hash,
-                size: raw.len() as u64,
-                mail_from: from.to_owned(),
-                created_at: now,
-                expires_at: now.saturating_add(retry_for),
+        let outgoing = self
+            .outgoing(Draft {
+                account,
+                mail_from: from,
                 recipients,
-            },
-            raw,
-            origin,
-        })
+                bytes,
+                policy,
+                rate,
+                // A filter's own copy, refused, costs the account nothing.
+                refusal_counts: false,
+                id: unique(),
+                now: Some(now),
+            })
+            .await?;
+        Ok(Queued { outgoing, origin })
     }
 
     fn trace_queued(&self, account: &Account, queued: &Queued, now: i64) {
-        let m = &queued.message;
+        let m = queued.message();
         self.trace_submitted(
             &m.id,
             account.org_id,
             &account.login,
             &m.mail_from,
             &m.recipients,
-            &queued.raw,
+            queued.outgoing.raw(),
             now,
             &queued.origin,
         );

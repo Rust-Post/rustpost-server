@@ -1,0 +1,16 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain
+
+hello
+--b0
+Content-Type: application/octet-stream; na me=evil.exe
+Content-Transfer-Encoding: base64
+
+TVqQAA==
+--b0--

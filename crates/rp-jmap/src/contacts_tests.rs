@@ -220,7 +220,8 @@ async fn the_session_announces_contacts_the_directory_and_shared_accounts() {
                 "accountCapabilities": { CONTACTS: { "maxAddressBooksPerCard": 1, "mayCreateAddressBook": false } } })
     );
     let before = s["state"].as_str().unwrap().to_owned();
-    assert_eq!(before.split('-').count(), 3, "{before}");
+    // Version, calendar shares, address book shares, attachment policies.
+    assert_eq!(before.split('-').count(), 4, "{before}");
 
     // Eva shares her book with Ana, read only.
     let book = env.default_book(&env.eva).await;

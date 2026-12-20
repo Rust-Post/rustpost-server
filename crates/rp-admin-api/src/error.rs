@@ -24,7 +24,8 @@ pub struct Problem {
     /// `domain.not_empty`, `alias.primary`, `admin.last_server_admin`,
     /// `dkim.pending_exists`, `dkim.not_published`, `dkim.not_pending`,
     /// `dkim.active`, `sender.limit`, `antispam.unavailable`,
-    /// `csrf.missing_header`, `csrf.bad_origin` or `server.error`; for
+    /// `csrf.missing_header`, `csrf.bad_origin`, `attachments.changed` or
+    /// `server.error`; for
     /// certificates `tls.managed_by_file`, `tls.not_acme`,
     /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.key_changed`,
     /// `tls.changed`, `tls.settings_changed`, `tls.invalid`,
@@ -50,7 +51,8 @@ pub struct FieldError {
     /// `threshold.range`, `threshold.order`, `signal.unknown`,
     /// `weight.range`, `preset.unknown`, `zone.invalid`, `zone.taken`,
     /// `dqs.unsupported`, `dqs.invalid`, `code.invalid`, `code.order`,
-    /// `cidr.invalid`, `sender.duplicate` or `lookup.invalid`.
+    /// `cidr.invalid`, `sender.duplicate` or `lookup.invalid`; for blocked
+    /// attachments `extension.invalid` and `value.range`.
     pub code: String,
 }
 

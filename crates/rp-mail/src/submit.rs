@@ -2,10 +2,10 @@
 //! and delivery: callers hand over a finished message and an envelope, and
 //! the outbound engine owns it from there.
 
-use crate::{Account, Mail, MailError, Result, unix_now};
+use crate::outbound::{Draft, Outgoing, PolicyOf};
+use crate::{Account, Mail, MailError, Result};
 use async_trait::async_trait;
 use rp_core::{domain_of, normalize_address};
-use rp_store::NewQueuedMessage;
 use std::sync::Arc;
 
 /// One recipient of an accepted submission, as an observer sees it.
@@ -139,6 +139,11 @@ impl Mail {
     }
 
     /// [`Mail::submit`], saying where the message came from for its trace.
+    ///
+    /// Every error before the message is handed to the queue says nothing
+    /// was queued: a refusal (`Submission`, `Attachment`, `RateLimited`)
+    /// or `NotQueued` for a failure. Any other error came from the queue
+    /// itself, which may have taken the message.
     pub async fn submit_from(
         &self,
         account: &Account,
@@ -146,6 +151,60 @@ impl Mail {
         raw: Arc<Vec<u8>>,
         origin: crate::SubmitOrigin,
     ) -> Result<Submitted> {
+        let prepared = self
+            .prepare_submission(account, envelope, raw)
+            .await
+            .map_err(|error| match error {
+                MailError::Submission(_) | MailError::Attachment(_) | MailError::RateLimited => {
+                    error
+                }
+                other => MailError::NotQueued(Box::new(other)),
+            })?;
+        let Prepared {
+            from,
+            recipients,
+            own,
+            outgoing,
+        } = prepared;
+        // A failure here may come after the queue took the message.
+        let outgoing = self.queue_outgoing(outgoing).await?;
+        let message = outgoing.raw();
+        let id = outgoing.message().id.clone();
+        let created_at = outgoing.message().created_at;
+        let count = recipients.len();
+        self.trace_submitted(
+            &id,
+            account.org_id,
+            &account.login,
+            &from,
+            &recipients,
+            message,
+            created_at,
+            &origin,
+        );
+        self.wakeup.notify_one();
+        if let Some(observer) = &self.observer {
+            let sent = sent_recipients(message, &recipients, &own);
+            if !sent.is_empty() {
+                observer.submitted(account, sent).await;
+            }
+        }
+        Ok(Submitted {
+            id,
+            recipients: count,
+        })
+    }
+
+    /// Everything [`Mail::submit_from`] does before the queue: checks the
+    /// sender and recipients, then [`Mail::outgoing`] counts the message
+    /// against the sending rate, signs it, checks the bytes that will be
+    /// sent (docs/attachments.md rule 12) and stores them.
+    async fn prepare_submission(
+        &self,
+        account: &Account,
+        envelope: SubmitEnvelope,
+        raw: Arc<Vec<u8>>,
+    ) -> Result<Prepared> {
         let refuse = |why: String| Err(MailError::Submission(why));
         if envelope.rcpt_to.is_empty() {
             return refuse("no recipients".into());
@@ -190,57 +249,35 @@ impl Mail {
                 }
             }
         }
+        // Counted against the rate, signed, checked in the bytes that leave
+        // against the sender's domain (docs/attachments.md rules 6 and 12),
+        // then stored: a refusal counts as an attempt, and a failure before
+        // the queue gives the rate back.
         let cost = u32::try_from(recipients.len()).unwrap_or(u32::MAX);
-        if !self
-            .policy
-            .limiter
-            .try_acquire(&account.id.to_string(), cost)
-        {
-            return Err(MailError::RateLimited);
-        }
-
-        let message = self.sign_outbound(raw.to_vec(), &from).await?;
-
-        let size = message.len() as u64;
-        let message = Arc::new(message);
-        let blob_hash = self.blobs.put(account.org_id, message.clone()).await?;
-        let created_at = unix_now();
-        let retry_for = i64::try_from(self.policy.retry_for.as_secs()).unwrap_or(i64::MAX);
-        let id = uuid::Uuid::now_v7().simple().to_string();
-        let count = recipients.len();
-        self.store
-            .enqueue(NewQueuedMessage {
-                id: id.clone(),
-                org_id: account.org_id,
-                account_id: account.id,
-                blob_hash,
-                size,
-                mail_from: from.clone(),
-                created_at,
-                expires_at: created_at.saturating_add(retry_for),
+        let outgoing = self
+            .outgoing(Draft {
+                account,
+                mail_from: &from,
                 recipients: recipients.clone(),
+                bytes: raw.to_vec(),
+                policy: PolicyOf::Sender(&from),
+                rate: Some(cost),
+                refusal_counts: true,
+                id: uuid::Uuid::now_v7().simple().to_string(),
+                now: None,
             })
-            .await?;
-        self.trace_submitted(
-            &id,
-            account.org_id,
-            &account.login,
-            &from,
-            &recipients,
-            &message,
-            created_at,
-            &origin,
-        );
-        self.wakeup.notify_one();
-        if let Some(observer) = &self.observer {
-            let sent = sent_recipients(&message, &recipients, &own);
-            if !sent.is_empty() {
-                observer.submitted(account, sent).await;
-            }
-        }
-        Ok(Submitted {
-            id,
-            recipients: count,
+            .await
+            .inspect_err(|error| {
+                if let MailError::Attachment(refusal) = error {
+                    tracing::info!(login = %account.login, %from, reason = %refusal.ascii_text(),
+                        "submission refused for an attachment");
+                }
+            })?;
+        Ok(Prepared {
+            from,
+            recipients,
+            own,
+            outgoing,
         })
     }
 
@@ -249,6 +286,14 @@ impl Mail {
         self.observer = Some(observer);
         self
     }
+}
+
+/// A submission checked and signed, ready for the queue.
+struct Prepared {
+    from: String,
+    recipients: Vec<(String, String)>,
+    own: Vec<String>,
+    outgoing: Outgoing,
 }
 
 /// The envelope recipients that are not `own`, each with the name the

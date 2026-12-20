@@ -139,6 +139,16 @@ impl PostgresStore {
         conn
     }
 
+    /// Makes every read and write of attachment policies fail from now on,
+    /// as they would with the database down: for the temporary failures
+    /// of docs/attachments.md.
+    pub async fn break_attachment_policies(&self) {
+        sqlx::raw_sql("ALTER TABLE attachment_policy RENAME TO attachment_policy_unavailable")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     /// Takes the lock of an account's row on a connection of its own and
     /// keeps it (see [`HeldAccount`]).
     pub async fn hold_account(&self, account: AccountId) -> HeldAccount {
@@ -154,6 +164,31 @@ impl PostgresStore {
         sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
         crate::ops::lock_account(&mut conn, account).await.unwrap();
         HeldAccount { conn, account }
+    }
+
+    /// Takes the lock of a domain's stored attachment policy on a
+    /// connection of its own and keeps it, so that a save of the policy
+    /// waits (see [`HeldAttachmentPolicy`]).
+    pub async fn hold_attachment_policy(&self, domain: &str) -> HeldAttachmentPolicy {
+        let schema = self
+            .schema
+            .as_ref()
+            .expect("hold_attachment_policy is for stores made by testing::store");
+        let mut conn = schema
+            .options()
+            .connect()
+            .await
+            .unwrap_or_else(|error| panic!("cannot connect to {}: {error}", schema.name));
+        sqlx::raw_sql("BEGIN").execute(&mut conn).await.unwrap();
+        sqlx::query("SELECT domain FROM attachment_policy WHERE domain = $1 FOR UPDATE")
+            .bind(domain)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        HeldAttachmentPolicy {
+            conn,
+            domain: domain.to_owned(),
+        }
     }
 
     /// Takes the lock of a stored OAuth client's row on a connection of
@@ -536,5 +571,33 @@ impl Drop for Schema {
             Ok(Err(error)) => eprintln!("could not drop test schema {}: {error}", self.name),
             Err(_) => eprintln!("could not drop test schema {}", self.name),
         }
+    }
+}
+
+/// A domain's attachment policy, its row locked: a save of it waits here,
+/// after it looked the domain up, until the test deletes the domain.
+pub struct HeldAttachmentPolicy {
+    conn: sqlx::PgConnection,
+    domain: String,
+}
+
+impl HeldAttachmentPolicy {
+    /// Returns once another connection waits for the row. Panics after
+    /// ten seconds.
+    pub async fn wait_for_waiter(&mut self) {
+        wait_for_waiter(&mut self.conn, "nothing waited for the policy's row").await;
+    }
+
+    /// Deletes the domain with its policy, as an administrator does, and
+    /// lets the waiting save go on.
+    pub async fn delete_domain(mut self) {
+        crate::ops::delete_domain(&mut self.conn, self.domain.clone())
+            .await
+            .unwrap();
+        sqlx::raw_sql("COMMIT")
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+        let _ = self.conn.close().await;
     }
 }
