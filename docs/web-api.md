@@ -351,6 +351,19 @@ not the signed-in account (another sign-in replaced the session), the
 answer is 409 `preferences.account_changed` and nothing is saved. 400
 `request.invalid` for anything else.
 
+## Blocked attachments
+
+The server refuses mail with attachments of blocked types, by domain
+([docs/attachments.md](attachments.md)). The session tells the composer
+the lists in force under the account capability
+`https://rustpost.org/ns/jmap/attachments`, which has no methods:
+`{ "policies": { "<domain>": { "blockedExtensions": [...],
+"blockEncrypted": false } } }`, one entry for each domain the account has
+an address in whose policy is enabled. It is a hint: a refused send is
+`EmailSubmission/set` `notCreated` with `forbiddenToSend` and a
+`description` such as `attachment type not allowed: factura.pdf.exe`,
+which the composer shows.
+
 ## Mail quota
 
 JMAP for Quotas (RFC 9425), as [docs/quota.md](quota.md) section 4

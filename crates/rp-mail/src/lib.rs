@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod antispam;
+pub mod attachments;
 pub mod classify;
 mod compose;
 mod dkim;
@@ -12,6 +13,7 @@ mod limit;
 pub mod note;
 pub mod oauth;
 mod organize;
+mod outbound;
 mod queue;
 pub mod sieve;
 pub mod spam;
@@ -65,6 +67,10 @@ pub use rp_store::{
 pub enum MailError {
     #[error("submission refused: {0}")]
     Submission(String),
+    /// The sender's domain refuses an attachment (docs/attachments.md
+    /// rule 6): a submission refusal that carries the refusal as data.
+    #[error("submission refused: {}", .0.text())]
+    Attachment(rp_mime::attachments::Refusal),
     /// The account sent too much recently; try again later.
     #[error("sending rate limit exceeded")]
     RateLimited,
@@ -78,6 +84,14 @@ pub enum MailError {
     CorruptMeta,
     #[error("no secure random numbers: {0}")]
     Random(String),
+    /// The attachment scan did not finish (docs/attachments.md).
+    #[error("attachment scan failed: {0}")]
+    Scan(String),
+    /// A submission failed before anything was handed to the queue: the
+    /// message was not sent, and will not be (a failure, unlike the
+    /// refusals `Submission`, `Attachment` and `RateLimited`).
+    #[error("nothing was queued: {0}")]
+    NotQueued(Box<MailError>),
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;
@@ -168,7 +182,25 @@ pub struct Mail {
     /// Whether explicit moves into and out of Junk are queued for the
     /// classifiers: on once a node runs their worker (shared by clones).
     spam_learning: Arc<std::sync::atomic::AtomicBool>,
+    /// Called on the scan's thread as each outbound scan starts (tests:
+    /// to see that it started, and to make it take its time).
+    #[cfg(test)]
+    scan_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called as each outbound scan is handed to its thread, in the same
+    /// poll as the charge is held (tests: where a drop stops giving the
+    /// rate back).
+    #[cfg(test)]
+    dispatch_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Awaited before an outbound message is signed and checked (tests:
+    /// the time before the scan, where a drop gives the rate back).
+    #[cfg(test)]
+    prepare_hook: Option<PrepareHook>,
 }
+
+/// See `Mail::prepare_hook`.
+#[cfg(test)]
+pub(crate) type PrepareHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 impl Mail {
     /// With a bus that reaches sessions in this process only.
@@ -190,7 +222,34 @@ impl Mail {
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
             spam_learning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            scan_hook: None,
+            #[cfg(test)]
+            dispatch_hook: None,
+            #[cfg(test)]
+            prepare_hook: None,
         }
+    }
+
+    /// See `prepare_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_prepare_hook(mut self, hook: PrepareHook) -> Self {
+        self.prepare_hook = Some(hook);
+        self
+    }
+
+    /// See `dispatch_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_dispatch_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.dispatch_hook = Some(hook);
+        self
+    }
+
+    /// See `scan_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_scan_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.scan_hook = Some(hook);
+        self
     }
 
     /// Turns queueing delivered mail for the Autocrypt worker on or off
@@ -368,9 +427,24 @@ impl Mail {
         Ok(self.store.org_of_domain(domain).await?)
     }
 
-    /// Delivers to the account's INBOX, as mail accepted from outside:
-    /// past the quota if need be (docs/quota.md 1, rule 6).
+    /// Stores in the account's INBOX, unchecked: no filter, no
+    /// attachment check, and past the quota if need be, as mail accepted
+    /// from outside (docs/quota.md 1, rule 6). For tests only (feature
+    /// `test-support`); mail arrives through inbound SMTP or the queue.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
+        self.store_accepted(account, raw).await
+    }
+
+    /// Stores mail inbound SMTP already accepted and checked in the
+    /// account's INBOX, past the quota if need be (docs/quota.md 1, rule
+    /// 6): a message released from quarantine passed the attachment check
+    /// before it was held (docs/attachments.md rule 12).
+    pub(crate) async fn store_accepted(
+        &self,
+        account: &Account,
+        raw: Arc<Vec<u8>>,
+    ) -> Result<Delivered> {
         let inbox = self
             .store
             .mailbox_by_name(account.id, "INBOX")

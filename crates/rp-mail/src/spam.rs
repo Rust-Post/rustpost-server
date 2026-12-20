@@ -690,7 +690,7 @@ impl Mail {
             .get(entry.org, &entry.blob_hash)
             .await
             .map_err(MailError::from)?;
-        self.deliver(&account, Arc::new(raw)).await?;
+        self.store_accepted(&account, Arc::new(raw)).await?;
         // Only this release's claim: nobody else removed or reclaimed it.
         self.store
             .spam()

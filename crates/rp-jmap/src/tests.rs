@@ -327,7 +327,8 @@ async fn query_feeds_get_through_a_result_reference() {
     // Email ids are not thread ids, so Thread/get finds none of them.
     assert_eq!(responses[2][0], "Thread/get");
     assert_eq!(responses[2][1]["notFound"].as_array().unwrap().len(), 2);
-    assert_eq!(r["sessionState"], SESSION_STATE);
+    let state = r["sessionState"].as_str().unwrap();
+    assert!(state.starts_with(&format!("{SESSION_STATE}-")), "{state}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

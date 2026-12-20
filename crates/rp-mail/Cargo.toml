@@ -36,6 +36,11 @@ uuid.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Mail::deliver, which stores a message in a mailbox without any check:
+# for other crates' tests only.
+test-support = []
+
 [dev-dependencies]
 sqlx.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }

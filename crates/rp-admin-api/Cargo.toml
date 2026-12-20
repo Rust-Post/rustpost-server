@@ -35,6 +35,7 @@ workspace = true
 
 [dev-dependencies]
 rp-classify.workspace = true
+rp-mail = { workspace = true, features = ["test-support"] }
 http-body-util.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true

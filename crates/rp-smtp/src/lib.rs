@@ -10,12 +10,21 @@
 //! first recipient is accepted, and the message is verified and scored
 //! after DATA, before the reply, so mail that is refused is refused to the
 //! sending server and never bounced later. Submission is never filtered.
+//!
+//! Blocked attachment types (docs/attachments.md) are checked inbound at
+//! the end of DATA, after the spam filter, in the bytes that are stored
+//! (rule 12), against the policy of every recipient's domain read again
+//! then: a message the filter rejects is answered as spam, not for its
+//! attachments. One transaction only holds recipients whose policies have
+//! the same effect (rule 5), which [`TransactionPolicies`] decides.
+//! Submission is checked by [`Mail::submit_from`] (rule 6).
 
 use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rp_antispam::{Action, Checked, Client, Filter, Reason, Screening};
 use rp_core::normalize_address;
+use rp_mail::attachments::TransactionPolicies;
 use rp_mail::sieve::{Inbound, InboundSource, SpamVerdict};
 use rp_mail::spam::{PolicyFor, QuarantineNew, SpamRuntime};
 use rp_mail::trace::{
@@ -138,6 +147,8 @@ struct Envelope {
     addresses: Vec<String>,
     /// Submission: the addresses as given.
     rcpt_to: Vec<String>,
+    /// Inbound: the attachment policies of the recipients (rule 5).
+    policies: TransactionPolicies,
     /// The `SIZE=` of MAIL FROM, 0 when not given.
     declared_size: usize,
 }
@@ -414,6 +425,7 @@ impl Session {
             recipients: Vec::new(),
             addresses: Vec::new(),
             rcpt_to: Vec::new(),
+            policies: TransactionPolicies::default(),
             declared_size: size,
         });
         self.reply("250 2.1.0 OK").await
@@ -467,6 +479,10 @@ impl Session {
                 // one octet, waits (docs/quota.md 1, rule 4). The quota is
                 // read here and not kept: what DATA stores is decided again
                 // there, and past this point the message is never lost.
+                // It comes before the attachment policy, which a recipient
+                // admitted records for the whole transaction: one refused
+                // for room must not set the policy the others must share
+                // (docs/attachments.md rule 5).
                 if !known {
                     match self.mail.quota(account.id).await {
                         Ok(quota) if !quota.fits(declared.max(1) as u64) => {
@@ -480,6 +496,25 @@ impl Session {
                             return self.reply("451 4.3.0 temporary failure").await;
                         }
                     }
+                }
+                // The policy of the domain as written, not the account's
+                // (rule 5); one that differs waits for another transaction.
+                let domain = rp_core::domain_of(&address).unwrap_or_default();
+                let policy = match self.mail.attachment_policy_of(domain).await {
+                    Ok(policy) => policy,
+                    Err(error) => {
+                        tracing::error!(%error, "attachment policy lookup failed");
+                        return self.reply("451 4.3.0 temporary failure").await;
+                    }
+                };
+                let admitted = self
+                    .envelope
+                    .as_mut()
+                    .is_some_and(|e| e.policies.admit(domain, &policy));
+                if !admitted {
+                    return self
+                        .reply("452 4.5.3 send this recipient in another message")
+                        .await;
                 }
                 if let Some(envelope) = self.envelope.as_mut() {
                     // Two aliases of one account get one copy.
@@ -954,6 +989,64 @@ impl Session {
                 source: InboundSource::Smtp,
                 verdict: delivery.verdict.as_ref(),
                 trace: None,
+            }
+        }
+        // Blocked attachment types, by every recipient's policy read now
+        // (docs/attachments.md rule 5), in the bytes that are stored: the
+        // filter's and the trace fields are part of them (rule 12). After
+        // the content filter, so a message it refuses is answered as spam;
+        // before quarantine, which would hold a message no recipient may
+        // get. Every copy has the same parts; only their header fields
+        // differ.
+        if let Some(first) = deliveries.first() {
+            let refusal = match self
+                .mail
+                .attachment_policies(&envelope.policies.domains())
+                .await
+            {
+                Ok(policies) => {
+                    self.mail
+                        .attachment_refusal(first.raw.clone(), policies.into_values().collect())
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match refusal {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    let text = format!("550 5.7.1 {}", refusal.ascii_text());
+                    tracing::info!(peer = %self.peer, reply = %text, "refused for an attachment");
+                    let outcome = InboundOutcome::Rejected {
+                        reason: "attachment",
+                        reply: text.clone(),
+                    };
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        outcome,
+                        Vec::new(),
+                    ));
+                    return self.reply(&text).await;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "attachment check failed");
+                    let text = "451 4.3.0 temporary failure";
+                    let outcome = InboundOutcome::Deferred {
+                        cause: "attachment_check_failed",
+                        reply: text.to_owned(),
+                    };
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        outcome,
+                        Vec::new(),
+                    ));
+                    return self.reply(text).await;
+                }
             }
         }
         // Plan every recipient first (reads only): if every filter refuses,
@@ -1462,6 +1555,10 @@ impl Session {
                 let text = format!("554 5.7.1 {}", header_safe_spaces(&why));
                 self.reply(&text).await
             }
+            Err(MailError::Attachment(refusal)) => {
+                let text = format!("554 5.7.1 {}", header_safe_spaces(&refusal.text()));
+                self.reply(&text).await
+            }
             Err(error) => {
                 tracing::error!(%error, "submission failed");
                 self.reply("451 4.3.0 temporary failure").await
@@ -1781,6 +1878,9 @@ mod log_tests {
 
 #[cfg(test)]
 mod filter_tests;
+
+#[cfg(test)]
+mod attachment_tests;
 
 #[cfg(test)]
 mod submission_tests;

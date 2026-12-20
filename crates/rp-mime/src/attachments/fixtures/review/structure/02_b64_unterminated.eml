@@ -1,0 +1,21 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="(_.:_)"
+
+--(_.:_)
+Content-Type: text/plain
+
+hello
+--(_.:_)
+Content-Type: application/zip; name="docs.zip"
+Content-Disposition: attachment; filename="docs.zip"
+Content-Transfer-Encoding: base64
+
+UEsDBBQAAAAIAA6HkV3BSEJZDAAAACwBAAAKAAAAcmVhZG1lLnR4dMtIzcnJV8gYJYkgAVBLAQIU
+AxQAAAAIAA6HkV3BSEJZDAAAACwBAAAKAAAAAAAAAAAAAACAAQAAAAByZWFkbWUudHh0UEsFBgAA
+AAABAAEAOAAAADQAAAAAAAAA--(_.:_)--
+UEsDBBQAAAAIAA6HkV0mLg56BwAAAMoAAAAIAAAAZXZpbC5leGXzjWIYJgAAUEsBAhQDFAAAAAgA
+DoeRXSYuDnoHAAAAygAAAAgAAAAAAAAAAAAAAIABAAAAAGV2aWwuZXhlUEsFBgAAAAABAAEANgAA
+AC0AAAAAAA==

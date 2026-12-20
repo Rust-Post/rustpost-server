@@ -1275,17 +1275,21 @@ mod tests {
     }
 
     fn queued(account: &Account, id: &str, from: &str) -> NewQueuedMessage {
-        NewQueuedMessage {
+        let checked =
+            rp_mime::attachments::checked(id.as_bytes(), &rp_mime::attachments::Policy::off())
+                .unwrap();
+        let row = rp_store::QueueRow {
             id: id.into(),
             org_id: account.org_id,
             account_id: account.id,
-            blob_hash: BlobHash(format!("{id:0>64}")),
+            blob_hash: BlobHash(checked.sha256().to_owned()),
             size: 10,
             mail_from: from.into(),
             created_at: 100,
             expires_at: 1000,
             recipients: vec![("eva@remote.test".into(), "remote.test".into())],
-        }
+        };
+        NewQueuedMessage::new(row, &checked).unwrap()
     }
 
     fn delivery(account: &Account) -> NewDelivery {

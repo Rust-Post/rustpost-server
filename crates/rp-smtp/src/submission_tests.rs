@@ -405,3 +405,114 @@ async fn sending_rate_is_limited_per_account() {
         assert!(reply.starts_with(expected), "{reply}");
     }
 }
+
+/// Submission checks the sender's domain's policy (docs/attachments.md
+/// rule 6): refused with 554 and not queued. Recipients of domains with
+/// other policies are not split on this port.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_attachment_is_refused_at_submission() {
+    let server = server(true).await;
+    let org = server
+        .mail
+        .org_of_domain("example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    server.mail.add_domain(org, "other.org").await.unwrap();
+    server
+        .mail
+        .update_attachment_policy(
+            "other.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: false,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    server
+        .mail
+        .create_user(org, "luis@other.org", "luis", test_password().into())
+        .await
+        .unwrap();
+    let mut c = Client::connect(&server, true).await;
+    c.send("EHLO laptop\r\n").await;
+    assert!(c.login("ana@example.org").await.starts_with("235"));
+    let message = format!(
+        "From: ana@example.org\r\nTo: eva@remote.test\r\nSubject: s\r\n\
+         Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+         --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+         --b\r\nContent-Type: application/octet-stream; name=\"run.exe\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n.\r\n",
+        STANDARD.encode(b"MZ")
+    );
+    assert!(
+        c.send("MAIL FROM:<ana@example.org>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("RCPT TO:<eva@remote.test>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("RCPT TO:<luis@other.org>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(c.send("DATA\r\n").await.starts_with("354"));
+    let reply = c.send(&message).await;
+    assert_eq!(
+        reply.trim_end(),
+        "554 5.7.1 attachment type not allowed: run.exe"
+    );
+    // One that cannot be checked is refused too.
+    let unreadable = message
+        .replace("name=\"run.exe\"", "name=\"a.zip\"")
+        .replace(&STANDARD.encode(b"MZ"), &STANDARD.encode(b"not a zip"));
+    assert!(
+        c.send("MAIL FROM:<ana@example.org>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("RCPT TO:<eva@remote.test>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(c.send("DATA\r\n").await.starts_with("354"));
+    let reply = c.send(&unreadable).await;
+    assert_eq!(
+        reply.trim_end(),
+        "554 5.7.1 attachment could not be checked: a.zip"
+    );
+    // The reply is US-ASCII.
+    let unicode = message.replace(
+        "name=\"run.exe\"",
+        "name=\"=?utf-8?q?R=C3=A9sum=C3=A9.exe?=\"",
+    );
+    assert!(
+        c.send("MAIL FROM:<ana@example.org>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(
+        c.send("RCPT TO:<eva@remote.test>\r\n")
+            .await
+            .starts_with("250")
+    );
+    assert!(c.send("DATA\r\n").await.starts_with("354"));
+    let reply = c.send(&unicode).await;
+    assert_eq!(
+        reply.trim_end(),
+        "554 5.7.1 attachment type not allowed: R?sum?.exe"
+    );
+    let ana = server.mail.lookup_recipient("ana@example.org").await;
+    let ana = ana.unwrap().unwrap();
+    assert!(server.mail.submissions(ana.id).await.unwrap().is_empty());
+}

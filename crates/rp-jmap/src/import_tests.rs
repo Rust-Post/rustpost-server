@@ -102,14 +102,16 @@ pub(crate) struct Env {
     pub ana: Account,
     pub eva: Account,
     pub luis: Account,
+    /// The store under `mail`, to make its policies unreadable.
+    pub pg: Arc<rp_store_postgres::PostgresStore>,
 }
 
 impl Env {
     pub async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let store = rp_store_postgres::testing::store().await;
+        let pg = Arc::new(rp_store_postgres::testing::store().await);
         let blobs = FsBlobStore::new(dir.path().join("blobs"));
-        let mail = Mail::new(Arc::new(store), Arc::new(blobs));
+        let mail = Mail::new(pg.clone(), Arc::new(blobs));
         let org = mail.create_org("o").await.unwrap();
         mail.add_domain(org, "example.org").await.unwrap();
         let user = |address: &'static str, name: &'static str| {
@@ -133,6 +135,7 @@ impl Env {
             mail,
             ana,
             eva,
+            pg,
             luis,
         }
     }
@@ -758,4 +761,77 @@ async fn security_preview_and_attachments_follow_protection() {
     assert_eq!(email["preview"], "");
     assert_eq!(email["hasAttachment"], false);
     assert_eq!(email["subject"], "[...]");
+}
+
+/// docs/attachments.md rule 12: what is checked is what is sent. A bare CR
+/// before a delimiter hides a part from a reader of the bytes as stored;
+/// the bytes queued have it as a line end, and the part is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_is_checked_in_the_bytes_that_are_sent() {
+    let env = Env::new().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let identity = env.identity().await;
+    let raw = env
+        .upload(
+            b"From: ana@example.org\r\nTo: eva@example.org\r\nSubject: s\r\n\
+              MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+              --b\r\nContent-Type: text/plain\r\n\r\nhi\r--b\r\n\
+              Content-Type: application/octet-stream; name=\"x.exe\"\r\n\r\nMZ\r\n--b--\r\n",
+        )
+        .await;
+    let r = env
+        .calls(json!([
+            ["Email/import", { "accountId": env.id(), "emails": {
+                "d": { "blobId": raw, "mailboxIds": { drafts.clone(): true },
+                       "keywords": { "$draft": true } } } }, "0"],
+            ["EmailSubmission/set", { "accountId": env.id(), "create": {
+                "s": { "identityId": identity, "emailId": "#d" } } }, "1"],
+        ]))
+        .await;
+    assert_eq!(
+        r[1][1]["notCreated"]["s"]["attachmentRefusal"],
+        json!({ "reason": "type", "path": ["x.exe"] }),
+        "{r:?}"
+    );
+    assert!(env.inbox(&env.eva).await.is_empty());
+}
+
+/// A send that fails before anything is queued (here, its policy cannot
+/// be read) says that nothing was sent, as a SetError, and ends its mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attachment_check_that_fails_before_the_queue_sends_nothing() {
+    let env = Env::new().await;
+    let drafts = env.mailbox(&env.ana, "drafts").await;
+    let identity = env.identity().await;
+    let raw = env
+        .upload(b"From: ana@example.org\r\nTo: eva@example.org\r\nSubject: s\r\n\r\nhi\r\n")
+        .await;
+    let r = env
+        .call(
+            "Email/import",
+            json!({ "accountId": env.id(), "emails": {
+                "d": { "blobId": raw, "mailboxIds": { drafts.clone(): true } } } }),
+        )
+        .await;
+    let id = r[1]["created"]["d"]["id"].as_str().unwrap().to_owned();
+    env.pg.break_attachment_policies().await;
+    let r = env
+        .call(
+            "EmailSubmission/set",
+            json!({ "accountId": env.id(), "create": {
+                "s": { "identityId": identity, "emailId": id } } }),
+        )
+        .await;
+    assert_eq!(r[1]["notCreated"]["s"]["type"], "serverFail", "{r:?}");
+    assert!(env.inbox(&env.eva).await.is_empty());
+    let expected = rp_mail::UnsentEmail {
+        mailboxes: vec![ids::parse_mailbox(&drafts).unwrap()],
+        keywords: rp_mail::KeywordSet::default(),
+    };
+    let outcome = env
+        .mail
+        .destroy_unsent_email(env.ana.id, ids::parse_email(&id).unwrap(), expected)
+        .await
+        .unwrap();
+    assert_eq!(outcome, rp_mail::UnsentDestroy::Destroyed);
 }

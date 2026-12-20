@@ -1,0 +1,27 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain; charset=utf-8
+
+hello
+--b0
+Content-Type: application/zip; name="reports-with-chart.zip"
+Content-Disposition: attachment; filename="reports-with-chart.zip"
+Content-Transfer-Encoding: base64
+
+UEsDBBQAAAAIADOIkV3+pNpVgAEAAMICAAAOAAAAUTMgcmVwb3J0LmRvY3gL8GZmEWFgYOBgMO6Y
+GKvdoibEBuSxALEwEEc75+eVpOaVxIdUFqQWx+pV5OZsXnlhOzNDAIo2+3tS7DBtgkBcnl+Uop+S
+n1yaC9QL1uR5EUPTrhOhTDBNYjBNyRmJRSXFEMoQovMahk7xojeNs4C8BkYGBj2YztTcpNSUlMy8
+9GJ938zkovzi/LSSeNeK5NSc+PD8ouzijNRUoFNyiiu4P6SlCSYmJDxIMHg3Q2L13UVqR9iebGTY
+aCDgbv38+dQlz6YeaQ8RWyJ2/FXok2c5cZWJ1sbODF1mGw+HTjLI/eMQM3Fx/Lz4KXOnzJ/Pe21R
+pazz6ZVvkixniHG2THvUc+XKpKRag1SOi9W8a6ZP9GyR3G6duKBxIuPu1Rd5HcoNDzEU+3xfnO1W
+bu1ULCY3n6Vic5OJoQHzQ0GFvTxr2IG+ZGQSYcYdGzAA8jfWuEE3AD1eEAaYY4sldO3oMYTQnoMz
+vtDNQI8rhBnLSI65AG9WkHOA7mFhUACa1wMOBwBQSwMEFAAAAAgAM4iRXawqk9gEAAAAAgAAAAkA
+AABub3Rlcy50eHTLyAQAUEsBAhQDFAAAAAgAM4iRXf6k2lWAAQAAwgIAAA4AAAAAAAAAAAAAAIAB
+AAAAAFEzIHJlcG9ydC5kb2N4UEsBAhQDFAAAAAgAM4iRXawqk9gEAAAAAgAAAAkAAAAAAAAAAAAA
+AIABrAEAAG5vdGVzLnR4dFBLBQYAAAAAAgACAHMAAADXAQAAAAA=
+--b0--

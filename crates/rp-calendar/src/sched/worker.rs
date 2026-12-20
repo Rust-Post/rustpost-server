@@ -70,6 +70,7 @@ impl From<MailError> for Failure {
     fn from(error: MailError) -> Self {
         match error {
             MailError::Submission(why) => Failure::Permanent(why),
+            MailError::Attachment(refusal) => Failure::Permanent(refusal.text()),
             other => Failure::Temporary(other.to_string()),
         }
     }
