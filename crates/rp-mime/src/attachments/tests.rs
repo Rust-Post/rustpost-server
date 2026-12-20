@@ -5458,6 +5458,72 @@ fn a_stream_after_a_spanning_marker_claims_what_it_names() {
 }
 
 #[test]
+fn round_six_gaps_are_closed() {
+    let not_a_zip = local_with("inner.zip", 0, 0, b"not a zip at all");
+    // A stream reaches a local header after the data descriptor of an
+    // entry that states its size: a claim only that walk makes (no
+    // directory lists it).
+    let mut first = local_with("a.txt", 8, 0, b"hello");
+    first.extend_from_slice(b"PK\x07\x08");
+    first.extend_from_slice(&[0; 12]);
+    let data = [first, not_a_zip.clone()].concat();
+    assert_eq!(
+        scan_one("a.bin", &data, &Policy::builtin()),
+        unchecked("a.bin (contains inner.zip)")
+    );
+    // A ZIP64 field gives a value for a saturated local size only: a size
+    // that is not saturated stays as stated (libarchive).
+    let inner = zip(&[file("a.txt", b"x")]);
+    let mut local = b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec();
+    local.extend_from_slice(&[0; 8]);
+    local.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+    local.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+    local.extend_from_slice(&9u16.to_le_bytes());
+    local.extend_from_slice(&20u16.to_le_bytes());
+    local.extend_from_slice(b"inner.zip");
+    local.extend_from_slice(&[0x01, 0x00, 16, 0x00]);
+    local.extend_from_slice(&3u64.to_le_bytes());
+    local.extend_from_slice(&3u64.to_le_bytes());
+    local.extend_from_slice(&inner);
+    assert_eq!(scan_one("a.bin", &local, &Policy::builtin()), None);
+    // A deflate stream's output is held as it grows, also when it is
+    // given up at the limit.
+    let mut deflater = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+    deflater.write_all(&vec![0u8; 1 << 20]).unwrap();
+    let bomb = deflater.finish().unwrap();
+    cost::take_peak_held();
+    let (out, _, _) = zip::inflate_in_steps(&bomb, 512 << 10, 64 << 10);
+    let peak = cost::take_peak_held();
+    assert_eq!(out.len(), 512 << 10);
+    assert!(peak >= 512 << 10, "{peak}");
+    // A 7z property list that ends before the id it waits for is no
+    // header 7-Zip reads (WaitId: kEnd is incorrect): pack info without
+    // its sizes, before an AES folder.
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    let mut streams = vec![0x06, 0x00, 0x01, 0x00, 16, 0x00, 0x07, 0x0B, 0x01, 0x00];
+    streams.extend_from_slice(&aes);
+    streams.extend_from_slice(&[0x0C, 16, 0x00, 0x00]);
+    assert_eq!(
+        sevenz::encrypted(&plain_7z(&streams), &mut fresh()),
+        Err(Fail::Unreadable)
+    );
+    // Each ZIP64 end record signature found is charged when its size is
+    // read.
+    let base = zip(&[file("a.txt", b"x")]);
+    let with = |signature: &[u8]| {
+        let mut data = base.clone();
+        for _ in 0..100 {
+            data.extend_from_slice(signature);
+            data.extend_from_slice(&[0; 8]);
+        }
+        let mut budget = fresh();
+        let _ = read_zip(&data, &mut budget);
+        budget.searched
+    };
+    assert_eq!(with(b"PK\x06\x06"), with(b"PK\x06\x08") + 100 * 12);
+}
+
+#[test]
 fn a_stream_starts_after_a_spanning_marker() {
     let archive = zip(&[Z {
         flags: 1,
