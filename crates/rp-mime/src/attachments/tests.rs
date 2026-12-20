@@ -4916,6 +4916,142 @@ fn a_zip64_end_record_is_found_from_its_locator_as_readers_find_it() {
     assert!(zip::listed_by_ends(&archive, first, 0));
 }
 
+/// A small random number generator for the class test, seeded.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        // xorshift64*
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+    }
+}
+
+#[test]
+fn a_password_anywhere_a_reader_may_reach_refuses() {
+    // The class of review of #42: structure no reader this scan models
+    // follows may add a password, never take one away. An encrypted ZIP,
+    // RAR or 7z, as it is or wrapped in a local header (stored or
+    // deflated, named as an archive or not), is put where no walk of this
+    // scan's goes: after junk, after a data descriptor, behind a fake end
+    // record inside a deflate stream, in the comment, with or without a
+    // directory. Under blockEncrypted every one is refused as encrypted.
+    let seed = std::env::var("PASSWORD_ANYWHERE_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+                | 1
+        });
+    let mut rng = Rng(seed);
+    let deflated = |data: &[u8]| {
+        let mut deflater =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        deflater.write_all(data).unwrap();
+        deflater.finish().unwrap()
+    };
+    // An encrypted entry alone: a real archive's local header and data,
+    // without its directory.
+    let real = fixture("info-zip-password.zip");
+    let entry = real[..real.windows(4).position(|w| w == b"PK\x01\x02").unwrap()].to_vec();
+    let inners: [(&str, Vec<u8>); 5] = [
+        ("zip", entry),
+        ("zip", real.clone()),
+        (
+            "zip",
+            zip(&[Z {
+                flags: 1,
+                ..file("b.txt", b"secret")
+            }]),
+        ),
+        ("rar", rar5(false, true)),
+        ("7z", fixture("aes-plain.7z")),
+    ];
+    for step in 0..300 {
+        let (kind, inner) = &inners[rng.below(inners.len() as u64) as usize];
+        // The payload: the archive itself, or an entry holding it.
+        let wrap = rng.below(3);
+        let name = if rng.below(2) == 0 {
+            format!("inner.{kind}")
+        } else {
+            "data.bin".to_owned()
+        };
+        let payload = match wrap {
+            0 => inner.clone(),
+            1 => local_with(&name, 0, 0, inner),
+            _ => local_with(&name, 0, 8, &deflated(inner)),
+        };
+        // Where it goes.
+        let place = rng.below(4);
+        let junk = vec![0x11u8; 1 + rng.below(64) as usize];
+        let listed = local_with("a.txt", 0, 0, b"hello");
+        let before = match place {
+            // After junk.
+            0 => [listed.clone(), junk].concat(),
+            // After an entry streamed with a data descriptor.
+            1 => {
+                let mut entry = local_with("a.txt", 8, 0, b"hello");
+                entry[14..26].fill(0);
+                entry.extend_from_slice(b"PK\x07\x08");
+                entry.extend_from_slice(&[0; 12]);
+                entry
+            }
+            // Behind a fake end record inside a deflate stream.
+            2 => {
+                let fake = [&b"PK\x05\x06"[..], &[0u8; 40]].concat();
+                let mut stream = vec![0x00];
+                stream.extend_from_slice(&(fake.len() as u16).to_le_bytes());
+                stream.extend_from_slice(&(!(fake.len() as u16)).to_le_bytes());
+                stream.extend_from_slice(&fake);
+                stream.extend_from_slice(&[0x03, 0x00]);
+                let mut entry = local_with("a.txt", 8, 8, &stream);
+                entry[14..26].fill(0);
+                entry.extend_from_slice(b"PK\x07\x08");
+                entry.extend_from_slice(&[0; 12]);
+                entry
+            }
+            // In the comment, after the end record.
+            _ => Vec::new(),
+        };
+        let archive = if place == 3 {
+            let mut archive = zip(&[file("a.txt", b"hello")]);
+            let len = archive.len();
+            archive[len - 2..].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&payload);
+            archive
+        } else {
+            let body = [before, payload].concat();
+            if rng.below(2) == 0 {
+                body
+            } else {
+                // A directory that lists only `a.txt`.
+                let mut central = b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00".to_vec();
+                central.extend_from_slice(&[0; 16]);
+                central.extend_from_slice(&5u16.to_le_bytes());
+                central.extend_from_slice(&[0; 16]);
+                central.extend_from_slice(b"a.txt");
+                let mut end = b"PK\x05\x06\0\0\0\0\x01\0\x01\0".to_vec();
+                end.extend_from_slice(&(central.len() as u32).to_le_bytes());
+                end.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                end.extend_from_slice(&0u16.to_le_bytes());
+                [body, central, end].concat()
+            }
+        };
+        let refusal = scan_one("a.zip", &archive, &strict());
+        assert_eq!(
+            refusal.as_ref().map(|(kind, _)| *kind),
+            Some(RefusalKind::Encrypted),
+            "seed {seed} (PASSWORD_ANYWHERE_SEED), step {step}: {kind} wrapped {wrap} \
+             as {name}, placed {place}: {refusal:?}"
+        );
+    }
+}
+
 #[test]
 fn what_a_reader_follows_claims() {
     // After a self-extractor's code, the directory lists the entry: its
