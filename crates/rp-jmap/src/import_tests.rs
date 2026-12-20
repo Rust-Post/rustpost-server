@@ -159,6 +159,7 @@ impl Env {
             contacts: None,
             calendars: None,
             crypto: Some(crypto),
+            origin: crate::Origin::Internal,
         };
         api_for(&self.mail, services, account, body).await.unwrap()
     }

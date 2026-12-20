@@ -97,6 +97,22 @@ pub struct Domains<'a> {
     /// OpenPGP and S/MIME (docs/crypto.md section 5); `None` when
     /// `[crypto] enabled = false`.
     pub crypto: Option<&'a dyn CryptoApi>,
+    /// Who sends the request.
+    pub origin: Origin,
+}
+
+/// Who sends a JMAP request. Only a signed-in user's own client (the
+/// webmail, a JMAP client) teaches the spam classifiers when it moves
+/// mail into or out of Junk; the server acting for someone (MCP, an
+/// assistant, any other internal caller) never does (docs/spam-engine.md
+/// rule 5). Internal is the default, so a new caller cannot train by
+/// accident.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Internal,
+    /// The user's own client, over the JMAP endpoint.
+    Client,
 }
 /// RustPost's OpenPGP and S/MIME methods (docs/crypto.md section 5).
 pub const RUSTPOST_CRYPTO: &str = "https://rustpost.org/ns/jmap/crypto";
@@ -271,8 +287,7 @@ async fn shares_state(mail: &Mail, domains: Domains<'_>, account: &Account) -> S
 pub async fn session_with(mail: &Mail, calendars: Option<&Calendars>, account: &Account) -> Value {
     let domains = Domains {
         calendars,
-        contacts: None,
-        crypto: None,
+        ..Domains::default()
     };
     session_in(mail, domains, account).await
 }
@@ -583,8 +598,7 @@ pub async fn api_with(
 ) -> Result<Value, RequestError> {
     let domains = Domains {
         calendars,
-        contacts: None,
-        crypto: None,
+        ..Domains::default()
     };
     api_in(mail, domains, account, request).await
 }
@@ -629,6 +643,7 @@ pub async fn api_in(
     };
     let ctx = Ctx {
         mail,
+        origin: domains.origin,
         using: request.using,
         account,
         calendars,

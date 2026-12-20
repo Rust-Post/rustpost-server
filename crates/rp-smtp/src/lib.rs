@@ -26,8 +26,9 @@ use rp_antispam::{Action, Checked, Client, Filter, Reason, Screening};
 use rp_core::normalize_address;
 use rp_mail::attachments::TransactionPolicies;
 use rp_mail::sieve::{Inbound, InboundSource, SpamVerdict};
+use rp_mail::spam::{PolicyFor, QuarantineNew, SpamRuntime};
 use rp_mail::trace::{
-    InboundOutcome, InboundTrace, TraceAuth, TraceClient, TraceTest, TraceVerdict,
+    InboundOutcome, InboundTrace, RcptFate, TraceAuth, TraceClient, TraceTest, TraceVerdict,
 };
 use rp_mail::{Account, Mail, MailError, SubmitEnvelope, SubmitOrigin};
 use rp_net::Stream;
@@ -72,6 +73,10 @@ pub struct Config {
     /// or a filter whose policy is switched off, accepts everything
     /// addressed to a local user.
     pub filter: Option<Arc<Filter>>,
+    /// The content filter (docs/spam-engine.md), run after the inbound
+    /// filter while that one is on. `None`: the inbound filter's verdict
+    /// alone decides, as before the content filter existed.
+    pub spam: Option<Arc<SpamRuntime>>,
 }
 
 impl Config {
@@ -86,6 +91,7 @@ impl Config {
             idle_timeout: Duration::from_secs(300),
             tls: None,
             filter: None,
+            spam: None,
         }
     }
 
@@ -578,149 +584,514 @@ impl Session {
         if self.submission() {
             return self.finish_submission(envelope, body).await;
         }
-        let body = Arc::new(body);
-        let client = self.trace_client();
-        let trace = |verdict, outcome| InboundTrace {
-            client: client.clone(),
+        let trace_id = rp_mail::trace::new_trace_id();
+        let Some(filter) = self.filter() else {
+            let raw = Arc::new(self.with_trace_headers(&envelope.from, "", &body)?);
+            let deliveries = envelope
+                .recipients
+                .iter()
+                .map(|_| Delivery::stored(raw.clone(), None, false))
+                .collect();
+            return self
+                .deliver_all(&envelope, &body, &trace_id, None, deliveries, None)
+                .await;
+        };
+        let checked = self.filtered(&filter, &envelope.from, &body).await;
+        let verdict = trace_verdict(&filter, &checked.verdict);
+        if checked.verdict.action == Action::Reject {
+            let (reason, text) = match checked.verdict.reason {
+                Some(Reason::DmarcReject) => (
+                    "dmarc",
+                    format!(
+                        "550 5.7.1 rejected by the DMARC policy of {}",
+                        header_safe(&checked.verdict.auth.dmarc.domain)
+                    ),
+                ),
+                Some(Reason::Blocked) => (
+                    "blocked",
+                    "550 5.7.1 sender is blocked by this server".to_owned(),
+                ),
+                Some(Reason::Dnsbl) => (
+                    "dnsbl",
+                    format!(
+                        "550 5.7.1 sender is listed in {}",
+                        header_safe(checked.verdict.dnsbl.as_deref().unwrap_or("a blocklist"))
+                    ),
+                ),
+                _ => ("spam", "550 5.7.1 message refused as spam".to_owned()),
+            };
+            let outcome = InboundOutcome::Rejected {
+                reason,
+                reply: text.clone(),
+            };
+            self.mail.trace_inbound(self.inbound_trace(
+                &envelope,
+                &body,
+                &trace_id,
+                Some(verdict),
+                outcome,
+                Vec::new(),
+            ));
+            return self.reply(&text).await;
+        }
+        match self.config.spam.clone() {
+            Some(runtime) => {
+                self.finish_with_engine(
+                    envelope, body, trace_id, &filter, checked, verdict, &runtime,
+                )
+                .await
+            }
+            None => {
+                let junk = checked.verdict.action == Action::Junk;
+                let scoring = &filter.config().scoring;
+                let spam = spam_verdict(
+                    &checked.verdict,
+                    scoring.junk_threshold,
+                    scoring.reject_threshold,
+                );
+                let raw = Arc::new(self.with_trace_headers(
+                    &envelope.from,
+                    &checked.headers,
+                    &checked.message,
+                )?);
+                let deliveries = envelope
+                    .recipients
+                    .iter()
+                    .map(|_| Delivery::stored(raw.clone(), Some(spam.clone()), junk))
+                    .collect();
+                self.deliver_all(&envelope, &body, &trace_id, Some(verdict), deliveries, None)
+                    .await
+            }
+        }
+    }
+
+    /// The content filter's part (docs/spam-engine.md 6): analyzes the
+    /// message, decides per recipient, writes each recipient group's
+    /// header fields, quarantines or delivers.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_with_engine(
+        &mut self,
+        envelope: Envelope,
+        body: Vec<u8>,
+        trace_id: String,
+        filter: &Filter,
+        checked: Checked,
+        mut verdict: TraceVerdict,
+        runtime: &SpamRuntime,
+    ) -> anyhow::Result<()> {
+        let started = std::time::Instant::now();
+        let scoring = filter.policy().scoring.clone();
+        let recipients: Vec<rp_spam::Recipient> = envelope
+            .recipients
+            .iter()
+            .zip(&envelope.addresses)
+            .map(|(account, rcpt)| rp_spam::Recipient {
+                address: normalize_address(rcpt),
+                domain: rp_core::domain_of(rcpt)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                account: Some(account.id.to_string()),
+                org: Some(account.org_id.to_string()),
+            })
+            .collect();
+        let request = rp_spam::Request {
+            raw: Arc::new(body.clone()),
+            envelope: rp_spam::Envelope {
+                client_ip: Some(self.client_ip()),
+                helo: self.helo.clone().unwrap_or_default(),
+                mail_from: envelope.from.clone(),
+                recipients: recipients.clone(),
+                queue_id: trace_id.clone(),
+                hostname: self.config.hostname.clone(),
+            },
+            auth: checked.verdict.auth.clone(),
+            authenticated_domain: None,
+            local_domains: runtime.local_domains(),
+            purpose: rp_spam::Purpose::Delivery,
+        };
+        let analysis = runtime.engine.analyze(request).await;
+        let settings = analysis.settings.clone();
+        let policy_for: Vec<PolicyFor> = envelope
+            .recipients
+            .iter()
+            .zip(&recipients)
+            .map(|(account, r)| PolicyFor {
+                account: Some(account.id),
+                domain: r.domain.clone(),
+            })
+            .collect();
+        let policies = self
+            .mail
+            .spam_policies(
+                runtime,
+                &settings,
+                scoring.junk_threshold,
+                scoring.reject_threshold,
+                &policy_for,
+            )
+            .await;
+        let evaluation = rp_spam::evaluate(&analysis, &checked.verdict, &policies);
+        verdict.engine = Some(evaluation.trace(&analysis, &envelope.addresses));
+        // The trace's score and action are the decision's: the highest
+        // total and the strictest disposition over the recipients.
+        if let Some(top) = evaluation
+            .recipients
+            .iter()
+            .map(|r| r.decision.total)
+            .reduce(f64::max)
+        {
+            verdict.score = top;
+        }
+        if let Some(worst) = (0..recipients.len())
+            .map(|at| evaluation.disposition(at))
+            .max()
+        {
+            verdict.action = match worst {
+                rp_spam::Disposition::Inbox => "accept",
+                rp_spam::Disposition::Junk => "junk",
+                rp_spam::Disposition::Quarantine => "quarantine",
+                rp_spam::Disposition::Reject => "reject",
+            }
+            .into();
+        }
+        let metrics = runtime.metrics();
+        tracing::info!(
+            peer = %self.peer,
+            mode = settings.mode.as_str(),
+            elapsed_ms = analysis.elapsed.as_millis() as u64,
+            dispositions = %(0..recipients.len())
+                .map(|at| evaluation.disposition(at).as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            scores = %evaluation
+                .recipients
+                .iter()
+                .map(|r| format!("{:.1}", r.decision.total))
+                .collect::<Vec<_>>()
+                .join(","),
+            "content verdict"
+        );
+        if let Some(&at) = evaluation.disagreements().first() {
+            metrics.disagreement();
+            let result = &evaluation.recipients[at];
+            if let Some(shadow) = &result.shadow {
+                let (native, rspamd) = match shadow.side {
+                    rp_spam::Side::Rspamd => (&result.decision, &shadow.decision),
+                    _ => (&shadow.decision, &result.decision),
+                };
+                let primary = match settings.primary {
+                    rp_spam::settings::Primary::Native => "native",
+                    rp_spam::settings::Primary::Rspamd => "rspamd",
+                };
+                let strongest = |c: &rp_spam::ContentScore| {
+                    c.counted()
+                        .take(10)
+                        .map(|s| serde_json::json!({ "rule": s.rule, "score": s.score }))
+                        .collect::<Vec<_>>()
+                };
+                let (native_content, rspamd_content) = match shadow.side {
+                    rp_spam::Side::Rspamd => (&result.content, &shadow.content),
+                    _ => (&shadow.content, &result.content),
+                };
+                self.mail
+                    .record_disagreement(rp_store::DisagreementRecord {
+                        id: rp_mail::trace::new_trace_id(),
+                        trace_id: Some(trace_id.clone()),
+                        occurred_at: unix_now(),
+                        sender: normalize_address(&envelope.from),
+                        subject: Some(analysis.view.subject.chars().take(200).collect()),
+                        native: native.disposition.as_str().into(),
+                        rspamd: rspamd.disposition.as_str().into(),
+                        native_score: native.total,
+                        rspamd_score: rspamd.total,
+                        primary: primary.into(),
+                        detail: serde_json::json!({
+                            "native": strongest(native_content),
+                            "rspamd": strongest(rspamd_content),
+                            "rcpt": envelope.addresses.get(at),
+                        })
+                        .to_string(),
+                    })
+                    .await;
+            }
+        }
+        if evaluation.plan.tempfail {
+            metrics.message("tempfail", started.elapsed());
+            verdict.action = "tempfail".into();
+            let text = "451 4.7.1 content filter unavailable, try again later";
+            let outcome = InboundOutcome::Stored {
+                junk: false,
+                delivered: 0,
+                reply: text.into(),
+                fates: Vec::new(),
+            };
+            self.mail.trace_inbound(self.inbound_trace(
+                &envelope,
+                &body,
+                &trace_id,
+                Some(verdict),
+                outcome,
+                Vec::new(),
+            ));
+            return self.reply(text).await;
+        }
+        if evaluation.refused() {
+            metrics.message(rp_spam::Disposition::Reject.as_str(), started.elapsed());
+            let text = "550 5.7.1 message refused as spam";
+            let outcome = InboundOutcome::Rejected {
+                reason: "content",
+                reply: text.into(),
+            };
+            self.mail.trace_inbound(self.inbound_trace(
+                &envelope,
+                &body,
+                &trace_id,
+                Some(verdict),
+                outcome,
+                Vec::new(),
+            ));
+            return self.reply(text).await;
+        }
+        let message = if settings.headers.strip_incoming {
+            let (stripped, removed) = rp_spam::headers::strip_incoming(&checked.message);
+            if removed > 0 {
+                tracing::info!(peer = %self.peer, removed, "removed incoming spam header fields");
+            }
+            stripped
+        } else {
+            checked.message.clone()
+        };
+        let auth_tests: Vec<&str> = checked.verdict.tests.iter().map(|t| t.name()).collect();
+        // One copy per set of header fields, within a memory budget; past
+        // it, recipients with the same disposition share one copy.
+        let mut copies: Vec<(String, rp_spam::Disposition, Arc<Vec<u8>>)> = Vec::new();
+        let mut deliveries = Vec::with_capacity(recipients.len());
+        let mut worst = rp_spam::Disposition::Inbox;
+        for at in 0..recipients.len() {
+            let Some(decision) = evaluation.effective(at) else {
+                continue;
+            };
+            worst = worst.max(decision.disposition);
+            let content = evaluation.recipients.get(at).map(|r| &r.content);
+            let mut added = checked.authentication_results.clone();
+            let allowed = checked
+                .verdict
+                .sender_rule
+                .as_ref()
+                .filter(|rule| rule.action == Action::Accept)
+                .map(|rule| rule.kind);
+            added.push_str(&rp_spam::headers::render(
+                &decision,
+                content,
+                &auth_tests,
+                allowed,
+                &settings.headers,
+            ));
+            // The copy this recipient received, for its reports
+            // (docs/spam-engine.md 5, "reputation").
+            if let Some(field) = rp_spam::reputation::copy_field(&analysis, at) {
+                added.push_str(&field);
+            }
+            let keys: Vec<(&str, rp_spam::Disposition)> =
+                copies.iter().map(|(h, d, _)| (h.as_str(), *d)).collect();
+            let raw = match choose_copy(&keys, &added, decision.disposition, message.len()) {
+                Some(at) => copies[at].2.clone(),
+                None => {
+                    let raw =
+                        Arc::new(self.with_trace_headers(&envelope.from, &added, &message)?);
+                    copies.push((added, decision.disposition, raw.clone()));
+                    raw
+                }
+            };
+            let spam = spam_verdict(
+                &engine_verdict(&checked.verdict, &decision),
+                decision.policy.junk_threshold,
+                decision.policy.reject_threshold,
+            );
+            deliveries.push(match decision.disposition {
+                rp_spam::Disposition::Quarantine => Delivery {
+                    raw,
+                    verdict: Some(spam),
+                    junk: true,
+                    quarantine: Some((decision.total, decision.reason)),
+                },
+                disposition => {
+                    Delivery::stored(raw, Some(spam), disposition != rp_spam::Disposition::Inbox)
+                }
+            });
+        }
+        let decided = Decided {
+            metrics: metrics.clone(),
+            disposition: worst.as_str(),
+            started,
+        };
+        self.deliver_all(
+            &envelope,
+            &body,
+            &trace_id,
+            Some(verdict),
+            deliveries,
+            Some(decided),
+        )
+        .await
+    }
+
+    /// The trace of an inbound message.
+    fn inbound_trace<'a>(
+        &self,
+        envelope: &'a Envelope,
+        body: &'a [u8],
+        trace_id: &str,
+        verdict: Option<TraceVerdict>,
+        outcome: InboundOutcome,
+        filters: Vec<rp_mail::sieve::FilterTrace>,
+    ) -> InboundTrace<'a> {
+        InboundTrace {
+            id: Some(trace_id.to_owned()),
+            client: self.trace_client(),
             sender: &envelope.from,
             recipients: &envelope.addresses,
             org: envelope.recipients.first().map(|a| a.org_id),
-            raw: &body,
+            raw: body,
             verdict,
             outcome,
-            filters: Vec::new(),
-        };
-        let (junk, added, message, verdict, spam) = match self.filter() {
-            Some(filter) => {
-                let checked = self.filtered(&filter, &envelope.from, &body).await;
-                let verdict = trace_verdict(&filter, &checked.verdict);
-                if checked.verdict.action == Action::Reject {
-                    let (reason, text) = match checked.verdict.reason {
-                        Some(Reason::DmarcReject) => (
-                            "dmarc",
-                            format!(
-                                "550 5.7.1 rejected by the DMARC policy of {}",
-                                header_safe(&checked.verdict.auth.dmarc.domain)
-                            ),
-                        ),
-                        Some(Reason::Blocked) => (
-                            "blocked",
-                            "550 5.7.1 sender is blocked by this server".to_owned(),
-                        ),
-                        Some(Reason::Dnsbl) => (
-                            "dnsbl",
-                            format!(
-                                "550 5.7.1 sender is listed in {}",
-                                header_safe(
-                                    checked.verdict.dnsbl.as_deref().unwrap_or("a blocklist")
-                                )
-                            ),
-                        ),
-                        _ => ("spam", "550 5.7.1 message refused as spam".to_owned()),
-                    };
-                    let outcome = InboundOutcome::Rejected {
-                        reason,
-                        reply: text.clone(),
-                    };
-                    self.mail.trace_inbound(trace(Some(verdict), outcome));
-                    return self.reply(&text).await;
-                }
-                let junk = checked.verdict.action == Action::Junk;
-                let scoring = &filter.config().scoring;
-                let (spamtest, spamtest_text) = checked
-                    .verdict
-                    .spamtest(scoring.junk_threshold, scoring.reject_threshold);
-                let auth = &checked.verdict.auth;
-                let spam = SpamVerdict {
-                    junk,
-                    spamtest,
-                    spamtest_text,
-                    sender_verified: auth.spf.result.as_str() == "pass"
-                        || auth.dmarc.result.as_str() == "pass",
-                };
-                (
-                    junk,
-                    checked.headers,
-                    Some(checked.message),
-                    Some(verdict),
-                    Some(spam),
-                )
-            }
-            None => (false, String::new(), None, None, None),
-        };
-        let message = message.as_deref().unwrap_or(&body);
-        let raw = Arc::new(self.with_trace_headers(&envelope.from, &added, message)?);
-        // Blocked attachment types, by every recipient's policy read now
-        // (docs/attachments.md rule 5), in the bytes that are stored: the
-        // filter's and the trace fields are part of them (rule 12).
-        let refusal = match self
-            .mail
-            .attachment_policies(&envelope.policies.domains())
-            .await
-        {
-            Ok(policies) => {
-                self.mail
-                    .attachment_refusal(raw.clone(), policies.into_values().collect())
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        match refusal {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
-                let text = format!("550 5.7.1 {}", refusal.ascii_text());
-                tracing::info!(peer = %self.peer, reply = %text, "refused for an attachment");
-                let outcome = InboundOutcome::Rejected {
-                    reason: "attachment",
-                    reply: text.clone(),
-                };
-                self.mail.trace_inbound(trace(verdict.clone(), outcome));
-                return self.reply(&text).await;
-            }
-            Err(error) => {
-                tracing::error!(%error, "attachment check failed");
-                let text = "451 4.3.0 temporary failure";
-                let outcome = InboundOutcome::Deferred {
-                    cause: "attachment_check_failed",
-                    reply: text.to_owned(),
-                };
-                self.mail.trace_inbound(trace(verdict.clone(), outcome));
-                return self.reply(text).await;
-            }
+            filters,
         }
-        let stored = |delivered, reply: &str| InboundOutcome::Stored {
-            junk,
+    }
+
+    /// Quarantines and delivers, one entry of `deliveries` per recipient,
+    /// and answers the client. With `per_rcpt` the trace records each
+    /// recipient's own fate.
+    async fn deliver_all(
+        &mut self,
+        envelope: &Envelope,
+        body: &[u8],
+        trace_id: &str,
+        verdict: Option<TraceVerdict>,
+        deliveries: Vec<Delivery>,
+        decided: Option<Decided>,
+    ) -> anyhow::Result<()> {
+        // The content filter decided per recipient: the trace records each
+        // recipient's own fate.
+        let per_rcpt = decided.is_some();
+        let message_junk = deliveries.iter().any(|d| d.junk);
+        let stored = |delivered, reply: &str, fates: Vec<RcptFate>| InboundOutcome::Stored {
+            junk: message_junk,
             delivered,
             reply: reply.to_owned(),
+            fates: if per_rcpt { fates } else { Vec::new() },
         };
-        // Plan every recipient first (reads only): if every filter refuses,
-        // the message is refused at DATA (docs/sieve.md 3.3, 3.7).
-        let inbound = |rcpt| Inbound {
-            raw: raw.clone(),
-            envelope_from: &envelope.from,
-            rcpt,
-            source: InboundSource::Smtp,
-            verdict: spam.as_ref(),
-            trace: None,
-        };
-        let mut plans = Vec::with_capacity(envelope.recipients.len());
-        for (account, rcpt) in envelope.recipients.iter().zip(&envelope.addresses) {
-            match self.mail.plan_delivery(account, &inbound(rcpt)).await {
-                Ok(plan) => plans.push(plan),
+        fn inbound<'a>(from: &'a str, rcpt: &'a str, delivery: &'a Delivery) -> Inbound<'a> {
+            Inbound {
+                raw: delivery.raw.clone(),
+                envelope_from: from,
+                rcpt,
+                source: InboundSource::Smtp,
+                verdict: delivery.verdict.as_ref(),
+                trace: None,
+            }
+        }
+        // Blocked attachment types, by every recipient's policy read now
+        // (docs/attachments.md rule 5), in the bytes that are stored: the
+        // filter's and the trace fields are part of them (rule 12). After
+        // the content filter, so a message it refuses is answered as spam;
+        // before quarantine, which would hold a message no recipient may
+        // get. Every copy has the same parts; only their header fields
+        // differ.
+        if let Some(first) = deliveries.first() {
+            let refusal = match self
+                .mail
+                .attachment_policies(&envelope.policies.domains())
+                .await
+            {
+                Ok(policies) => {
+                    self.mail
+                        .attachment_refusal(first.raw.clone(), policies.into_values().collect())
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match refusal {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    let text = format!("550 5.7.1 {}", refusal.ascii_text());
+                    tracing::info!(peer = %self.peer, reply = %text, "refused for an attachment");
+                    let outcome = InboundOutcome::Rejected {
+                        reason: "attachment",
+                        reply: text.clone(),
+                    };
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        outcome,
+                        Vec::new(),
+                    ));
+                    return self.reply(&text).await;
+                }
                 Err(error) => {
-                    tracing::error!(%error, account = %account.id, "planning delivery failed");
+                    tracing::error!(%error, "attachment check failed");
                     let text = "451 4.3.0 temporary failure";
-                    self.mail.trace_inbound(trace(verdict, stored(0, text)));
+                    let outcome = InboundOutcome::Deferred {
+                        cause: "attachment_check_failed",
+                        reply: text.to_owned(),
+                    };
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        outcome,
+                        Vec::new(),
+                    ));
                     return self.reply(text).await;
                 }
             }
         }
-        if let Some(first) = plans.first().and_then(|p| p.reject.clone())
-            && plans.iter().all(|p| p.reject.is_some())
+        // Plan every recipient first (reads only): if every filter refuses,
+        // the message is refused at DATA (docs/sieve.md 3.3, 3.7).
+        let mut plans = Vec::with_capacity(deliveries.len());
+        for ((account, rcpt), delivery) in envelope
+            .recipients
+            .iter()
+            .zip(&envelope.addresses)
+            .zip(&deliveries)
+        {
+            if delivery.quarantine.is_some() {
+                plans.push(None);
+                continue;
+            }
+            match self
+                .mail
+                .plan_delivery(account, &inbound(&envelope.from, rcpt, delivery))
+                .await
+            {
+                Ok(plan) => plans.push(Some(plan)),
+                Err(error) => {
+                    tracing::error!(%error, account = %account.id, "planning delivery failed");
+                    let text = "451 4.3.0 temporary failure";
+                    let fates = vec![RcptFate::Deferred; deliveries.len()];
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        stored(0, text, fates),
+                        Vec::new(),
+                    ));
+                    return self.reply(text).await;
+                }
+            }
+        }
+        let planned: Vec<&rp_mail::sieve::DeliveryPlan> = plans.iter().flatten().collect();
+        if planned.len() == plans.len()
+            && let Some(first) = planned.first().and_then(|p| p.reject.clone())
+            && planned.iter().all(|p| p.reject.is_some())
         {
             let text = format!("550 5.7.1 {}", first.smtp_text());
             tracing::info!(peer = %self.peer, reply = %text, "refused by the recipients' filters");
-            let filters = plans
+            let filters = planned
                 .iter()
                 .zip(&envelope.addresses)
                 .map(|(plan, rcpt)| plan.refused_trace(rcpt))
@@ -729,19 +1100,23 @@ impl Session {
                 reason: "sieve",
                 reply: text.clone(),
             };
-            self.mail.trace_inbound(InboundTrace {
-                filters,
-                ..trace(verdict, outcome)
-            });
+            self.mail.trace_inbound(
+                self.inbound_trace(envelope, body, trace_id, verdict, outcome, filters),
+            );
             return self.reply(&text).await;
         }
         // When no recipient can take the message, because each one's
         // filters refuse it or would store it in a mailbox now too full
         // for it, the sender tries again later; when one can, every
-        // recipient gets it (docs/quota.md 1, rules 4 and 6).
+        // recipient gets it (docs/quota.md 1, rules 4 and 6). A copy held
+        // in quarantine is not in a mailbox: its recipient takes it.
         let mut full = false;
         let mut takes = false;
-        for (account, plan) in envelope.recipients.iter().zip(&plans) {
+        for ((account, plan), delivery) in envelope.recipients.iter().zip(&plans).zip(&deliveries) {
+            let Some(plan) = plan else {
+                takes = true;
+                continue;
+            };
             if plan.reject.is_some() {
                 continue;
             }
@@ -751,12 +1126,20 @@ impl Session {
                 continue;
             }
             match self.mail.quota(account.id).await {
-                Ok(quota) if quota.fits(raw.len() as u64) => takes = true,
+                Ok(quota) if quota.fits(delivery.raw.len() as u64) => takes = true,
                 Ok(_) => full = true,
                 Err(error) => {
                     tracing::error!(%error, account = %account.id, "quota lookup failed");
                     let text = "451 4.3.0 temporary failure";
-                    self.mail.trace_inbound(trace(verdict, stored(0, text)));
+                    let fates = vec![RcptFate::Deferred; deliveries.len()];
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        stored(0, text, fates),
+                        Vec::new(),
+                    ));
                     return self.reply(text).await;
                 }
             }
@@ -767,27 +1150,114 @@ impl Session {
                 reason: "mailbox_full",
                 reply: MAILBOX_FULL.to_owned(),
             };
-            self.mail.trace_inbound(trace(verdict, outcome));
+            self.mail.trace_inbound(self.inbound_trace(
+                envelope,
+                body,
+                trace_id,
+                verdict,
+                outcome,
+                Vec::new(),
+            ));
             return self.reply(MAILBOX_FULL).await;
         }
+        // Quarantine first: if it fails nothing was delivered yet.
+        let mut fates = vec![RcptFate::Deferred; deliveries.len()];
+        let settings = self.config.spam.as_ref().map(|r| r.engine.settings().0);
+        for (at, delivery) in deliveries.iter().enumerate() {
+            let Some((score, reason)) = delivery.quarantine else {
+                continue;
+            };
+            let (Some(account), Some(rcpt), Some(settings)) = (
+                envelope.recipients.get(at),
+                envelope.addresses.get(at),
+                settings.as_ref(),
+            ) else {
+                continue;
+            };
+            let held = self
+                .mail
+                .quarantine_message(
+                    settings,
+                    QuarantineNew {
+                        org: account.org_id,
+                        account: account.id,
+                        rcpt,
+                        sender: &envelope.from,
+                        subject: rp_mime::header_values(body, "Subject").into_iter().next(),
+                        score,
+                        reason,
+                        trace_id: Some(trace_id.to_owned()),
+                        raw: delivery.raw.clone(),
+                    },
+                )
+                .await;
+            match held {
+                Ok(_) => fates[at] = RcptFate::Quarantined,
+                Err(error) => {
+                    tracing::error!(%error, account = %account.id, "quarantine failed");
+                    let text = "451 4.3.0 temporary failure";
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        stored(0, text, fates),
+                        Vec::new(),
+                    ));
+                    return self.reply(text).await;
+                }
+            }
+        }
         let mut filters = Vec::with_capacity(plans.len());
-        let recipients = envelope.recipients.iter().zip(&envelope.addresses);
-        for (done, ((account, rcpt), plan)) in recipients.zip(plans).enumerate() {
+        let mut done = 0;
+        for (at, plan) in plans.into_iter().enumerate() {
+            let Some(plan) = plan else { continue };
+            let (account, rcpt, delivery) = (
+                &envelope.recipients[at],
+                &envelope.addresses[at],
+                &deliveries[at],
+            );
             // A retry after this may duplicate mail for earlier recipients.
             // That is the accepted cost of never losing a message.
             match self
                 .mail
-                .execute_delivery(account, &inbound(rcpt), plan)
+                .execute_delivery(account, &inbound(&envelope.from, rcpt, delivery), plan)
                 .await
             {
-                Ok(outcome) => filters.push(outcome.trace),
+                Ok(outcome) => {
+                    // Categories for mail that did not go to Junk
+                    // (docs/classify.md); a queue row, nothing more.
+                    if !delivery.junk
+                        && let Some(spam) = &self.config.spam
+                    {
+                        let emails: Vec<_> = outcome.stored.iter().map(|d| d.email_id).collect();
+                        // Never holds the reply up for long: the
+                        // categories are a nicety, the mail is stored.
+                        let queued = self.mail.queue_for_categories(spam, account.id, &emails);
+                        if tokio::time::timeout(CATEGORY_QUEUE_TIMEOUT, queued)
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(account = %account.id, "queueing for categories timed out");
+                        }
+                    }
+                    filters.push(outcome.trace);
+                    fates[at] = RcptFate::Stored {
+                        junk: delivery.junk,
+                    };
+                    done += 1;
+                }
                 Err(error) => {
                     tracing::error!(%error, account = %account.id, "delivery failed");
                     let text = "451 4.3.0 temporary failure";
-                    self.mail.trace_inbound(InboundTrace {
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        stored(done, text, fates),
                         filters,
-                        ..trace(verdict, stored(done, text))
-                    });
+                    ));
                     return self.reply(text).await;
                 }
             }
@@ -795,15 +1265,26 @@ impl Session {
         tracing::info!(
             peer = %self.peer,
             recipients = envelope.recipients.len(),
-            size = raw.len(),
-            junk,
+            size = body.len(),
+            junk = message_junk,
             "message accepted"
         );
         let text = "250 2.0.0 message accepted";
-        self.mail.trace_inbound(InboundTrace {
+        // Counted only once the message is the server's: a 4xx is retried
+        // and would count again.
+        if let Some(decided) = decided {
+            decided
+                .metrics
+                .message(decided.disposition, decided.started.elapsed());
+        }
+        self.mail.trace_inbound(self.inbound_trace(
+            envelope,
+            body,
+            trace_id,
+            verdict,
+            stored(envelope.recipients.len(), text, fates),
             filters,
-            ..trace(verdict, stored(envelope.recipients.len(), text))
-        });
+        ));
         self.reply(text).await
     }
 
@@ -1131,6 +1612,106 @@ impl Session {
     }
 }
 
+/// The longest queueing a delivered message for categories may take.
+const CATEGORY_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The most bytes the copies of one message may take: one per distinct set
+/// of header fields until then, one per disposition after.
+const COPY_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Which of `copies` (header fields, disposition) a recipient with
+/// `headers` and `disposition` can use; `None`: make a new copy. Every
+/// copy is `size` bytes.
+fn choose_copy(
+    copies: &[(&str, rp_spam::Disposition)],
+    headers: &str,
+    disposition: rp_spam::Disposition,
+    size: usize,
+) -> Option<usize> {
+    if let Some(at) = copies.iter().position(|(h, _)| *h == headers) {
+        return Some(at);
+    }
+    if (copies.len() + 1).saturating_mul(size.max(1)) <= COPY_BUDGET {
+        return None;
+    }
+    copies.iter().position(|(_, d)| *d == disposition)
+}
+
+/// The content filter's decision of a message, counted in the metrics once
+/// the message is accepted (a 4xx is retried and would count again). It
+/// travels with the delivery, never in the session, so no other message
+/// can count it.
+struct Decided {
+    metrics: Arc<rp_spam::Metrics>,
+    disposition: &'static str,
+    started: std::time::Instant,
+}
+
+/// What happens to a message for one recipient.
+struct Delivery {
+    raw: Arc<Vec<u8>>,
+    verdict: Option<SpamVerdict>,
+    junk: bool,
+    /// Held in quarantine instead, with the score and the reason.
+    quarantine: Option<(f64, &'static str)>,
+}
+
+impl Delivery {
+    fn stored(raw: Arc<Vec<u8>>, verdict: Option<SpamVerdict>, junk: bool) -> Self {
+        Self {
+            raw,
+            verdict,
+            junk,
+            quarantine: None,
+        }
+    }
+}
+
+/// The Sieve view of a verdict (docs/sieve.md 3.4).
+fn spam_verdict(
+    verdict: &rp_antispam::Verdict,
+    junk_threshold: f64,
+    reject_threshold: f64,
+) -> SpamVerdict {
+    let (spamtest, spamtest_text) = verdict.spamtest(junk_threshold, reject_threshold);
+    let auth = &verdict.auth;
+    SpamVerdict {
+        junk: verdict.action == Action::Junk,
+        spamtest,
+        spamtest_text,
+        sender_verified: auth.spf.result.as_str() == "pass" || auth.dmarc.result.as_str() == "pass",
+    }
+}
+
+/// The inbound filter's verdict with the content filter's decision for
+/// one recipient folded in: its total score and action.
+fn engine_verdict(
+    auth: &rp_antispam::Verdict,
+    decision: &rp_spam::Decision,
+) -> rp_antispam::Verdict {
+    let mut verdict = auth.clone();
+    verdict.score = decision.total;
+    verdict.action = match decision.disposition {
+        rp_spam::Disposition::Inbox => Action::Accept,
+        rp_spam::Disposition::Reject => Action::Reject,
+        _ => Action::Junk,
+    };
+    verdict.reason = match (verdict.action, auth.reason) {
+        (Action::Accept, _) => None,
+        (_, Some(reason)) if reason != Reason::Score && auth.action == verdict.action => {
+            Some(reason)
+        }
+        _ => Some(Reason::Score),
+    };
+    verdict
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// The filter's verdict in the shape the message trace keeps, with the
 /// weight each signal that fired had.
 fn trace_verdict(filter: &Filter, verdict: &rp_antispam::Verdict) -> TraceVerdict {
@@ -1171,6 +1752,7 @@ fn trace_verdict(filter: &Filter, verdict: &rp_antispam::Verdict) -> TraceVerdic
             policy: Some(auth.dmarc.policy.as_str().into()),
         },
         dnsbl: verdict.dnsbl.clone(),
+        engine: None,
     }
 }
 
@@ -1308,6 +1890,32 @@ mod trace_tests;
 
 #[cfg(test)]
 mod sieve_tests;
+
+#[cfg(test)]
+mod spam_tests;
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use rp_spam::Disposition::{Inbox, Junk};
+
+    #[test]
+    fn copies_are_shared_by_headers_then_by_disposition_past_the_budget() {
+        // Small messages: one copy per distinct set of header fields.
+        assert_eq!(choose_copy(&[("a", Inbox)], "a", Inbox, 100), Some(0));
+        assert_eq!(choose_copy(&[("a", Inbox)], "b", Inbox, 100), None);
+        // A large one: the second copy would pass the budget, so a recipient
+        // with the same disposition shares the first; another disposition
+        // still gets its own.
+        let big = COPY_BUDGET / 2 + 1;
+        assert_eq!(choose_copy(&[("a", Inbox)], "b", Inbox, big), Some(0));
+        assert_eq!(choose_copy(&[("a", Inbox)], "c", Junk, big), None);
+        assert_eq!(
+            choose_copy(&[("a", Inbox), ("c", Junk)], "d", Junk, big),
+            Some(1)
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

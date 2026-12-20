@@ -20,6 +20,12 @@ mod model;
 mod resolve;
 mod routes;
 mod sieve;
+mod spam_bayes;
+mod spam_classify;
+mod spam_engine;
+mod spam_models;
+mod spam_reputation;
+mod spam_rspamd;
 mod tls;
 mod tracking;
 
@@ -31,6 +37,7 @@ pub use model::{DnsCheck, DnsRecord, DnsRecordCheck};
 pub use resolve::{DnsError, DnsResolver, RecordKind, Status, SystemResolver, reverse_name};
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
+pub use spam_rspamd::SpamSettingsSource;
 pub use tls::TlsMode;
 
 use axum::Router;
@@ -67,6 +74,23 @@ pub struct Admin {
     tls_cert_path: Option<PathBuf>,
     /// This node's `[managesieve] listen`, shown on the filter settings.
     sieve_listener: Option<String>,
+    /// The content filter (docs/spam-engine.md). `None`: its endpoints
+    /// answer 409 `engine.unavailable`.
+    spam: Option<Arc<rp_mail::spam::SpamRuntime>>,
+    /// The content filter's saved settings. `None`: its endpoints answer
+    /// 409.
+    spam_settings: Option<Arc<dyn SpamSettingsSource>>,
+    /// The content filter and its local models. `None`: the classify
+    /// endpoints answer 409.
+    classify: Option<(
+        Arc<rp_mail::spam::SpamRuntime>,
+        Arc<rp_mail::classify::ClassifyRuntime>,
+    )>,
+    /// The Bayesian classifier's learning. `None`: its endpoints answer 409.
+    spam_bayes: Option<Arc<rp_mail::spam_bayes::SpamBayes>>,
+    /// The content filter's statistical model. `None`: its endpoints
+    /// answer 409.
+    spam_models: Option<rp_mail::spam_model::Models>,
     /// The certificate routes (docs/acme.md 11).
     tls: tls::TlsConfig,
 }
@@ -85,6 +109,11 @@ impl Admin {
             certificates: None,
             tls_cert_path: None,
             sieve_listener: None,
+            spam: None,
+            spam_settings: None,
+            classify: None,
+            spam_bayes: None,
+            spam_models: None,
             tls: tls::TlsConfig::default(),
         }
     }
@@ -136,6 +165,29 @@ impl Admin {
     /// tests.
     pub fn with_tls_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.tls.clock = clock;
+        self
+    }
+
+    /// The content filter's runtime and its local models
+    /// (docs/classify.md).
+    pub fn with_classify(
+        mut self,
+        spam: Arc<rp_mail::spam::SpamRuntime>,
+        classify: Arc<rp_mail::classify::ClassifyRuntime>,
+    ) -> Self {
+        self.classify = Some((spam, classify));
+        self
+    }
+
+    /// The content filter's Bayesian classifier (docs/spam-engine.md 8).
+    pub fn with_spam_bayes(mut self, bayes: Arc<rp_mail::spam_bayes::SpamBayes>) -> Self {
+        self.spam_bayes = Some(bayes);
+        self
+    }
+
+    /// The content filter's model service of this node.
+    pub fn with_spam_models(mut self, models: rp_mail::spam_model::Models) -> Self {
+        self.spam_models = Some(models);
         self
     }
 
@@ -321,9 +373,22 @@ impl Admin {
         self
     }
 
+    /// The content filter this node runs.
+    pub fn with_spam(mut self, runtime: Arc<rp_mail::spam::SpamRuntime>) -> Self {
+        self.spam = Some(runtime);
+        self.spam_settings = Some(Arc::new(spam_engine::MailSettings(self.mail.clone())));
+        self
+    }
+
     /// The inbound filter this server runs.
     pub fn with_antispam(mut self, filter: Arc<AntispamFilter>) -> Self {
         self.antispam = Some(filter);
+        self
+    }
+
+    /// Where the content filter's saved settings are read from.
+    pub fn with_spam_settings(mut self, source: Arc<dyn SpamSettingsSource>) -> Self {
+        self.spam_settings = Some(source);
         self
     }
 
@@ -397,6 +462,73 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(antispam::list_senders).post(antispam::create_sender),
         )
         .route("/antispam/senders/{id}", delete(antispam::delete_sender))
+        .route("/antispam/engine/classify", get(spam_classify::status))
+        .route("/antispam/engine/classify/test", post(spam_classify::test))
+        .route(
+            "/antispam/engine/reputation",
+            get(spam_reputation::get_reputation).delete(spam_reputation::reset_reputation),
+        )
+        .route(
+            "/antispam/engine/campaigns",
+            get(spam_reputation::list_campaigns),
+        )
+        .route(
+            "/antispam/engine/settings",
+            get(spam_engine::get_settings).put(spam_engine::save_settings),
+        )
+        .route(
+            "/antispam/engine/settings/reset-weights",
+            post(spam_engine::reset_weights),
+        )
+        .route("/antispam/engine/rules", get(spam_engine::list_rules))
+        .route("/antispam/engine/export", get(spam_engine::export))
+        .route("/antispam/engine/import", post(spam_engine::import))
+        .route("/antispam/engine/analyze", post(spam_engine::analyze))
+        .route("/antispam/engine/stats", get(spam_engine::stats))
+        .route("/antispam/engine/metrics", get(spam_engine::metrics))
+        .route(
+            "/antispam/engine/domains",
+            get(spam_engine::list_domain_policies),
+        )
+        .route(
+            "/antispam/engine/domains/{domain}",
+            get(spam_engine::get_domain_policy)
+                .put(spam_engine::put_domain_policy)
+                .delete(spam_engine::delete_domain_policy),
+        )
+        .route(
+            "/antispam/engine/quarantine",
+            get(spam_engine::list_quarantine),
+        )
+        .route(
+            "/antispam/engine/quarantine/{id}",
+            delete(spam_engine::delete_quarantine),
+        )
+        .route(
+            "/antispam/engine/quarantine/{id}/raw",
+            get(spam_engine::quarantine_raw),
+        )
+        .route(
+            "/antispam/engine/quarantine/{id}/release",
+            post(spam_engine::release_quarantine),
+        )
+        .route(
+            "/antispam/engine/disagreements",
+            get(spam_engine::list_disagreements),
+        )
+        .route(
+            "/antispam/engine/rspamd/test",
+            post(spam_rspamd::test_rspamd),
+        )
+        .route("/antispam/engine/models", get(spam_models::list_models))
+        .route(
+            "/antispam/engine/models/train",
+            post(spam_models::train_model),
+        )
+        .route(
+            "/antispam/engine/models/{id}/activate",
+            post(spam_models::activate_model),
+        )
         .route(
             "/sieve/settings",
             get(sieve::get_settings).patch(sieve::update_settings),
@@ -428,6 +560,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             get(crypto::list_roots).post(crypto::create_root),
         )
         .route("/crypto/roots/{id}", delete(crypto::delete_root))
+        .merge(spam_bayes::routes())
         .route("/tls", get(tls::get_tls))
         .route("/tls/acme", put(tls::put_acme))
         .route("/tls/acme/renew", post(tls::renew))
@@ -502,6 +635,33 @@ impl Modify for Security {
         antispam::list_senders,
         antispam::create_sender,
         antispam::delete_sender,
+        spam_reputation::get_reputation,
+        spam_engine::get_settings,
+        spam_engine::save_settings,
+        spam_engine::reset_weights,
+        spam_engine::list_rules,
+        spam_engine::export,
+        spam_engine::import,
+        spam_engine::analyze,
+        spam_engine::stats,
+        spam_engine::metrics,
+        spam_engine::list_domain_policies,
+        spam_engine::get_domain_policy,
+        spam_engine::put_domain_policy,
+        spam_engine::delete_domain_policy,
+        spam_engine::list_quarantine,
+        spam_engine::quarantine_raw,
+        spam_engine::release_quarantine,
+        spam_engine::delete_quarantine,
+        spam_engine::list_disagreements,
+        spam_reputation::reset_reputation,
+        spam_reputation::list_campaigns,
+        spam_rspamd::test_rspamd,
+        spam_classify::status,
+        spam_classify::test,
+        spam_models::list_models,
+        spam_models::train_model,
+        spam_models::activate_model,
         sieve::get_settings,
         sieve::update_settings,
         sieve::get_domain,
@@ -568,6 +728,45 @@ impl Modify for Security {
         antispam::SenderEntry,
         antispam::SenderEntryList,
         antispam::CreateSenderEntry,
+        spam_reputation::SenderReputation,
+        spam_reputation::SenderReputationCounters,
+        spam_reputation::ResetSenderReputation,
+        spam_reputation::SenderReputationReset,
+        spam_reputation::SpamCampaign,
+        spam_reputation::SpamCampaignList,
+        spam_engine::EngineSettingsView,
+        spam_engine::SaveEngineSettings,
+        spam_engine::ExpectedVersion,
+        spam_engine::EngineRule,
+        spam_engine::EngineRuleList,
+        spam_engine::ImportConfiguration,
+        spam_engine::ImportResult,
+        spam_engine::AnalyzeEnvelope,
+        spam_engine::AnalyzeMessage,
+        spam_engine::Analysis,
+        spam_engine::AnalyzerStats,
+        spam_engine::EngineStats,
+        spam_engine::DomainPolicyView,
+        spam_engine::DomainPolicyList,
+        spam_engine::QuarantineEntry,
+        spam_engine::QuarantineList,
+        spam_engine::Disagreement,
+        spam_engine::DisagreementList,
+        spam_rspamd::RspamdTestRequest,
+        spam_rspamd::RspamdTest,
+        spam_rspamd::RspamdControllerTest,
+        spam_classify::ClassifyStatus,
+        spam_classify::ModelStatus,
+        spam_classify::QueueStatus,
+        spam_classify::WorkerError,
+        spam_classify::ClassifyTestRequest,
+        spam_classify::ClassifyTest,
+        spam_classify::CategoryScore,
+        spam_classify::PhishingScore,
+        spam_models::ModelVersion,
+        spam_models::ModelList,
+        spam_models::Corpus,
+        spam_models::ModelJob,
         sieve::SieveSettings,
         sieve::UpdateSieveSettings,
         sieve::DomainSieveSettings,
@@ -641,7 +840,9 @@ struct ApiDoc;
 
 /// The OpenAPI 3.1 description, also served at `/api/admin/openapi.json`.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    ApiDoc::openapi()
+    let mut doc = ApiDoc::openapi();
+    doc.merge(<spam_bayes::BayesApi as OpenApi>::openapi());
+    doc
 }
 
 #[cfg(test)]

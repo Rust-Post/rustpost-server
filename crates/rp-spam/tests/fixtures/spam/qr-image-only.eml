@@ -1,0 +1,32 @@
+Received: from mta.mfa-secure-mail.example (mta.mfa-secure-mail.example [198.51.100.33])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Sun, 20 Dec 2026 15:30:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=softfail smtp.mailfrom=mfa-secure-mail.example;
+	dkim=none;
+	dmarc=none header.from=mfa-secure-mail.example
+From: Microsoft 365 <no-reply@mfa-secure-mail.example>
+To: ana@rustpost.test
+Subject: Action required: re-enable two-factor authentication
+Date: Sun, 20 Dec 2026 15:30:00 +0000
+Message-ID: <mfa-3330@mfa-secure-mail.example>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary="rel-3330"
+
+--rel-3330
+Content-Type: text/html; charset=utf-8
+
+<html><body style="font-family:Segoe UI,Arial,sans-serif">
+<p>Scan the code below with your phone to keep your mailbox active.</p>
+<img src="cid:qr3330@mfa" width="300" height="300" alt="">
+</body></html>
+
+--rel-3330
+Content-Type: image/png; name="qr.png"
+Content-ID: <qr3330@mfa>
+Content-Disposition: inline; filename="qr.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAB0AAAAdCAAAAABz+DjTAAAAEUlEQVR4nGNgGAWjYBTQFgAAA2YA
+ASR+wc4AAAAASUVORK5CYII=
+--rel-3330--

@@ -164,6 +164,9 @@ pub struct Checked {
     /// `Authentication-Results` and `X-Spam-Status`, to put in front of
     /// `message`.
     pub headers: String,
+    /// `Authentication-Results` alone, for callers that write their own
+    /// spam fields (the content filter, docs/spam-engine.md 6).
+    pub authentication_results: String,
     /// The message without forged `Authentication-Results` fields.
     pub message: Vec<u8>,
 }
@@ -590,7 +593,8 @@ impl Filter {
             helo: client.helo,
             mail_from: client.mail_from,
         };
-        let mut headers = authentication_results(hostname, &origin, &verdict.auth);
+        let results = authentication_results(hostname, &origin, &verdict.auth);
+        let mut headers = results.clone();
         headers.push_str(&spam_status(&verdict, policy.scoring.junk_threshold));
         let (message, forged) = strip_forged_results(raw, hostname);
         if forged > 0 {
@@ -599,6 +603,7 @@ impl Filter {
         Checked {
             verdict,
             headers,
+            authentication_results: results,
             message,
         }
     }

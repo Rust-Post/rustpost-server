@@ -163,6 +163,17 @@ dnsbl_action = "reject"
 # Name servers for these checks, instead of the system resolver. Useful to
 # point at a local recursive resolver such as Unbound.
 # nameservers = ["127.0.0.1"]
+# The content filter (docs/spam-engine.md): heuristics, URL and phishing
+# checks, Bayes, a statistical model, campaign fingerprints, sender
+# reputation and an optional Rspamd. Its settings live in the database and
+# are changed in the admin console (Antispam); they start native-only and
+# conservative, and content never refuses mail unless you turn that on
+# there. false switches it off on this node.
+content_filter = true
+# A bearer token for GET /metrics (the content filter's Prometheus
+# metrics, per node). Absent: no /metrics. The admin console's
+# /api/admin/antispam/engine/metrics needs no token but a session.
+# metrics_token = "a long random string"
 
 # Signals and their default weights. Uncomment the table and a line to
 # change one; 0 turns a signal off.

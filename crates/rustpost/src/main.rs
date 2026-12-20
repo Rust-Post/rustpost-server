@@ -4,7 +4,10 @@ mod acme;
 mod blobs;
 mod config;
 mod directory;
+mod models;
 mod setup;
+mod spam;
+mod spam_bayes;
 mod sts;
 
 use anyhow::{Context, bail};
@@ -419,6 +422,12 @@ enum Top {
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
+    /// The content filter: train its classifier, show what it learned
+    #[command(subcommand)]
+    Antispam(spam_bayes::AntispamCommand),
+    /// The content filter's local models (docs/classify.md)
+    #[command(subcommand)]
+    Models(ModelsCommand),
     /// The server's certificate in the database (docs/acme.md)
     #[command(subcommand)]
     Tls(TlsCommand),
@@ -441,6 +450,25 @@ enum TlsCommand {
         /// though a TLSA record names it
         #[arg(long)]
         confirm_key_change: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// Download a model from Hugging Face into <DIR>/<name>, checking
+    /// every file's SHA-256 (the server never downloads anything itself)
+    Fetch {
+        /// e.g. Horizon-Labs/phishing-scam-detector-base
+        id: String,
+        /// The model directory (classify.modelDir)
+        dir: PathBuf,
+        /// A branch, tag or commit
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// onnx/model.onnx (fp32, twice the memory) instead of the
+        /// quantized graph
+        #[arg(long)]
+        full: bool,
     },
 }
 
@@ -890,12 +918,33 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tracing::warn!("[contacts] is disabled: CardDAV answers 404");
         None
     };
+    // The content filter's parts, before the observers: it records who
+    // users write to (docs/spam-engine.md 5, reputation).
+    let mut spam_parts = if config.antispam.content_filter {
+        Some(
+            spam::SpamParts::build(&config, postgres.clone() as Arc<dyn rp_store::Store>, &mail)
+                .await?,
+        )
+    } else {
+        None
+    };
     // Every accepted submission (web, SMTP, iMIP) records its recipients
-    // for suggestions (docs/contacts.md 2.10). This comes before anything
-    // else takes a copy of the mail domain, so every copy reports.
-    let mail = match &contacts {
-        Some(contacts) => mail.with_submit_observer(Arc::new(contacts.clone())),
-        None => mail,
+    // for suggestions (docs/contacts.md 2.10), and for the content
+    // filter's correspondents. This comes before anything else takes a
+    // copy of the mail domain, so every copy reports.
+    let mut observers: Vec<Arc<dyn rp_mail::SubmitObserver>> = Vec::new();
+    if let Some(contacts) = &contacts {
+        observers.push(Arc::new(contacts.clone()));
+    }
+    if let Some(parts) = &spam_parts {
+        observers.extend(parts.observers.iter().cloned());
+    }
+    let mail = match observers.len() {
+        0 => mail,
+        1 => mail.with_submit_observer(observers.remove(0)),
+        _ => mail.with_submit_observer(Arc::new(rp_mail::spam_reputation::SubmitObservers(
+            observers,
+        ))),
     };
     let crypto = if config.crypto.enabled {
         Some(open_crypto(&config, &mail, postgres.clone(), contacts.as_ref()).await?)
@@ -969,6 +1018,28 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
     let filter = inbound_filter(&config, &mail).await?;
+    let spam = match spam_parts.as_mut() {
+        Some(parts) if filter.is_some() => {
+            let runtime = parts.runtime.clone();
+            let revision = mail
+                .load_spam(&runtime)
+                .await
+                .context("reading the content filter settings")?;
+            let (settings, _) = runtime.engine.settings();
+            tracing::info!(
+                mode = settings.mode.as_str(),
+                analyzers = runtime.engine.analyzers().len(),
+                "content filter enabled"
+            );
+            parts.start(&mut tasks, &mail, revision);
+            smtp.spam = Some(runtime.clone());
+            Some(runtime)
+        }
+        _ => {
+            tracing::warn!("the content filter is off on this node");
+            None
+        }
+    };
     if let Some((filter, revision)) = &filter {
         smtp.filter = Some(filter.clone());
         let sync =
@@ -1072,6 +1143,16 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.admin_logs = Some(logs);
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
+        web.spam = spam.clone();
+        web.classify = spam
+            .clone()
+            .zip(spam_parts.as_ref().map(|parts| parts.classify.clone()));
+        web.metrics_token = config.antispam.metrics_token.clone();
+        web.spam_bayes = spam_parts.as_ref().and_then(|parts| parts.bayes.clone());
+        web.spam_models = spam
+            .as_ref()
+            .and(spam_parts.as_ref())
+            .map(|parts| parts.models.clone());
         web.calendars = calendars.clone();
         web.crypto = crypto.clone();
         web.certificates = certificates.clone();
@@ -1131,6 +1212,9 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
             tracing::info!(signal, "shutting down");
             // Trace records still in memory; not worth a long wait.
             let _ = tokio::time::timeout(Duration::from_secs(2), mail.flush_traces()).await;
+            if let Some(parts) = &spam_parts {
+                parts.shutdown().await;
+            }
             Ok(())
         }
     }
@@ -1185,13 +1269,20 @@ async fn main() -> anyhow::Result<()> {
             init_logs("setup");
             return setup::cli::run(&cli.config, *args).await;
         }
+        // No configuration needed: it only writes files.
+        Top::Models(ModelsCommand::Fetch {
+            id,
+            dir,
+            revision,
+            full,
+        }) => return models::fetch(&id, &dir, &revision, full).await,
         command => command,
     };
     let config = Config::load(&cli.config)?;
     init_logs(&config.hostname);
 
     match command {
-        Top::Serve(_) | Top::Setup(_) => unreachable!("handled above"),
+        Top::Serve(_) | Top::Setup(_) | Top::Models(_) => unreachable!("handled above"),
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;
@@ -1242,6 +1333,10 @@ async fn main() -> anyhow::Result<()> {
             change_grant(&config, &address, domain.as_deref(), false).await
         }
         Top::Dns { domain, check } => print_dns(&config, &domain, check).await,
+        Top::Antispam(command) => {
+            let (mail, postgres, _) = open_stores(&config).await?;
+            spam_bayes::run(mail, postgres as Arc<dyn rp_store::Store>, &config, command).await
+        }
         Top::Tls(TlsCommand::Import {
             cert,
             key,

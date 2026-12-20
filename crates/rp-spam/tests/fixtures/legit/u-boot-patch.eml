@@ -1,0 +1,84 @@
+Received: from lists.denx.de (lists.denx.de [198.51.100.90])
+	by mx.rustpost.test (RustPost) with ESMTPS id 4F2a9b
+	for <ana@rustpost.test>; Mon, 14 Dec 2026 20:15:00 +0000
+Authentication-Results: mx.rustpost.test;
+	spf=pass smtp.mailfrom=hw-hacker.example;
+	dkim=pass header.d=hw-hacker.example;
+	dmarc=pass header.from=hw-hacker.example
+From: Marek Novak <marek@hw-hacker.example>
+To: u-boot@lists.denx.de
+Cc: Kever Yang <kever.yang@rock-chips.example>, Simon Glass <sjg@chromium.example>
+Subject: [PATCH] rockchip: rk3588: add the Orion-5 board
+Date: Mon, 14 Dec 2026 21:14:52 +0100
+Message-ID: <20261214201452.9921-1-marek@hw-hacker.example>
+X-Mailer: git-send-email 2.47.1
+List-Id: U-Boot discussion <u-boot.lists.denx.de>
+List-Archive: <https://lists.denx.de/pipermail/u-boot/>
+List-Post: <mailto:u-boot@lists.denx.de>
+Precedence: list
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Add the Orion-5, an RK3588 board with 16 GiB of LPDDR5, eMMC, an M.2
+slot and two 2.5 GbE ports. Booting from eMMC and SD works; PCIe and USB
+3 were tested with a NVMe drive and a USB stick.
+
+Signed-off-by: Marek Novak <marek@hw-hacker.example>
+---
+
+ arch/arm/dts/rk3588-orion-5-u-boot.dtsi | 12 ++++++++++++
+ configs/orion-5-rk3588_defconfig        | 24 ++++++++++++++++++++++++
+ 2 files changed, 36 insertions(+)
+
+diff --git a/configs/orion-5-rk3588_defconfig b/configs/orion-5-rk3588_defconfig
+new file mode 100644
+index 000000000000..1f2e3d4c5b6a
+--- /dev/null
++++ b/configs/orion-5-rk3588_defconfig
+@@ -0,0 +1,24 @@
++CONFIG_ARM=y
++CONFIG_SKIP_LOWLEVEL_INIT=y
++CONFIG_COUNTER_FREQUENCY=24000000
++CONFIG_ARCH_ROCKCHIP=y
++CONFIG_DEFAULT_DEVICE_TREE="rockchip/rk3588-orion-5"
++CONFIG_ROCKCHIP_RK3588=y
++CONFIG_SPL_SERIAL=y
++CONFIG_TARGET_EVB_RK3588=y
++CONFIG_SYS_LOAD_ADDR=0xc00800
++CONFIG_PCI=y
++CONFIG_DEBUG_UART_BASE=0xFEB50000
++CONFIG_DEBUG_UART_CLOCK=24000000
++CONFIG_DEBUG_UART=y
++CONFIG_FIT=y
++CONFIG_FIT_VERBOSE=y
++CONFIG_SPL_LOAD_FIT=y
++CONFIG_DEFAULT_FDT_FILE="rockchip/rk3588-orion-5.dtb"
++CONFIG_SPL_MAX_SIZE=0x40000
++CONFIG_CMD_GPIO=y
++CONFIG_CMD_MMC=y
++CONFIG_CMD_PCI=y
++CONFIG_CMD_USB=y
++CONFIG_NVME_PCI=y
++CONFIG_USB_DWC3_GENERIC=y
+diff --git a/arch/arm/dts/rk3588-orion-5-u-boot.dtsi b/arch/arm/dts/rk3588-orion-5-u-boot.dtsi
+new file mode 100644
+index 000000000000..a1b2c3d4e5f6
+--- /dev/null
++++ b/arch/arm/dts/rk3588-orion-5-u-boot.dtsi
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-2.0+
++
++#include "rk3588-u-boot.dtsi"
++
++/ {
++	chosen {
++		u-boot,spl-boot-order = "same-as-spl", &sdmmc, &sdhci;
++	};
++};
++
++&sdhci { status = "okay"; };
++&sdmmc { status = "okay"; };
+-- 
+2.47.1
+

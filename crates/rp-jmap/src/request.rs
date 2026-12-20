@@ -191,6 +191,9 @@ pub(crate) type MethodResult = Result<Value, MethodError>;
 /// What every method needs: the store and the authenticated account.
 pub(crate) struct Ctx<'a> {
     pub mail: &'a Mail,
+    /// Who sent the request (only a user's client teaches the spam
+    /// classifiers).
+    pub origin: crate::Origin,
     /// What the request declared, for properties that depend on it.
     pub using: Using,
     pub account: &'a Account,

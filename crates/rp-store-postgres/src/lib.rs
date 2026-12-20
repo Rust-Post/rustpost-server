@@ -105,6 +105,20 @@ mod oauth;
 #[cfg(test)]
 mod quota_tests;
 mod sched_queue;
+mod spam_bayes;
+#[cfg(test)]
+mod spam_bayes_tests;
+mod spam_campaign;
+mod spam_classify;
+mod spam_engine;
+#[cfg(test)]
+mod spam_engine_tests;
+mod spam_model;
+#[cfg(test)]
+mod spam_model_tests;
+mod spam_reputation;
+#[cfg(test)]
+mod spam_reputation_tests;
 mod tls;
 #[cfg(test)]
 mod tls_tests;
@@ -120,6 +134,10 @@ impl Store for PostgresStore {
     }
 
     fn notes(&self) -> &dyn rp_store::NoteStore {
+        self
+    }
+
+    fn spam(&self) -> &dyn rp_store::SpamStore {
         self
     }
 

@@ -14,11 +14,12 @@ hickory-resolver.workspace = true
 rp-acme.workspace = true
 rp-antispam.workspace = true
 rp-core.workspace = true
+rp-spam.workspace = true
+rp-store.workspace = true
 rp-crypto.workspace = true
 rp-dane.workspace = true
 rp-mail.workspace = true
 rp-net.workspace = true
-rp-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -33,11 +34,13 @@ uuid.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-classify.workspace = true
 rp-mail = { workspace = true, features = ["test-support"] }
 http-body-util.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-http.workspace = true
+rp-spam = { workspace = true, features = ["test-support"] }
 rp-store-postgres = { workspace = true, features = ["test-support"] }
 sha2.workspace = true
 tempfile.workspace = true

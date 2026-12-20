@@ -1768,3 +1768,144 @@ async fn the_notes_folder_over_jmap() {
         .await;
     assert_eq!(gone[1]["destroyed"], json!([folder]), "{gone}");
 }
+
+impl Env {
+    /// `Email/set` as the user's own client sends it (the JMAP endpoint).
+    async fn client_email_set(&self, args: Value) -> Value {
+        let mut all = json!({ "accountId": self.id() });
+        if let (Value::Object(all), Value::Object(args)) = (&mut all, args) {
+            all.extend(args);
+        }
+        let domains = Domains {
+            origin: Origin::Client,
+            ..Domains::default()
+        };
+        let response = api_in(
+            &self.mail,
+            domains,
+            &self.ana,
+            json!({ "using": [CORE, MAIL], "methodCalls": [["Email/set", all, "c"]] }),
+        )
+        .await
+        .unwrap();
+        let r = response["methodResponses"][0].clone();
+        assert_eq!(r[0], "Email/set", "{r}");
+        r[1].clone()
+    }
+
+    /// The feedback rows queued so far: email, label, role it came from.
+    async fn feedback_rows(&self) -> Vec<(i64, String, Option<String>)> {
+        self.store
+            .spam()
+            .open_spam_feedback(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.email, r.label, r.mailbox_role))
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_into_and_out_of_junk_queues_spam_feedback() {
+    let env = Env::new().await;
+    env.mail.enable_spam_learning();
+    env.deliver(SIMPLE, 1_000).await;
+    env.deliver(SIMPLE, 2_000).await;
+    let ids = env.inbox_ids().await;
+    let boxes = env.mailbox_ids().await;
+    let (inbox, junk, trash, archive) = (
+        &boxes["inbox"],
+        &boxes["junk"],
+        &boxes["trash"],
+        &boxes["archive"],
+    );
+    let email = |id: &str| ids::parse_email(id).unwrap();
+
+    // Keywords alone teach nothing.
+    let r = env
+        .client_email_set(json!({ "update": { ids[0].clone(): { "keywords/$junk": true } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    assert!(env.feedback_rows().await.is_empty());
+
+    // The webmail's "Spam" button: into Junk, with $junk.
+    let r = env
+        .client_email_set(json!({ "update": { ids[0].clone(): {
+            format!("mailboxIds/{junk}"): true,
+            format!("mailboxIds/{inbox}"): null,
+            "keywords/$junk": true,
+        } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    assert_eq!(
+        env.feedback_rows().await,
+        [(email(&ids[0]), "spam".to_owned(), Some("inbox".to_owned()))]
+    );
+
+    // "Not spam": out of Junk into the INBOX, as a whole object.
+    let r = env
+        .client_email_set(json!({ "update": { ids[0].clone(): {
+            "mailboxIds": { inbox.clone(): true },
+            "keywords/$notjunk": true,
+        } } }))
+        .await;
+    assert!(r["updated"].is_object(), "{r}");
+    let all = env.feedback_rows().await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        all[1],
+        (email(&ids[0]), "ham".to_owned(), Some("junk".to_owned()))
+    );
+
+    // Junk to Trash, Trash to Junk, and moves elsewhere: nothing.
+    env.client_email_set(
+        json!({ "update": { ids[1].clone(): { "mailboxIds": { junk.clone(): true } } } }),
+    )
+    .await;
+    assert_eq!(env.feedback_rows().await.len(), 3);
+    for patch in [
+        json!({ "mailboxIds": { trash.clone(): true } }),
+        json!({ "mailboxIds": { junk.clone(): true } }),
+        json!({ "mailboxIds": { archive.clone(): true, junk.clone(): true } }),
+    ] {
+        let r = env
+            .client_email_set(json!({ "update": { ids[1].clone(): patch.clone() } }))
+            .await;
+        assert!(r["updated"].is_object(), "{patch}: {r}");
+    }
+    assert_eq!(env.feedback_rows().await.len(), 3);
+    // A failed patch teaches nothing either.
+    let r = env
+        .client_email_set(json!({ "update": { ids[1].clone(): { "mailboxIds": {} } } }))
+        .await;
+    assert!(r["notUpdated"].is_object(), "{r}");
+    assert_eq!(env.feedback_rows().await.len(), 3);
+}
+
+/// Review finding: MCP moves mail through the same `Email/set`; only the
+/// user's own client may teach the classifiers (docs/spam-engine.md rule
+/// 5).
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_by_the_server_itself_or_while_learning_is_off_queue_nothing() {
+    let env = Env::new().await;
+    env.deliver(SIMPLE, 1_000).await;
+    let id = env.inbox_ids().await.remove(0);
+    let boxes = env.mailbox_ids().await;
+    let (inbox, junk) = (&boxes["inbox"], &boxes["junk"]);
+    let into_junk = json!({ "update": { id.clone(): { "mailboxIds": { junk.clone(): true } } } });
+    let out_of_junk =
+        json!({ "update": { id.clone(): { "mailboxIds": { inbox.clone(): true } } } });
+    // No worker runs: even the user's client queues nothing.
+    env.client_email_set(into_junk.clone()).await;
+    env.client_email_set(out_of_junk.clone()).await;
+    assert!(env.feedback_rows().await.is_empty());
+    // A worker runs, but an internal caller (MCP) moves the mail.
+    env.mail.enable_spam_learning();
+    assert!(env.email_set(into_junk.clone()).await["updated"].is_object());
+    assert!(env.email_set(out_of_junk).await["updated"].is_object());
+    assert!(env.feedback_rows().await.is_empty());
+    // The user's client does teach.
+    env.client_email_set(into_junk).await;
+    assert_eq!(env.feedback_rows().await.len(), 1);
+}

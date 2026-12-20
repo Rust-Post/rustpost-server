@@ -75,6 +75,8 @@ Server-side mail filters (Sieve, ManageSieve, webmail rules and out of
 office) are designed in [docs/sieve.md](docs/sieve.md).
 OpenPGP and S/MIME in the webmail are designed in [docs/crypto.md](docs/crypto.md).
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
+Memory per node under load, its known issues and pod limits are in
+[docs/sizing.md](docs/sizing.md).
 Contacts and the global address list are designed in [docs/contacts.md](docs/contacts.md).
 Mail clients configure themselves through Autodiscover and Mozilla autoconfig
 ([docs/autoconfig.md](docs/autoconfig.md)).

@@ -5,6 +5,7 @@
 pub mod admin;
 pub mod antispam;
 pub mod attachments;
+pub mod classify;
 mod compose;
 mod dkim;
 pub mod keyword;
@@ -15,6 +16,14 @@ mod organize;
 mod outbound;
 mod queue;
 pub mod sieve;
+pub mod spam;
+pub mod spam_bayes;
+pub mod spam_campaign;
+pub mod spam_model;
+pub mod spam_reputation;
+#[cfg(test)]
+mod spam_tests;
+pub mod spam_writer;
 mod submit;
 pub mod trace;
 
@@ -170,6 +179,9 @@ pub struct Mail {
     observer: Option<Arc<dyn SubmitObserver>>,
     /// Compiled Sieve scripts on this node.
     sieve_cache: Arc<sieve::Cache>,
+    /// Whether explicit moves into and out of Junk are queued for the
+    /// classifiers: on once a node runs their worker (shared by clones).
+    spam_learning: Arc<std::sync::atomic::AtomicBool>,
     /// Called on the scan's thread as each outbound scan starts (tests:
     /// to see that it started, and to make it take its time).
     #[cfg(test)]
@@ -209,6 +221,7 @@ impl Mail {
             crypto_inbox: true,
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
+            spam_learning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             scan_hook: None,
             #[cfg(test)]
@@ -420,6 +433,18 @@ impl Mail {
     /// `test-support`); mail arrives through inbound SMTP or the queue.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
+        self.store_accepted(account, raw).await
+    }
+
+    /// Stores mail inbound SMTP already accepted and checked in the
+    /// account's INBOX, past the quota if need be (docs/quota.md 1, rule
+    /// 6): a message released from quarantine passed the attachment check
+    /// before it was held (docs/attachments.md rule 12).
+    pub(crate) async fn store_accepted(
+        &self,
+        account: &Account,
+        raw: Arc<Vec<u8>>,
+    ) -> Result<Delivered> {
         let inbox = self
             .store
             .mailbox_by_name(account.id, "INBOX")
@@ -690,7 +715,6 @@ struct Queues {
 
 /// Whether the message's own tree (not inside attached messages) has a
 /// `text/calendar` or `application/ics` leaf.
-#[cfg(any(test, feature = "test-support"))]
 fn has_calendar_part(node: &BodyNode) -> bool {
     if node.is_multipart() {
         return node.children.iter().any(has_calendar_part);
