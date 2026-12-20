@@ -5438,6 +5438,26 @@ fn every_rar_or_7z_signature_in_the_stub_is_tried() {
 }
 
 #[test]
+fn a_stream_after_a_spanning_marker_claims_what_it_names() {
+    // A claim only the walk makes (passwords count wherever they are): a
+    // local header named as an archive whose data is none, with no
+    // directory. Reached by a stream from the start of a piece (after its
+    // marker), it could not be checked; reached by none, it claims
+    // nothing.
+    let entry = local_with("inner.zip", 0, 0, b"not a zip at all");
+    for marker in [&b"PK\x07\x08"[..], b"PK00", b""] {
+        let data = [marker, &entry].concat();
+        assert_eq!(
+            scan_one("a.bin", &data, &Policy::builtin()),
+            unchecked("a.bin (contains inner.zip)"),
+            "{marker:?}"
+        );
+    }
+    let data = [&b"XXXX"[..], &entry].concat();
+    assert_eq!(scan_one("a.bin", &data, &Policy::builtin()), None);
+}
+
+#[test]
 fn a_stream_starts_after_a_spanning_marker() {
     let archive = zip(&[Z {
         flags: 1,
