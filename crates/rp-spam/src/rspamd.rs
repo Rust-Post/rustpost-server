@@ -25,6 +25,8 @@
 //!   password.
 
 pub mod analyzer;
+#[cfg(test)]
+mod deadline_tests;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod learn;

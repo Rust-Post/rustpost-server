@@ -65,6 +65,10 @@ fn models() -> Arc<Models> {
 }
 
 async fn env(with_classify: bool) -> Env {
+    env_with(with_classify.then(|| Arc::new(ClassifyRuntime::with_models(models())))).await
+}
+
+async fn env_with(classify: Option<Arc<ClassifyRuntime>>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = rp_store_postgres::testing::store().await;
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
@@ -88,8 +92,7 @@ async fn env(with_classify: bool) -> Env {
     let mut config = rp_http::Config::new();
     config.allow_insecure_http = true;
     config.hostname = HOST.into();
-    if with_classify {
-        let classify = Arc::new(ClassifyRuntime::with_models(models()));
+    if let Some(classify) = classify {
         let spam = Arc::new(SpamRuntime::new(vec![classify.analyzer()]));
         let mut settings = Settings::default();
         settings.classify.enabled = true;
@@ -166,6 +169,9 @@ async fn status_and_test_run() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["enabled"], true);
     assert_eq!(body["analyzerEnabled"], true);
+    assert_eq!(body["holdsModels"], true);
+    assert_eq!(body["aiNodes"], json!([]));
+    assert!(body["nodes"].is_array());
     assert_eq!(body["models"][0]["model"], "phishing");
     assert_eq!(body["models"][0]["loaded"], true);
     assert_eq!(body["models"][1]["model"], "zeroShot");
@@ -216,4 +222,54 @@ async fn without_the_models_runtime_the_endpoints_say_so() {
     let (status, body) = env.send("GET", PATH, None, &root).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["code"], "classify.unavailable");
+}
+
+/// A node without models (docs/classify.md 1): no model of its own, the
+/// AI nodes it asks with their breakers, and a test that says where the
+/// models are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_models_shows_the_ai_nodes_it_asks() {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let transport =
+        rp_spam::remote::http::HttpTransport::new(std::slice::from_ref(&url), [1; 32]).unwrap();
+    let dispatcher = Arc::new(rp_spam::remote::Dispatcher::new(
+        vec![url.clone()],
+        Arc::new(transport),
+        Arc::new(rp_spam::breaker::SystemClock::default()),
+        None,
+    ));
+    let env = env_with(Some(Arc::new(ClassifyRuntime::client(dispatcher)))).await;
+    let root = env.login("root").await;
+    let (status, body) = env.send("GET", PATH, None, &root).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["holdsModels"], false);
+    assert_eq!(
+        body["aiNodes"],
+        json!([{ "url": url, "breaker": "closed" }])
+    );
+    assert!(
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["loaded"] == false)
+    );
+    let (status, body) = env
+        .send(
+            "POST",
+            &format!("{PATH}/test"),
+            Some(json!({ "raw": "Subject: Verify your password\r\n\r\nNow." })),
+            &root,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["phishing"], Value::Null);
+    let errors = body["errors"].to_string();
+    assert!(
+        errors.contains("categories run on the AI nodes"),
+        "{errors}"
+    );
+    assert!(errors.contains("cannot connect"), "{errors}");
 }

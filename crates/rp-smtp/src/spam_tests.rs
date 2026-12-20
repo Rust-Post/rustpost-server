@@ -640,3 +640,69 @@ async fn one_copy_field_per_organization_and_shared_copies() {
     assert_eq!(blobs[0], blobs[1], "one organization shares one copy");
     assert_ne!(blobs[0], blobs[2], "another organization has its own");
 }
+
+/// A node without models whose AI nodes are all down (docs/classify.md 1):
+/// mail is delivered as usual, the `llm` analyzer reports itself skipped
+/// without a signal, and the outage is logged as one warning, not one per
+/// message.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_every_ai_node_down_mail_is_delivered_without_the_llm_signal() {
+    use rp_spam::remote::{Dispatcher, RemoteLlmAnalyzer, http::HttpTransport};
+    // Two addresses nothing listens on.
+    let mut nodes = Vec::new();
+    for _ in 0..2 {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        nodes.push(format!("http://{}", closed.local_addr().unwrap()));
+    }
+    let transport = HttpTransport::new(&nodes, [9; 32]).unwrap();
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = warnings.clone();
+    let dispatcher = Arc::new(
+        Dispatcher::new(
+            nodes,
+            Arc::new(transport),
+            Arc::new(rp_spam::breaker::SystemClock::default()),
+            None,
+        )
+        .with_warn(move |text| sink.lock().unwrap().push(text)),
+    );
+    let server = server_with_analyzers(
+        json!({ "analyzers": { "llm": { "enabled": true, "observe": false } } }),
+        false,
+        vec![
+            Arc::new(Fake),
+            Arc::new(RemoteLlmAnalyzer::new(dispatcher.clone())),
+        ],
+    )
+    .await;
+    let mut c = Smtp::connect(&server).await;
+    for n in 0..5 {
+        let reply = c
+            .message(
+                &["ana@example.org"],
+                &format!("Verify your account {n}"),
+                "",
+            )
+            .await;
+        assert!(reply.starts_with("250"), "{reply}");
+        let trace = last_trace(&server.mail).await;
+        let verdict: Value = serde_json::from_str(trace.verdict.as_deref().unwrap()).unwrap();
+        let llm = verdict["engine"]["analyzers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["analyzer"] == "llm")
+            .cloned()
+            .unwrap_or_else(|| panic!("no llm report in {verdict}"));
+        assert_eq!(llm["status"]["status"], "skipped", "{llm}");
+        assert!(!verdict.to_string().contains("LLM_"), "{verdict}");
+        assert_eq!(verdict["engine"]["recipients"][0]["disposition"], "inbox");
+        assert_eq!(trace.summary.status, "delivered");
+    }
+    assert_eq!(stored(&server, &server.ana, "INBOX").await.len(), 5);
+    let warnings = warnings.lock().unwrap().clone();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("cannot connect"), "{warnings:?}");
+    // Three failures each opened both breakers: no more requests.
+    assert!(dispatcher.status().iter().all(|n| n.breaker == "open"));
+}

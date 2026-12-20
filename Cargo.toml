@@ -56,6 +56,8 @@ der = { version = "0.8", features = ["alloc", "oid", "pem", "std"] }
 # the zlib-rs backend `pgp` already uses.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4"
+# Tests only: an HTTP/2 client that the AI node endpoint must refuse.
+h2 = "0.4"
 # Linear searches in the attachment scan (already in the tree through
 # mail-parser).
 memchr = "2"

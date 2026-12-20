@@ -613,12 +613,19 @@ runtime answers 409 `classify.unavailable`.
   `labels` (the configured keywords, as configured), `queue` (`pending`,
   `done`, `skipped`, `failed`, `oldestPending`), and `errors` (the last ten
   errors of this node's worker, `{ "at", "error" }`, oldest first). Models
-  and errors are this node's; the queue is the cluster's.
+  and errors are this node's; the queue is the cluster's. Where the models
+  live (docs/classify.md 1): `holdsModels` (this node is an AI node,
+  `[classify] models = true`), `aiNodes` (on a node without models, the AI
+  nodes it asks: `url`, `breaker` `closed`, `halfOpen` or `open`), and
+  `nodes` (every node seen in the last two minutes: `node`, `hostname`,
+  `holdsModels`, `seenAt`, and its `models` or its `aiNodes`).
 - `ClassifyTest`: `categories` (`keyword`, `probability`, `chosen` for
   every configured label), `keywords` (what the worker would set, lower
   case, most probable first), `phishing` (`fraud`, `spam`, `legitimate`) and
   `errors` (a model not loaded, an inference error). It uses the models
-  this node has loaded; nothing is stored, delivered or learned.
+  this node has loaded; on a node without models the phishing score comes
+  from an AI node (without touching its breaker) and there are no
+  categories. Nothing is stored, delivered or learned.
 ### Content filter: Bayes and training
 
 The content filter's Bayesian classifier (docs/spam-engine.md 5 and 8):

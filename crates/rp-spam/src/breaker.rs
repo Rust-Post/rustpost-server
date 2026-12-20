@@ -317,6 +317,20 @@ impl Breaker {
         self.with(|inner, now| inner.state(now))
     }
 
+    /// Whether [`Breaker::ask`] for `target` would grant a permit now,
+    /// without asking: closed, another target, or open with its time over
+    /// and no probe out. A half-open breaker whose probe is out refuses.
+    pub fn would_grant(&self, target: u64) -> bool {
+        self.with(|inner, now| {
+            target != inner.config.target
+                || match inner.phase {
+                    Phase::Closed { .. } => true,
+                    Phase::Open { until } => now >= until,
+                    Phase::Probing { .. } => false,
+                }
+        })
+    }
+
     /// Shows the state to the metrics again: the gauge follows time (open
     /// becomes half-open) and the mode (`active: false` when the mode does
     /// not use Rspamd, which shows closed). Call it before the metrics are

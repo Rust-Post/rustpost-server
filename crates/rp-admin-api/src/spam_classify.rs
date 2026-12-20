@@ -73,6 +73,42 @@ pub struct ClassifyStatus {
     pub queue: QueueStatus,
     /// Recent errors of this node's worker, oldest first.
     pub errors: Vec<WorkerError>,
+    /// Whether the node answering holds the models (`[classify] models =
+    /// true`: an AI node). Its `models` and `errors` are its own.
+    pub holds_models: bool,
+    /// A node without models: the AI nodes it asks, as it sees them.
+    pub ai_nodes: Vec<AiNodeStatus>,
+    /// Every node running the content filter, seen in the last two
+    /// minutes.
+    pub nodes: Vec<ClusterNodeStatus>,
+}
+
+/// One AI node as a node without models sees it.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNodeStatus {
+    /// As configured in `[classify] ai_nodes`.
+    pub url: String,
+    /// The circuit breaker: `closed` (reachable), `halfOpen` (its probe is
+    /// due or out) or `open` (failing: not asked; its mail goes on
+    /// without the phishing model).
+    pub breaker: String,
+}
+
+/// One node of the cluster.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterNodeStatus {
+    /// The process's name: host, process and a random part.
+    pub node: String,
+    pub hostname: String,
+    pub holds_models: bool,
+    /// When it last reported.
+    pub seen_at: String,
+    /// An AI node's model slots.
+    pub models: Vec<ModelStatus>,
+    /// A node without models: the AI nodes it asks.
+    pub ai_nodes: Vec<AiNodeStatus>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -125,7 +161,8 @@ fn time(unix: i64) -> String {
     crate::model::timestamp(unix)
 }
 
-/// The models of this node and the category queue (server_admin).
+/// The models of this node, the category queue, and where the models live
+/// in the cluster (server_admin).
 #[utoipa::path(
     get, path = "/api/admin/antispam/engine/classify", tag = "antispam",
     responses(
@@ -148,24 +185,7 @@ pub async fn status(State(admin): State<Admin>, authz: Authz) -> Result<Json<Cla
         available: status.available,
         enabled: status.enabled,
         analyzer_enabled: status.analyzer_enabled,
-        models: status
-            .models
-            .into_iter()
-            .map(|m| ModelStatus {
-                model: serde_json::to_value(m.model)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default(),
-                wanted: m.wanted,
-                loaded: m.loaded,
-                loading: m.loading,
-                name: m.name,
-                file: m.file,
-                bytes: m.bytes,
-                labels: m.labels,
-                error: m.error,
-            })
-            .collect(),
+        models: status.models.into_iter().map(model_status).collect(),
         labels: status.labels,
         queue: QueueStatus {
             pending: status.pending,
@@ -182,12 +202,56 @@ pub async fn status(State(admin): State<Admin>, authz: Authz) -> Result<Json<Cla
                 error,
             })
             .collect(),
+        holds_models: status.holds_models,
+        ai_nodes: status.ai_nodes.into_iter().map(ai_node_status).collect(),
+        nodes: status
+            .nodes
+            .into_iter()
+            .map(|node| ClusterNodeStatus {
+                node: node.node,
+                hostname: node.hostname,
+                holds_models: node.holds_models,
+                seen_at: time(node.seen_at),
+                models: node.report.models.into_iter().map(model_status).collect(),
+                ai_nodes: node
+                    .report
+                    .ai_nodes
+                    .into_iter()
+                    .map(ai_node_status)
+                    .collect(),
+            })
+            .collect(),
     }))
 }
 
+fn model_status(m: rp_spam::classify::SlotStatus) -> ModelStatus {
+    ModelStatus {
+        model: serde_json::to_value(m.model)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        wanted: m.wanted,
+        loaded: m.loaded,
+        loading: m.loading,
+        name: m.name,
+        file: m.file,
+        bytes: m.bytes,
+        labels: m.labels,
+        error: m.error,
+    }
+}
+
+fn ai_node_status(node: rp_spam::remote::NodeState) -> AiNodeStatus {
+    AiNodeStatus {
+        url: node.url,
+        breaker: node.breaker,
+    }
+}
+
 /// Runs the loaded models over a message: categories with their
-/// probabilities and the phishing score. Nothing is stored or learned
-/// (server_admin).
+/// probabilities and the phishing score. On a node without models, the
+/// phishing score comes from an AI node and categories are not run.
+/// Nothing is stored or learned (server_admin).
 #[utoipa::path(
     post, path = "/api/admin/antispam/engine/classify/test", tag = "antispam",
     params(("X-RustPost-Request" = String, Header,

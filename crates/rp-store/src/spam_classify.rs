@@ -126,6 +126,21 @@ pub struct ClassifyRecord {
     pub error: Option<String>,
 }
 
+/// What one node last said about its models (docs/classify.md 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassifyNodeRecord {
+    pub node: String,
+    pub hostname: String,
+    /// It holds the models: an AI node.
+    pub models: bool,
+    /// JSON, the node's own report.
+    pub status: String,
+    pub seen_at: i64,
+}
+
+/// How long a node's row stays after its last write.
+pub const CLASSIFY_NODE_KEPT: i64 = 24 * 3600;
+
 #[async_trait]
 pub trait ClassifyStore: Send + Sync + 'static {
     /// Queues an email unless it has a row already (queued, finished or
@@ -167,6 +182,11 @@ pub trait ClassifyStore: Send + Sync + 'static {
     /// (the worker stopped for a settings change). How many.
     async fn release_classify(&self, token: &str) -> Result<u64>;
     async fn classify_queue_stats(&self) -> Result<ClassifyQueueStats>;
+    /// Writes this node's row, and deletes the rows not written for
+    /// [`CLASSIFY_NODE_KEPT`].
+    async fn put_classify_node(&self, record: &ClassifyNodeRecord) -> Result<()>;
+    /// The rows written since `since`, by node.
+    async fn classify_nodes(&self, since: i64) -> Result<Vec<ClassifyNodeRecord>>;
     async fn classify_record(
         &self,
         account: AccountId,

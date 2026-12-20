@@ -401,7 +401,10 @@ impl Engine {
             async move {
                 let started = Instant::now();
                 let limit = per_analyzer.min(deadline.saturating_duration_since(started));
-                let work = CPU_GATE.scope(gate, analyzer.analyze(&input));
+                let work = CPU_GATE.scope(
+                    gate,
+                    ANALYZER_DEADLINE.scope(started + limit, analyzer.analyze(&input)),
+                );
                 let result = match tokio::time::timeout(limit, work).await {
                     Ok(result) => result,
                     Err(_) => Err(Failure::Timeout),
@@ -549,6 +552,16 @@ fn skipped(name: &'static str, why: &str) -> Report {
 tokio::task_local! {
     /// The gate of the engine running the current analysis (rule 7).
     static CPU_GATE: Arc<Semaphore>;
+    /// When the engine stops waiting for the current `Io` analyzer (rule 3).
+    static ANALYZER_DEADLINE: Instant;
+}
+
+/// When the engine stops waiting for the `Io` analyzer that asks (rule 3):
+/// its own limit or the whole analysis's, whichever comes first. `None`
+/// outside an analysis. An analyzer that must end on its own terms (count a
+/// failure, log) budgets from this rather than from the settings alone.
+pub fn analyzer_deadline() -> Option<Instant> {
+    ANALYZER_DEADLINE.try_with(|deadline| *deadline).ok()
 }
 
 /// Runs CPU-heavy `work` of an `Io` analyzer on the blocking pool, under

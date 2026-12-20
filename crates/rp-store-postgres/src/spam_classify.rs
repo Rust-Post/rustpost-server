@@ -4,8 +4,9 @@ use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
 use rp_core::{AccountId, EmailId};
 use rp_store::spam_classify::{
-    ApplyPlan, CLASSIFY_DONE, CLASSIFY_SKIPPED, ClassifyApplied, ClassifyQueueStats,
-    ClassifyRecord, ClassifyRow, EmailState, RowState, plan_apply,
+    ApplyPlan, CLASSIFY_DONE, CLASSIFY_NODE_KEPT, CLASSIFY_SKIPPED, ClassifyApplied,
+    ClassifyNodeRecord, ClassifyQueueStats, ClassifyRecord, ClassifyRow, EmailState, RowState,
+    plan_apply,
 };
 use rp_store::{ClassifyStore, EmailChange, KeywordSet, Result, StoreError};
 use sqlx::Row;
@@ -278,8 +279,63 @@ async fn record(
     .transpose()
 }
 
+async fn put_node(conn: &mut Conn, record: ClassifyNodeRecord) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO spam_classify_nodes (node, hostname, models, status, seen_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (node) DO UPDATE SET hostname = EXCLUDED.hostname, \
+         models = EXCLUDED.models, status = EXCLUDED.status, seen_at = EXCLUDED.seen_at \
+         WHERE spam_classify_nodes.seen_at <= EXCLUDED.seen_at",
+    )
+    .bind(&record.node)
+    .bind(&record.hostname)
+    .bind(record.models)
+    .bind(&record.status)
+    .bind(record.seen_at)
+    .execute(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    sqlx::query("DELETE FROM spam_classify_nodes WHERE seen_at < $1")
+        .bind(record.seen_at - CLASSIFY_NODE_KEPT)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
+async fn nodes(conn: &mut Conn, since: i64) -> Result<Vec<ClassifyNodeRecord>> {
+    let rows = sqlx::query(
+        "SELECT node, hostname, models, status, seen_at FROM spam_classify_nodes \
+         WHERE seen_at >= $1 ORDER BY hostname, node",
+    )
+    .bind(since)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ClassifyNodeRecord {
+                node: row.try_get("node").map_err(map_err)?,
+                hostname: row.try_get("hostname").map_err(map_err)?,
+                models: row.try_get("models").map_err(map_err)?,
+                status: row.try_get("status").map_err(map_err)?,
+                seen_at: row.try_get("seen_at").map_err(map_err)?,
+            })
+        })
+        .collect()
+}
+
 #[async_trait]
 impl ClassifyStore for PostgresStore {
+    async fn put_classify_node(&self, record: &ClassifyNodeRecord) -> Result<()> {
+        let record = record.clone();
+        write!(self, |c| put_node(c, record))
+    }
+
+    async fn classify_nodes(&self, since: i64) -> Result<Vec<ClassifyNodeRecord>> {
+        read!(self, |c| nodes(c, since))
+    }
+
     async fn enqueue_classify(&self, account: AccountId, email: EmailId, now: i64) -> Result<bool> {
         write!(self, |c| enqueue(c, account, email, now))
     }
@@ -605,5 +661,46 @@ mod tests {
         assert_eq!(seen.len(), 12);
         store.delete_account(ana.id).await.unwrap();
         assert_eq!(store.classify_queue_stats().await.unwrap().pending, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_rows_are_replaced_listed_and_forgotten() {
+        let store = testing::store().await;
+        let record = |node: &str, models: bool, seen_at: i64| ClassifyNodeRecord {
+            node: node.into(),
+            hostname: format!("{node}.example"),
+            models,
+            status: "{}".into(),
+            seen_at,
+        };
+        store
+            .put_classify_node(&record("old", false, NOW - CLASSIFY_NODE_KEPT - 10))
+            .await
+            .unwrap();
+        store
+            .put_classify_node(&record("ai", true, NOW - 5))
+            .await
+            .unwrap();
+        store
+            .put_classify_node(&record("mx", false, NOW))
+            .await
+            .unwrap();
+        // A late write moves neither the row's time nor its report back.
+        store
+            .put_classify_node(&record("ai", true, NOW))
+            .await
+            .unwrap();
+        let mut late = record("ai", false, NOW - 100);
+        late.status = "late".into();
+        store.put_classify_node(&late).await.unwrap();
+        let rows = store.classify_nodes(NOW - 60).await.unwrap();
+        let names: Vec<_> = rows
+            .iter()
+            .map(|r| (r.node.as_str(), r.models, r.seen_at))
+            .collect();
+        assert_eq!(names, vec![("ai", true, NOW), ("mx", false, NOW)]);
+        assert_eq!(rows[0].status, "{}");
+        // The row of a node gone for a day was deleted.
+        assert_eq!(store.classify_nodes(0).await.unwrap().len(), 2);
     }
 }

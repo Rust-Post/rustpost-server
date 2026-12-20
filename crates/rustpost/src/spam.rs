@@ -32,6 +32,8 @@ pub struct SpamParts {
     pub runtime: Arc<SpamRuntime>,
     /// The optional local models (docs/classify.md).
     pub classify: Arc<rp_mail::classify::ClassifyRuntime>,
+    /// The key of the requests between nodes and AI nodes.
+    pub ai_key: [u8; 32],
     /// The statistical model's service on this node.
     pub models: rp_mail::spam_model::Models,
     /// The feedback queue, training jobs and Bayes cleanup, once started.
@@ -43,6 +45,8 @@ pub struct SpamParts {
     /// This process's name in leases: host, process and a random part,
     /// unique even for containers that share a host name and PID 1.
     pub node: String,
+    /// The node's host name, for the status of the models.
+    hostname: String,
     /// Background loops to start with the server.
     loops: Vec<Loop>,
     /// The buffered writers, which a command-line run needs too.
@@ -98,11 +102,53 @@ impl SpamParts {
         analyzers.push(rspamd.clone());
         let ml = Arc::new(rp_spam::ml::MlAnalyzer::new());
         analyzers.push(ml.clone());
-        let classify = Arc::new(rp_mail::classify::ClassifyRuntime::new());
-        analyzers.push(classify.analyzer());
+        // Where the local models live (docs/classify.md 1): the requests
+        // between nodes are signed with a key of the installation secret.
+        let mut candidate = [0u8; rp_spam::tokenize::SECRET_LEN];
+        getrandom::fill(&mut candidate)
+            .map_err(|e| anyhow::anyhow!("no randomness for the installation secret: {e}"))?;
+        let secret = store
+            .spam()
+            .spam_token_key(&candidate)
+            .await
+            .context("reading the installation secret")?;
+        let ai_key = rp_spam::remote::key(&secret);
         let publish = rspamd.clone();
-        let publishers: Vec<rp_mail::spam::Publisher> =
+        let mut publishers: Vec<rp_mail::spam::Publisher> =
             vec![Box::new(move |settings| publish.publish(settings))];
+        let classify = if config.classify.holds_models() {
+            tracing::info!("this node holds the local models (an AI node)");
+            // Only a node told to hold models is warned: unset is the
+            // default of every server, most of them built without models.
+            if config.classify.models == Some(true) && !rp_classify::available() {
+                tracing::warn!(
+                    "[classify] models = true, but this server was built without model \
+                     support (cargo feature `onnx`): no model will load"
+                );
+            }
+            Arc::new(rp_mail::classify::ClassifyRuntime::new())
+        } else {
+            let nodes = config.classify.ai_nodes.clone();
+            for node in config.classify.plaintext_nodes() {
+                tracing::warn!(
+                    node,
+                    "the AI node is asked over plain HTTP: message text crosses the network \
+                     in clear (use https://, or a network only the cluster reaches)"
+                );
+            }
+            let transport = rp_spam::remote::http::HttpTransport::new(&nodes, ai_key)
+                .map_err(|why| anyhow::anyhow!("[classify] ai_nodes: {why}"))?;
+            let dispatcher = Arc::new(rp_spam::remote::Dispatcher::new(
+                nodes,
+                Arc::new(transport),
+                Arc::new(rp_spam::breaker::SystemClock::default()),
+                Some(metrics.clone()),
+            ));
+            let publish = dispatcher.clone();
+            publishers.push(Box::new(move |_| publish.publish()));
+            Arc::new(rp_mail::classify::ClassifyRuntime::client(dispatcher))
+        };
+        analyzers.push(classify.analyzer());
         let runtime = Arc::new(SpamRuntime::with_metrics(
             analyzers,
             metrics.clone(),
@@ -201,11 +247,13 @@ impl SpamParts {
         Ok(Self {
             runtime,
             classify,
+            ai_key,
             models,
             bayes: None,
             listeners,
             observers,
             node,
+            hostname: config.hostname.clone(),
             loops,
             writers,
             shutdowns,
@@ -249,17 +297,20 @@ impl SpamParts {
             }
         }));
         self.bayes = Some(bayes);
-        let (classify_mail, runtime, classify, node) = (
+        let (classify_mail, runtime, classify, node, hostname) = (
             mail.clone(),
             self.runtime.clone(),
             self.classify.clone(),
             self.node.clone(),
+            self.hostname.clone(),
         );
         self.loops.push(Loop::new("categories", move || {
-            let work =
-                classify_mail
-                    .clone()
-                    .run_classify(runtime.clone(), classify.clone(), node.clone());
+            let work = classify_mail.clone().run_classify(
+                runtime.clone(),
+                classify.clone(),
+                node.clone(),
+                hostname.clone(),
+            );
             async move {
                 work.await;
                 Ok(())

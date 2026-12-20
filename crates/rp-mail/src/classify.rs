@@ -30,6 +30,17 @@
 //!    classified at a time, and its text is bounded (`maxTokens`).
 //! 8. Nothing here trains a classifier (docs/spam-engine.md rule 5): the
 //!    keywords are written as a store change, not through feedback.
+//!
+//! Where the models live (docs/classify.md 1), decided by the node's
+//! bootstrap config, never by the cluster-wide settings:
+//!
+//! 9. Only a node with [`Role::Models`] (an AI node) loads models, runs
+//!    the phishing model and works the category queue. A node with
+//!    [`Role::Client`] never loads a model or claims a row; its `llm`
+//!    analyzer asks the AI nodes (`rp_spam::remote`).
+//! 10. Every node writes its role and its view of the models to
+//!     `spam_classify_nodes` every [`TICK`], so the status endpoint of any
+//!     node shows the whole cluster.
 
 use crate::spam::SpamRuntime;
 use crate::{Mail, unix_now};
@@ -39,10 +50,12 @@ use rp_spam::classify::{
     CategoryScore, ClassifySettings, LlmAnalyzer, Models, PhishingScore, SlotStatus, Which,
     categorize, message_text, phishing_score,
 };
+use rp_spam::remote::{Dispatcher, NodeState, Question, RemoteLlmAnalyzer};
 use rp_spam::settings::Settings;
 use rp_spam::{MessageView, SpamAnalyzer};
+use rp_store::spam_classify::ClassifyNodeRecord;
 use rp_store::spam_classify::{ClassifyApplied, ClassifyQueueStats, ClassifyRow};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -250,27 +263,95 @@ impl Worker {
     }
 }
 
-/// The models of this node and what the worker last went wrong with.
+/// Where this node's phishing analysis runs (module rule 9).
+pub enum Role {
+    /// The node holds the models: it loads them, runs the `llm` analyzer
+    /// itself, works the category queue and answers nodes without models.
+    Models,
+    /// The node holds none: its `llm` analyzer asks these AI nodes.
+    Client(Arc<Dispatcher>),
+}
+
+/// The models of this node, or the AI nodes it asks, and what the worker
+/// last went wrong with.
 pub struct ClassifyRuntime {
     pub models: Arc<Models>,
+    llm: Arc<LlmAnalyzer>,
+    role: Role,
     errors: Mutex<VecDeque<(i64, String)>>,
 }
 
 impl ClassifyRuntime {
+    /// An AI node.
     pub fn new() -> Self {
         Self::with_models(Arc::new(Models::new()))
     }
 
+    /// An AI node with these models.
     pub fn with_models(models: Arc<Models>) -> Self {
+        Self::build(models, Role::Models)
+    }
+
+    /// A node without models, asking `dispatcher`'s AI nodes.
+    pub fn client(dispatcher: Arc<Dispatcher>) -> Self {
+        Self::client_with_models(dispatcher, Arc::new(Models::new()))
+    }
+
+    /// For tests: a node without models whose (never used) slots are
+    /// `models`, to see that nothing loads.
+    pub fn client_with_models(dispatcher: Arc<Dispatcher>, models: Arc<Models>) -> Self {
+        Self::build(models, Role::Client(dispatcher))
+    }
+
+    fn build(models: Arc<Models>, role: Role) -> Self {
         Self {
+            llm: Arc::new(LlmAnalyzer::new(models.clone())),
             models,
+            role,
             errors: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// The `llm` analyzer over these models, for [`SpamRuntime::new`].
+    /// Whether this node holds the models (rule 9).
+    pub fn holds_models(&self) -> bool {
+        matches!(self.role, Role::Models)
+    }
+
+    /// The AI nodes this node asks, when it holds no models.
+    pub fn dispatcher(&self) -> Option<&Arc<Dispatcher>> {
+        match &self.role {
+            Role::Client(dispatcher) => Some(dispatcher),
+            Role::Models => None,
+        }
+    }
+
+    /// The local analyzer, which the internal endpoint of an AI node runs
+    /// requests through (one bound for both).
+    pub fn local(&self) -> &Arc<LlmAnalyzer> {
+        &self.llm
+    }
+
+    /// The `llm` analyzer of this node, for [`SpamRuntime::new`]: the
+    /// local one, or the one that asks the AI nodes.
     pub fn analyzer(&self) -> Arc<dyn SpamAnalyzer> {
-        Arc::new(LlmAnalyzer::new(self.models.clone()))
+        match &self.role {
+            Role::Models => self.llm.clone(),
+            Role::Client(dispatcher) => Arc::new(RemoteLlmAnalyzer::new(dispatcher.clone())),
+        }
+    }
+
+    /// What this node says about itself in `spam_classify_nodes`.
+    pub fn report(&self) -> NodeReport {
+        match &self.role {
+            Role::Models => NodeReport {
+                models: self.models.status(),
+                ai_nodes: Vec::new(),
+            },
+            Role::Client(dispatcher) => NodeReport {
+                models: Vec::new(),
+                ai_nodes: dispatcher.status(),
+            },
+        }
     }
 
     fn error(&self, error: String) {
@@ -295,6 +376,32 @@ impl Default for ClassifyRuntime {
         Self::new()
     }
 }
+
+/// What a node writes about itself (module rule 10).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeReport {
+    /// An AI node's model slots.
+    #[serde(default)]
+    pub models: Vec<SlotStatus>,
+    /// A node without models: the AI nodes it asks and their breakers.
+    #[serde(default)]
+    pub ai_nodes: Vec<NodeState>,
+}
+
+/// One node of the cluster as the status shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterNode {
+    pub node: String,
+    pub hostname: String,
+    pub holds_models: bool,
+    pub seen_at: i64,
+    pub report: NodeReport,
+}
+
+/// Rows older than this are left out of the status.
+pub const NODE_SEEN_WITHIN: i64 = 120;
 
 /// The zero-shot model on the blocking pool, with the time limit.
 struct ModelCategorizer {
@@ -470,6 +577,12 @@ pub struct ClassifyStatus {
     pub oldest_pending: Option<i64>,
     /// Recent worker errors, oldest first: (Unix time, text).
     pub errors: Vec<(i64, String)>,
+    /// Whether this node holds the models (an AI node).
+    pub holds_models: bool,
+    /// A node without models: the AI nodes it asks and their breakers.
+    pub ai_nodes: Vec<NodeState>,
+    /// Every node seen in the last [`NODE_SEEN_WITHIN`] seconds.
+    pub nodes: Vec<ClusterNode>,
 }
 
 /// The test endpoint's answer: nothing stored.
@@ -514,17 +627,35 @@ impl Mail {
     }
 
     /// Keeps this node's models in line with the settings and works the
-    /// category queue, every [`TICK`]. Run it on every node: it also loads
-    /// the phishing model the `llm` analyzer of this node uses.
+    /// category queue, every [`TICK`] (module rules 9, 10). Run it on every
+    /// node: a node without models only reports itself.
     pub async fn run_classify(
         self,
         spam: Arc<SpamRuntime>,
         classify: Arc<ClassifyRuntime>,
         node: String,
+        hostname: String,
     ) {
+        let worker = self.classify_worker(&spam, &classify, &node);
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.classify_round(&spam, &classify, &worker, &node, &hostname)
+                .await;
+        }
+    }
+
+    /// The category worker of this node.
+    pub fn classify_worker(
+        &self,
+        spam: &Arc<SpamRuntime>,
+        classify: &Arc<ClassifyRuntime>,
+        node: &str,
+    ) -> Worker {
         let engine = spam.engine.clone();
         let settings: Arc<SettingsSource> = Arc::new(move || engine.settings().0);
-        let worker = Worker::new(
+        Worker::new(
             Arc::new(MailIo {
                 mail: self.clone(),
                 settings: settings.clone(),
@@ -532,26 +663,50 @@ impl Mail {
             Arc::new(ModelCategorizer {
                 models: classify.models.clone(),
             }),
-            settings.clone(),
+            settings,
             Arc::new(unix_now),
             format!("{node}/{:x}", random_u64()),
-        );
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        )
+    }
+
+    /// One round of [`Mail::run_classify`]: report this node, and on an AI
+    /// node only, bring the models in line and work the queue.
+    pub async fn classify_round(
+        &self,
+        spam: &SpamRuntime,
+        classify: &ClassifyRuntime,
+        worker: &Worker,
+        node: &str,
+        hostname: &str,
+    ) {
         loop {
-            tick.tick().await;
-            classify.models.sync(&settings()).await;
-            loop {
-                match worker.run_once().await {
-                    Ok(round) if round.claimed > 0 && !round.stopped => {
-                        tracing::debug!(?round, "categories");
-                    }
-                    Ok(_) => break,
-                    Err(error) => {
-                        tracing::warn!(%error, "categories failed");
-                        classify.error(error);
-                        break;
-                    }
+            // Rule 10, also between the batches of a long backlog.
+            let report = ClassifyNodeRecord {
+                node: node.to_owned(),
+                hostname: hostname.to_owned(),
+                models: classify.holds_models(),
+                status: serde_json::to_string(&classify.report()).unwrap_or_default(),
+                seen_at: unix_now(),
+            };
+            if let Err(error) = self.store.spam().put_classify_node(&report).await {
+                tracing::debug!(%error, "could not record this node's models");
+            }
+            // Rule 9: a node without models never loads one nor claims a
+            // row.
+            if !classify.holds_models() {
+                return;
+            }
+            // The models follow the settings between batches too.
+            classify.models.sync(&spam.engine.settings().0).await;
+            match worker.run_once().await {
+                Ok(round) if round.claimed > 0 && !round.stopped => {
+                    tracing::debug!(?round, "categories");
+                }
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "categories failed");
+                    classify.error(error);
+                    break;
                 }
             }
         }
@@ -570,7 +725,27 @@ impl Mail {
             failed,
             oldest_pending,
         } = self.store.spam().classify_queue_stats().await?;
+        let nodes = self
+            .store
+            .spam()
+            .classify_nodes(unix_now() - NODE_SEEN_WITHIN)
+            .await?
+            .into_iter()
+            .map(|row| ClusterNode {
+                report: serde_json::from_str(&row.status).unwrap_or_default(),
+                node: row.node,
+                hostname: row.hostname,
+                holds_models: row.models,
+                seen_at: row.seen_at,
+            })
+            .collect();
         Ok(ClassifyStatus {
+            holds_models: classify.holds_models(),
+            ai_nodes: classify
+                .dispatcher()
+                .map(|d| d.status())
+                .unwrap_or_default(),
+            nodes,
             available: rp_classify::available(),
             enabled: settings.classify.enabled,
             analyzer_enabled: settings.analyzer_enabled(rp_spam::catalog::LLM),
@@ -598,9 +773,12 @@ impl Mail {
         raw: Vec<u8>,
     ) -> ClassifyTest {
         let settings = spam.engine.settings().0;
+        let started = std::time::Instant::now();
+        if let Some(dispatcher) = classify.dispatcher() {
+            return remote_test(dispatcher, &settings, raw, started).await;
+        }
         let zero_shot = classify.models.get(Which::ZeroShot);
         let phishing = classify.models.get(Which::Phishing);
-        let started = std::time::Instant::now();
         let work = tokio::task::spawn_blocking(move || {
             let view = MessageView::parse(&raw, &settings.limits);
             let c = &settings.classify;
@@ -645,6 +823,55 @@ impl Mail {
             errors,
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+}
+
+/// The test of a node without models: the phishing score from an AI
+/// node, as a console test (it does not touch the breakers); categories
+/// only run on the AI nodes.
+async fn remote_test(
+    dispatcher: &Dispatcher,
+    settings: &Settings,
+    raw: Vec<u8>,
+    started: std::time::Instant,
+) -> ClassifyTest {
+    let limits = settings.limits.clone();
+    let max_tokens = settings.classify.phishing_max_tokens;
+    let text = tokio::task::spawn_blocking(move || {
+        let view = MessageView::parse(&raw, &limits);
+        message_text(&view.subject, view.body_text(), max_tokens)
+    })
+    .await
+    .unwrap_or_default();
+    let mut errors = vec!["categories run on the AI nodes; this node holds no models".to_owned()];
+    if text.is_empty() {
+        errors.push("phishing: the message has no text to score".into());
+        return ClassifyTest {
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            phishing: None,
+            errors,
+            duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+    let question = Question { text, max_tokens };
+    let budget = rp_spam::remote::request_timeout(settings);
+    let phishing = match dispatcher
+        .score(&question, budget, budget, rp_spam::Purpose::Test, 0)
+        .await
+    {
+        Ok(score) => Some(score),
+        Err(error) => {
+            errors.push(format!("phishing: {error}"));
+            None
+        }
+    };
+    ClassifyTest {
+        categories: Vec::new(),
+        keywords: Vec::new(),
+        phishing,
+        errors,
+        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
     }
 }
 
@@ -783,5 +1010,122 @@ mod tests {
             .await;
         assert_eq!(test.keywords, vec!["rp-invoices"]);
         assert_eq!(test.errors, vec!["the phishing model is not loaded"]);
+    }
+
+    /// Module rules 9 and 10: a node without models loads none and claims
+    /// nothing, while an AI node loads what the settings want and works
+    /// the queue; both report themselves.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_ai_node_loads_models_and_works_the_queue() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let store = rp_store_postgres::testing::store().await;
+        let mail = Mail::new(
+            Arc::new(store),
+            Arc::new(FsBlobStore::new(dir.path().join("blobs"))),
+        );
+        let org = mail.create_org("o").await.unwrap();
+        mail.add_domain(org, "example.org").await.unwrap();
+        let ana = mail
+            .create_user(org, "ana@example.org", "Ana", "pw-123456789".into())
+            .await
+            .unwrap();
+        let counting = |loads: Arc<AtomicUsize>| {
+            Arc::new(Models::with_loader(Arc::new(
+                move |_: &Path, _: &LoadOptions| -> Result<Arc<dyn TextModel>, _> {
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(FakeModel::nli(|_, h| {
+                        if h.contains("invoice") { 0.95 } else { 0.05 }
+                    })))
+                },
+            )))
+        };
+        let mut settings = Settings::default();
+        settings.classify.enabled = true;
+        settings.analyzers.insert(
+            rp_spam::catalog::LLM.into(),
+            rp_spam::settings::AnalyzerSettings {
+                enabled: true,
+                observe: true,
+                ..Default::default()
+            },
+        );
+
+        let client_loads = Arc::new(AtomicUsize::new(0));
+        let transport =
+            rp_spam::remote::http::HttpTransport::new(&["http://127.0.0.1:9".to_owned()], [0; 32])
+                .unwrap();
+        let dispatcher = Arc::new(Dispatcher::new(
+            vec!["http://127.0.0.1:9".into()],
+            Arc::new(transport),
+            Arc::new(rp_spam::breaker::SystemClock::default()),
+            None,
+        ));
+        let client = Arc::new(ClassifyRuntime::client_with_models(
+            dispatcher,
+            counting(client_loads.clone()),
+        ));
+        let client_spam = Arc::new(SpamRuntime::new(vec![client.analyzer()]));
+        client_spam.engine.set_settings(settings.clone(), 1);
+        assert_eq!(client.analyzer().kind(), rp_spam::Kind::Io);
+
+        let raw = Arc::new(b"Subject: Your invoice\r\n\r\nThe invoice is attached.\r\n".to_vec());
+        let delivered = mail.deliver(&ana, raw).await.unwrap();
+        mail.queue_for_categories(&client_spam, ana.id, &[delivered.email_id])
+            .await;
+
+        let worker = mail.classify_worker(&client_spam, &client, "mx1/1/a");
+        for _ in 0..3 {
+            mail.classify_round(&client_spam, &client, &worker, "mx1/1/a", "mx1")
+                .await;
+        }
+        assert_eq!(
+            client_loads.load(Ordering::SeqCst),
+            0,
+            "no model on a client"
+        );
+        assert!(
+            client
+                .models
+                .status()
+                .iter()
+                .all(|s| !s.wanted && !s.loaded)
+        );
+        let status = mail.classify_status(&client_spam, &client).await.unwrap();
+        assert_eq!((status.pending, status.done), (1, 0), "nothing claimed");
+        assert!(!status.holds_models);
+        assert_eq!(status.ai_nodes[0].breaker, "closed");
+
+        let ai_loads = Arc::new(AtomicUsize::new(0));
+        let ai = Arc::new(ClassifyRuntime::with_models(counting(ai_loads.clone())));
+        let ai_spam = Arc::new(SpamRuntime::new(vec![ai.analyzer()]));
+        ai_spam.engine.set_settings(settings, 1);
+        assert_eq!(ai.analyzer().kind(), rp_spam::Kind::Cpu);
+        let worker = mail.classify_worker(&ai_spam, &ai, "ai1/1/b");
+        mail.classify_round(&ai_spam, &ai, &worker, "ai1/1/b", "ai1")
+            .await;
+        assert_eq!(
+            ai_loads.load(Ordering::SeqCst),
+            2,
+            "both models on the AI node"
+        );
+        let status = mail.classify_status(&ai_spam, &ai).await.unwrap();
+        assert_eq!((status.pending, status.done), (0, 1));
+        assert!(status.holds_models);
+        let email = mail
+            .email(ana.id, delivered.email_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(email.keywords, vec!["rp-invoices"]);
+        // Both nodes are in the cluster's view.
+        let nodes: Vec<_> = status
+            .nodes
+            .iter()
+            .map(|n| (n.hostname.as_str(), n.holds_models))
+            .collect();
+        assert_eq!(nodes, vec![("ai1", true), ("mx1", false)]);
+        assert_eq!(status.nodes[0].report.models.len(), 2);
+        assert_eq!(status.nodes[1].report.ai_nodes[0].url, "http://127.0.0.1:9");
     }
 }

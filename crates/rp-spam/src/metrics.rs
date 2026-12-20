@@ -96,6 +96,24 @@ pub struct Snapshot {
     /// Gauges set by their owners: entries, hits, misses per cache.
     pub caches: BTreeMap<String, CacheStats>,
     pub model_version: i64,
+    /// Requests to each AI node by a node without models, and its
+    /// breaker (docs/classify.md 1).
+    pub ai_nodes: BTreeMap<String, AiNodeStats>,
+    /// Delivery analyses left without the phishing model because no AI
+    /// node answered.
+    pub ai_unavailable: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct AiNodeStats {
+    /// Answered with a score.
+    pub ok: u64,
+    /// Answered that it did not run the model (busy, no model loaded).
+    pub skipped: u64,
+    /// No answer: no connection, too late, an error.
+    pub failed: u64,
+    /// 0 closed, 1 half-open, 2 open.
+    pub breaker: u8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -194,6 +212,26 @@ impl Metrics {
 
     pub fn model_version(&self, version: i64) {
         self.with(|s| s.model_version = version);
+    }
+
+    /// One request to an AI node: `ok`, `skipped` or `failed`.
+    pub fn ai_node_request(&self, node: &str, outcome: &str) {
+        self.with(|s| {
+            let stats = s.ai_nodes.entry(node.to_owned()).or_default();
+            match outcome {
+                "ok" => stats.ok += 1,
+                "skipped" => stats.skipped += 1,
+                _ => stats.failed += 1,
+            }
+        });
+    }
+
+    pub fn ai_node_breaker(&self, node: &str, state: u8) {
+        self.with(|s| s.ai_nodes.entry(node.to_owned()).or_default().breaker = state);
+    }
+
+    pub fn ai_node_unavailable(&self) {
+        self.with(|s| s.ai_unavailable += 1);
     }
 
     /// Prometheus text exposition format 0.0.4.
@@ -304,6 +342,30 @@ impl Metrics {
                 c.misses
             );
         }
+        out.push_str("# HELP rustpost_spam_ai_node_requests_total Requests to AI nodes, by result.\n# TYPE rustpost_spam_ai_node_requests_total counter\n");
+        for (node, a) in &s.ai_nodes {
+            let node = label(node);
+            for (result, n) in [("ok", a.ok), ("skipped", a.skipped), ("failed", a.failed)] {
+                let _ = writeln!(
+                    out,
+                    "rustpost_spam_ai_node_requests_total{{node=\"{node}\",result=\"{result}\"}} {n}"
+                );
+            }
+        }
+        out.push_str("# HELP rustpost_spam_ai_node_breaker_state 0 closed, 1 half-open, 2 open.\n# TYPE rustpost_spam_ai_node_breaker_state gauge\n");
+        for (node, a) in &s.ai_nodes {
+            let _ = writeln!(
+                out,
+                "rustpost_spam_ai_node_breaker_state{{node=\"{}\"}} {}",
+                label(node),
+                a.breaker
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP rustpost_spam_ai_unavailable_total Messages analyzed without the phishing model because no AI node answered.\n# TYPE rustpost_spam_ai_unavailable_total counter\nrustpost_spam_ai_unavailable_total {}",
+            s.ai_unavailable
+        );
         let _ = writeln!(
             out,
             "# HELP rustpost_spam_model_version Active statistical model version.\n# TYPE rustpost_spam_model_version gauge\nrustpost_spam_model_version {}",
