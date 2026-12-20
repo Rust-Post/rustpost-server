@@ -877,6 +877,20 @@ fn inbound<'a>(raw: &'a [u8], from: &'a str, rcpt: &'a str) -> Inbound<'a> {
     }
 }
 
+/// Files under `dir`, at any depth.
+fn files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let path = e.path();
+            if path.is_dir() { files(&path) } else { 1 }
+        })
+        .sum()
+}
+
 async fn activate(mail: &Mail, account: &Account, script: &str) -> ScriptMeta {
     let name = format!("rules{}", mail.scripts(account).await.unwrap().len());
     let (meta, _) = mail
@@ -986,6 +1000,118 @@ async fn creating_a_refused_name_fails_the_script() {
     // The message and the notice of the error; no mailbox was made.
     assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
     assert_eq!(mail.mailboxes(ana.id).await.unwrap().len(), before);
+}
+
+/// docs/quota.md 1, rule 6: the server's notice of a script error is
+/// stored even in a full mailbox, as the inbound message it is about.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_error_notice_reaches_a_full_mailbox() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require [\"fileinto\", \"mailbox\"];\r\nfileinto :create \"Cafe\u{301}\";\r\n",
+    )
+    .await;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(0)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let outcome = mail
+        .deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.trace.result, "error");
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
+}
+
+/// Rule 5: local mail is refused whole when it does not fit, filters and
+/// all; inbound SMTP mail is not (rule 4 decided at RCPT).
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mail_meets_the_quota_and_inbound_mail_does_not() {
+    let (dir, mail, ana) = mail().await;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(10)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(TO_ANA, "eva@example.org", "ana@example.org")
+    };
+    let error = mail.deliver_inbound(&ana, &local).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
+    // Rule 3: no bytes written for it either, nor for a refused APPEND.
+    assert_eq!(files(&dir.path().join("blobs")), 0);
+    let inbox = mail.mailbox(ana.id, "INBOX").await.unwrap().unwrap();
+    let raw = Arc::new(b"Subject: x\r\n\r\nmore than ten octets\r\n".to_vec());
+    let error = mail.append(&ana, inbox.id, raw, 0, None).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(files(&dir.path().join("blobs")), 0);
+    let dsn = Inbound {
+        source: InboundSource::Dsn,
+        ..inbound(TO_ANA, "", "ana@example.org")
+    };
+    mail.deliver_inbound(&ana, &dsn).await.unwrap();
+    mail.deliver_inbound(&ana, &inbound(TO_ANA, "eva@remote.test", "ana@example.org"))
+        .await
+        .unwrap();
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 2);
+}
+
+/// The store decides, not the check before the bytes are written: a
+/// filter that files local mail twice with different flags stores two
+/// copies, which the check for one copy lets through and the store
+/// refuses whole (rules 2, 3 and 5).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_refuses_local_copies_that_do_not_fit_together() {
+    let (_dir, mail, ana) = mail().await;
+    activate(
+        &mail,
+        &ana,
+        "require [\"fileinto\", \"imap4flags\", \"mailbox\"];\r\n\
+         fileinto :create :flags \"\\\\Flagged\" \"A\";\r\n\
+         fileinto :create :flags \"$x\" \"B\";\r\n",
+    )
+    .await;
+    let size = TO_ANA.len() as u64;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(size * 3 / 2)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(TO_ANA, "eva@example.org", "ana@example.org")
+    };
+    let error = mail.deliver_inbound(&ana, &local).await.unwrap_err();
+    assert_eq!(error.refusal(), Some(rp_store::Refusal::OverQuota));
+    assert_eq!(mail.quota(ana.id).await.unwrap().used, 0);
+}
+
+/// Rules 2 and 5 refuse a write: local mail that a full account's
+/// filter discards or only redirects stores nothing, so it goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mail_that_stores_nothing_needs_no_room() {
+    let (_dir, mail, ana) = mail().await;
+    let update = crate::admin::UserUpdate {
+        quota_bytes: Some(Some(0)),
+        ..Default::default()
+    };
+    mail.update_user(None, ana.id, update).await.unwrap();
+    let local = Inbound {
+        source: InboundSource::Local,
+        ..inbound(TO_ANA, "eva@example.org", "ana@example.org")
+    };
+    activate(&mail, &ana, "redirect \"bo@else.test\";\r\n").await;
+    let outcome = mail.deliver_inbound(&ana, &local).await.unwrap();
+    assert_eq!(outcome.queue_ids.len(), 1, "the redirect went out");
+    activate(&mail, &ana, "discard;\r\n").await;
+    let outcome = mail.deliver_inbound(&ana, &local).await.unwrap();
+    assert!(outcome.discarded);
+    assert_eq!(folder(&mail, &ana, "INBOX").await.0, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

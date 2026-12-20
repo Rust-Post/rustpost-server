@@ -5,7 +5,7 @@
 use crate::ids;
 use crate::request::{Ctx, MethodError, set_error, unix_now};
 use rp_core::{BlobHash, EmailId, MailboxId, domain_of, normalize_address};
-use rp_mail::{KeywordSet, Placement, keyword};
+use rp_mail::{KeywordSet, Placement, Refusal, keyword};
 use rp_mime::{Attachment, Body, Mailbox, Message};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -154,14 +154,18 @@ async fn create_one(
     };
     let raw = rp_mime::build(&message);
     let size = raw.len();
-    let email_id = store(
+    let email_id = match store(
         ctx,
         raw,
         &draft.mailboxes,
         draft.keywords,
         draft.received_at,
     )
-    .await?;
+    .await?
+    {
+        Ok(email_id) => email_id,
+        Err(error) => return Ok(Err(error)),
+    };
     for hash in uploads {
         ctx.mail
             .keep_upload(ctx.account.id, &hash, email_id)
@@ -180,6 +184,11 @@ async fn create_one(
 /// the store can fail here. Shared by `Email/set` `create` and
 /// `Email/import`.
 ///
+/// A message that does not fit in the account's quota is the SetError
+/// `overQuota` (RFC 8620 5.3) for this email alone: the store rolled the
+/// whole write back, and the other emails of the call go on
+/// (docs/quota.md 4). Any other failure fails the method.
+///
 /// One transaction, not the message and then a change to it: a change
 /// made in between by another session (keywords up to the limit, a
 /// mailbox deleted) could refuse the second step after the message was
@@ -190,7 +199,7 @@ pub(crate) async fn store(
     mailboxes: &[MailboxId],
     keywords: KeywordSet,
     received_at: Option<i64>,
-) -> Result<EmailId, MethodError> {
+) -> Result<SetResult<EmailId>, MethodError> {
     let (first, others) = mailboxes
         .split_first()
         .ok_or_else(|| MethodError::new("serverFail", "an email without a mailbox"))?;
@@ -200,11 +209,24 @@ pub(crate) async fn store(
         keywords,
         internal_date: received_at,
     };
-    let delivered = ctx
+    match ctx
         .mail
         .append_to(ctx.account, placement, Arc::new(raw))
-        .await?;
-    Ok(delivered.email_id)
+        .await
+    {
+        Ok(delivered) => Ok(Ok(delivered.email_id)),
+        Err(error) if error.refusal() == Some(Refusal::OverQuota) => Ok(Err(over_quota())),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The SetError for an email that does not fit in the quota.
+fn over_quota() -> Value {
+    set_error(
+        "overQuota",
+        "the mailbox is full: delete mail to make room",
+        &[],
+    )
 }
 
 /// The parts of a new email that need no blob.

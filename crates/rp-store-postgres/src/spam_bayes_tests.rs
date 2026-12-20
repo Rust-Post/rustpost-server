@@ -603,6 +603,7 @@ async fn mailbox_pages_follow_uids() {
                 imip: false,
                 crypto_inbox: false,
                 autocrypt_from: None,
+                quota: rp_store::QuotaCheck::Exempt,
             })
             .await
             .unwrap();

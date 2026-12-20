@@ -605,25 +605,31 @@ impl Queue {
         .into_bytes();
         copy.extend_from_slice(&raw);
         let copy = Arc::new(copy);
-        let mut delivered = Vec::new();
+        // Each account's outcome in this attempt, by account.
+        let mut attempted: Vec<(rp_core::AccountId, Outcome)> = Vec::new();
         let mut outcomes = Vec::with_capacity(rcpts.len());
         for rcpt in rcpts {
             let outcome = match self.mail.lookup_recipient(&normalize_address(rcpt)).await {
-                // Two aliases of one account get one copy.
-                Ok(Some(account)) if delivered.contains(&account.id) => {
-                    Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
+                // Two aliases of one account get one copy, and share what
+                // happened to it: delivered, refused, or waiting (for room,
+                // docs/quota.md 1, rule 5) all the same.
+                Ok(Some(account))
+                    if let Some((_, earlier)) =
+                        attempted.iter().find(|(id, _)| *id == account.id) =>
+                {
+                    earlier.clone()
                 }
                 Ok(Some(account)) => {
-                    match self.deliver_filtered(message, rcpt, &account, &copy).await {
-                        Ok(outcome) => {
-                            delivered.push(account.id);
-                            outcome
-                        }
+                    let outcome = match self.deliver_filtered(message, rcpt, &account, &copy).await
+                    {
+                        Ok(outcome) => outcome,
                         Err(error) => {
                             tracing::error!(%error, %rcpt, "local delivery failed");
                             Outcome::temporary("4.3.0", "local delivery failed")
                         }
-                    }
+                    };
+                    attempted.push((account.id, outcome.clone()));
+                    outcome
                 }
                 Ok(None) => Outcome::permanent("5.1.1", "no such user here"),
                 Err(error) => {
@@ -655,7 +661,18 @@ impl Queue {
             verdict: None,
             trace: Some(message.id.clone()),
         };
-        let outcome = self.mail.deliver_inbound(account, &inbound).await?;
+        let outcome = match self.mail.deliver_inbound(account, &inbound).await {
+            Ok(outcome) => outcome,
+            // Nothing was stored: local mail waits for room on the queue's
+            // schedule (docs/quota.md 1, rule 5).
+            Err(error) if error.refusal() == Some(rp_mail::Refusal::OverQuota) => {
+                return Ok(Outcome {
+                    detail: "452 4.2.2 mailbox full".into(),
+                    ..Outcome::temporary("4.2.2", "mailbox full")
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(match outcome.rejected {
             Some(reject) => Outcome::local(Class::Permanent, "5.7.1", &reject.smtp_text()),
             None if outcome.discarded => Outcome::local(

@@ -2,7 +2,7 @@
 //! (RFC 8620 §3).
 
 use crate::{
-    CALENDARS, CONTACTS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, RUSTPOST_CALENDARS,
+    CALENDARS, CONTACTS, CORE, MAIL, MAX_CALLS_IN_REQUEST, PRINCIPALS, QUOTA, RUSTPOST_CALENDARS,
     RUSTPOST_CONTACTS, RUSTPOST_CRYPTO, RUSTPOST_NOTES, RUSTPOST_SIEVE, RequestError, SIEVE,
     SUBMISSION, VACATION_RESPONSE,
 };
@@ -36,6 +36,8 @@ pub(crate) struct Using {
     pub rustpost_sieve: bool,
     /// docs/virtual-folders.md 7; with `mail`.
     pub notes: bool,
+    /// RFC 9425 (docs/quota.md 4).
+    pub quota: bool,
 }
 
 pub(crate) struct Request {
@@ -65,7 +67,7 @@ impl Request {
         let (mut contacts, mut rustpost_contacts) = (false, false);
         let mut crypto = false;
         let (mut sieve, mut vacation, mut rustpost_sieve) = (false, false, false);
-        let mut notes = false;
+        let (mut notes, mut quota) = (false, false);
         for capability in using {
             match capability.as_str() {
                 Some(CORE) => using_core = true,
@@ -81,6 +83,7 @@ impl Request {
                 Some(VACATION_RESPONSE) => vacation = true,
                 Some(RUSTPOST_SIEVE) => rustpost_sieve = true,
                 Some(RUSTPOST_NOTES) => notes = true,
+                Some(QUOTA) => quota = true,
                 Some(other) => {
                     return Err(RequestError {
                         status: 400,
@@ -141,6 +144,7 @@ impl Request {
                 vacation,
                 rustpost_sieve,
                 notes: notes && using_mail,
+                quota,
             },
             calls,
             created_ids,

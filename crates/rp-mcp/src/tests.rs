@@ -3235,3 +3235,40 @@ async fn moves_through_mcp_never_queue_spam_feedback() {
         .unwrap();
     assert!(rows.is_empty(), "{rows:?}");
 }
+
+/// docs/quota.md 3 and 4: a note that does not fit is refused with a
+/// message the assistant can relay, and writes nothing; a note replacing
+/// the client's own frees the old one's room first.
+#[tokio::test]
+async fn a_note_must_fit_in_the_quota() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    let keyed =
+        |title: &str| json!({ "kind": "summary", "title": title, "body": "x", "key": "daily" });
+    let first = env.note(keyed("one")).await;
+    let used = env.mail.quota(env.ana.id).await.unwrap().used;
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(Some(used + 50)),
+        ..Default::default()
+    };
+    env.mail
+        .update_user(None, env.ana.id, update)
+        .await
+        .unwrap();
+
+    let second = env.note(keyed("two")).await;
+    assert_eq!(second["replaced"], first["id"]);
+
+    let state = env.mail.state(env.ana.id, "email").await.unwrap();
+    let error = env
+        .note_error(
+            "grant-c",
+            json!({ "kind": "note", "title": "more", "body": "x" }),
+        )
+        .await;
+    assert_eq!(
+        error,
+        "The user's mailbox is full: the note does not fit in their quota. Nothing was written."
+    );
+    assert_eq!(env.mail.state(env.ana.id, "email").await.unwrap(), state);
+}

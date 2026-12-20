@@ -362,6 +362,46 @@ async fn quarantined_mail_is_held_and_released_once() {
     assert!(server.mail.quarantined_message(&held[0].id).await.is_err());
 }
 
+/// docs/quota.md 1, rules 4 and 6, with the content filter: a copy held
+/// in quarantine is not in a mailbox, so its recipient takes the message,
+/// and a full mailbox of another recipient gets its copy past the limit
+/// instead of making the sender try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantined_copy_takes_the_message_for_a_full_mailbox() {
+    let server = server(json!({ "quarantineThreshold": 8.0 })).await;
+    server
+        .mail
+        .put_spam_preference(server.ben.id, json!({ "quarantine": false }))
+        .await
+        .unwrap();
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(Some(10)),
+        ..Default::default()
+    };
+    server
+        .mail
+        .update_user(None, server.ben.id, update)
+        .await
+        .unwrap();
+    let mut c = Smtp::connect(&server).await;
+    let reply = c
+        .message(&["ana@example.org", "ben@example.org"], "Bad S=9", "")
+        .await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let held = server
+        .mail
+        .quarantined(QuarantineQuery {
+            limit: 10,
+            ..QuarantineQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].rcpt, "ana@example.org");
+    assert_eq!(stored(&server, &server.ben, "Junk").await.len(), 1);
+    assert!(server.mail.quota(server.ben.id).await.unwrap().used > 10);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rspamd_failures_follow_the_failure_policy() {
     let server =

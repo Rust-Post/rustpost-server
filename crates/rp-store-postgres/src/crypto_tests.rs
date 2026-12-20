@@ -695,6 +695,7 @@ async fn autocrypt_state_follows_writes_and_delivery_queues_known_peers() {
         imip: false,
         crypto_inbox: flag,
         autocrypt_from: from.map(str::to_owned),
+        quota: rp_store::QuotaCheck::Enforce,
     };
     let flagged = store.deliver(email(true, None)).await.unwrap();
     let known = store
@@ -800,6 +801,7 @@ async fn concurrent_inbox_claims_never_share_a_row() {
                 imip: false,
                 crypto_inbox: true,
                 autocrypt_from: None,
+                quota: rp_store::QuotaCheck::Enforce,
             })
             .await
             .unwrap();
@@ -1072,6 +1074,7 @@ async fn deleting_an_account_leaves_no_crypto_rows() {
             imip: false,
             crypto_inbox: true,
             autocrypt_from: None,
+            quota: rp_store::QuotaCheck::Enforce,
         })
         .await
         .unwrap();
