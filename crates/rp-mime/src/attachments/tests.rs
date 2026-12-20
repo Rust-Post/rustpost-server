@@ -6556,6 +6556,242 @@ fn encoded_words_in_fields_only_the_sweep_reads() {
     );
 }
 
+/// A ZIP of one stored entry holding `data`, named by its local header and
+/// by a central header for each other name, in that order.
+fn entry_named(names: &[&str], data: &[u8]) -> Vec<u8> {
+    let mut out = local_with(names[0], 0, 0, data);
+    let directory = out.len();
+    for name in names {
+        out.extend(central_for(name, data.len() as u32, 0));
+    }
+    let size = (out.len() - directory) as u32;
+    out.extend(end_record(names.len() as u16, size, directory as u32));
+    out
+}
+
+#[test]
+fn each_name_of_an_entry_claims_whatever_their_order() {
+    // Review of #42: the first name that gave a kind decided it, so a
+    // `.rar`, which only counts under blockEncrypted, hid the `.zip`.
+    let both = [["x.zip", "x.rar"], ["x.rar", "x.zip"]];
+    for names in both {
+        let archive = entry_named(&names, b"not an archive");
+        for policy in [Policy::builtin(), strict()] {
+            assert_eq!(
+                scan_one("a.zip", &archive, &policy).map(|(kind, _)| kind),
+                Some(RefusalKind::Unchecked),
+                "{names:?}"
+            );
+        }
+        // A real ZIP is one, and is no RAR: that claim fails only where
+        // passwords matter.
+        let archive = entry_named(&names, &zip(&[file("a.txt", b"x")]));
+        assert_eq!(scan_one("a.zip", &archive, &Policy::builtin()), None);
+        assert_eq!(
+            scan_one("a.zip", &archive, &strict()).map(|(kind, _)| kind),
+            Some(RefusalKind::Unchecked),
+            "{names:?}"
+        );
+        // Nested deeper than rule 2 opens, where the claim alone decides.
+        let mut deep = entry_named(&names, b"not an archive");
+        for _ in 0..MAX_NESTING - 2 {
+            deep = zip(&[file("in.zip", &deep)]);
+        }
+        assert_eq!(
+            scan_one("a.zip", &deep, &Policy::builtin()).map(|(kind, _)| kind),
+            Some(RefusalKind::Unchecked),
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reading_at_the_raw_offset_claims_whatever_its_place() {
+    // Review of 7899eee: one central header reaches the local header at 0
+    // only as it is, a later one by the shift of a directory around it
+    // alone, and an entry only at its raw offset makes the first a
+    // reading. Whichever of the two is the `.zip`, its data is none.
+    let mut inner = local_with("i.txt", 0, 0, b"hi");
+    let directory = inner.len();
+    inner.extend(central_for("i.txt", 2, 0));
+    let size = (inner.len() - directory) as u32;
+    inner.extend(end_record(1, size, directory as u32));
+    let len = inner.len() as u32;
+    for [by_raw, by_shift] in [["x.zip", "x.rar"], ["x.rar", "x.zip"]] {
+        let mut data = local_with("a", 0, 0, &vec![b'j'; inner.len()]);
+        let shift = data.len();
+        data.extend(local_with("b", 0, 0, &inner));
+        let only_raw = data.len();
+        data.extend(local_with("t.txt", 0, 0, b"hi"));
+        let directory = data.len();
+        data.extend(central_for("t.txt", 2, only_raw as u32));
+        data.extend(central_for(by_raw, len, 0));
+        let second = data.len();
+        data.extend(central_for(by_shift, len, 0));
+        let size = (data.len() - directory) as u32;
+        data.extend(end_record(3, size, (directory - shift) as u32));
+        let size = (data.len() - second) as u32;
+        data.extend(end_record(1, size, second as u32));
+        assert_eq!(
+            scan_one("a.bin", &data, &Policy::builtin()).map(|(kind, _)| kind),
+            Some(RefusalKind::Unchecked),
+            "{by_raw} at its raw offset"
+        );
+    }
+}
+
+#[test]
+fn no_source_of_a_claim_takes_anothers_place() {
+    let kind = |refusal: Option<(RefusalKind, String)>| refusal.map(|(kind, _)| kind);
+    let unchecked = Some(RefusalKind::Unchecked);
+    let p = Policy::builtin();
+    // A name read whole and cut at its NUL (rule 1): each reading claims.
+    for name in ["x.rar\0.zip", "x.zip\0.rar"] {
+        let archive = entry_named(&[name], b"not an archive");
+        assert_eq!(kind(scan_one("a.zip", &archive, &p)), unchecked, "{name:?}");
+    }
+    // An entry's first bytes do not answer for its name.
+    let archive = entry_named(&["x.zip"], b"Rar!\x1a\x07\x00 and no ZIP");
+    assert_eq!(kind(scan_one("a.zip", &archive, &p)), unchecked);
+    // An AppleDouble name claims nothing, for itself only: the entry's
+    // other name does, also that its data is there.
+    for names in [["._x.zip", "x.zip"], ["x.zip", "._x.zip"]] {
+        let archive = entry_named(&names, b"not an archive");
+        assert_eq!(
+            kind(scan_one("a.zip", &archive, &p)),
+            unchecked,
+            "{names:?}"
+        );
+    }
+    for names in [["._x.zip", "__MACOSX/x.zip"], ["._x.zip", "x.txt"]] {
+        let archive = entry_named(&names, b"not an archive");
+        assert_eq!(scan_one("a.zip", &archive, &p), None, "{names:?}");
+    }
+    for (name, other) in [("._x.txt", "x.txt"), ("x.txt", "._x.txt")] {
+        let mut missing = central_for(name, 5, 1_000_000);
+        let mut field = vec![0x75, 0x70, 5 + other.len() as u8, 0, 1, 0, 0, 0, 0];
+        field.extend_from_slice(other.as_bytes());
+        missing[30..32].copy_from_slice(&(field.len() as u16).to_le_bytes());
+        missing.extend(field);
+        let mut archive = local_with("a.txt", 0, 0, b"x");
+        let directory = archive.len() as u32;
+        archive.extend(&missing);
+        archive.extend(end_record(1, missing.len() as u32, directory));
+        assert_eq!(kind(scan_one("a.zip", &archive, &p)), unchecked, "{name}");
+    }
+    // A part's names, its type and its first bytes.
+    let part = |fields: &str, body: &str| {
+        let raw = eml(&format!(
+            "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b0\n\n--b0\n\
+             {fields}\n\n{body}\n--b0--\n"
+        ));
+        kind(kind_name(scan(&raw, &p)))
+    };
+    for [first, second] in [["x.zip", "x.rar"], ["x.rar", "x.zip"]] {
+        let fields = format!(
+            "Content-Type: application/octet-stream; name=\"{first}\"\n\
+             Content-Disposition: attachment; filename=\"{second}\""
+        );
+        assert_eq!(part(&fields, "not an archive"), unchecked, "{fields}");
+    }
+    let typed = "Content-Type: application/zip; name=\"x.rar\"";
+    assert_eq!(part(typed, "not an archive"), unchecked);
+    let rar = "Content-Type: application/octet-stream; name=\"x.rar\"";
+    assert_eq!(part(rar, "PK\u{3}\u{4}"), unchecked);
+    assert_eq!(part(rar, "not an archive"), None);
+}
+
+#[test]
+fn a_verdict_does_not_depend_on_the_order_of_the_names() {
+    // For random names and data, under both policies: every order of the
+    // names gives one verdict, and it is a refusal exactly when one of the
+    // names alone is refused.
+    let seed = std::env::var("NAME_ORDER_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            now.unwrap().as_nanos() as u64 | 1
+        });
+    let mut rng = Rng(seed);
+    let pool = [
+        "x.zip",
+        "x.rar",
+        "x.7z",
+        "x.txt",
+        "x",
+        "._x.zip",
+        "__MACOSX/x.rar",
+        "d/",
+        "x.zip\0.rar",
+        "x.7z::$DATA",
+        "x.exe",
+    ];
+    let contents: Vec<Vec<u8>> = vec![
+        b"not an archive".to_vec(),
+        b"PK\x03\x04 and no more".to_vec(),
+        b"Rar!\x1a\x07\x00 and no more".to_vec(),
+        b"\x00\x05\x16\x07 Finder data".to_vec(),
+        zip(&[file("a.txt", b"x")]),
+        rar5(false, false),
+        rar5(false, true),
+        fixture("plain-header.7z"),
+        fixture("aes-plain.7z"),
+    ];
+    let mime = |names: &[&str], data: &[u8]| {
+        let fields = [
+            ("Content-Type: application/octet-stream; name=", "\r\n"),
+            ("Content-Disposition: attachment; filename=", "\r\n"),
+            ("Content-Name: ", "\r\n"),
+        ];
+        let mut out = b"MIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=b0\r\n\r\n--b0\r\n"
+            .to_vec();
+        for ((field, end), name) in fields.iter().zip(names) {
+            out.extend(format!("{field}\"{name}\"{end}").into_bytes());
+        }
+        out.extend(b"Content-Transfer-Encoding: base64\r\n\r\n");
+        out.extend(STANDARD.encode(data).into_bytes());
+        out.extend(b"\r\n--b0--\r\n");
+        out
+    };
+    for step in 0..600 {
+        let count = 2 + rng.below(2) as usize;
+        let mut names: Vec<&str> = (0..count)
+            .map(|_| pool[rng.below(pool.len() as u64) as usize])
+            .collect();
+        let data = &contents[rng.below(contents.len() as u64) as usize];
+        let policy = [Policy::builtin(), strict()][rng.below(2) as usize].clone();
+        let in_zip = rng.below(2) == 0;
+        let verdict = |names: &[&str]| {
+            let refusal = if in_zip {
+                scan_one("a.zip", &entry_named(names, data), &policy)
+            } else {
+                kind_name(scan(&mime(names, data), &policy))
+            };
+            refusal.map(|(kind, _)| kind)
+        };
+        let alone: Vec<_> = names.iter().map(|n| verdict(&[n])).collect();
+        let first = verdict(&names);
+        let trace = format!(
+            "seed {seed} (NAME_ORDER_SEED), step {step}: {names:?} in a ZIP {in_zip}, \
+             {:?}..., {policy:?}",
+            &data[..8]
+        );
+        assert_eq!(
+            first.is_some(),
+            alone.iter().any(Option::is_some),
+            "{trace}: {first:?}, alone {alone:?}"
+        );
+        for _ in 0..count {
+            names.rotate_left(1);
+            assert_eq!(verdict(&names), first, "{trace}: now {names:?}");
+            names.swap(0, 1);
+            assert_eq!(verdict(&names), first, "{trace}: now {names:?}");
+        }
+    }
+}
+
 /// `locals` empty local headers, then central headers named `names`, all
 /// at offset 0, then an end record for each of `shifts`, of a directory
 /// around all the central headers that moves them by it.

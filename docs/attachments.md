@@ -94,7 +94,11 @@ as one.
    `.tar` or `.bin`, is still a ZIP to unzip and bsdtar), and when a
    policy has `blockEncrypted` for a RAR or 7z signature in its first MiB.
    What a name, a `Content-Type` or the first bytes claim is used only to
-   tell a damaged archive (rule 4) from a file that holds none; a RAR or
+   tell a damaged archive (rule 4) from a file that holds none. Each
+   counts, whatever the others say and in whatever order they come: a
+   file claims every kind of archive (ZIP, RAR, 7z) that one of its names,
+   its type or its first bytes gives, and each kind it claims must read
+   as one (a RAR or 7z under `blockEncrypted`). A RAR or
    7z signature further in that leads to no archive a reader could open
    holds no file, and is clean. Every
    entry of a ZIP is a file too, under every name it has. The scan does
@@ -162,7 +166,8 @@ as one.
    chance signature in a photo) only adds names and passwords: it claims
    nothing, and is opened for what it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
-   never claim an archive, whatever their names say; what they hold is
+   never claim an archive, whatever their names say (an entry that also
+   has another name claims what that one does); what they hold is
    still swept for names like any other bytes, as far as their deflate
    stream goes (as for any entry that claims nothing). So is a MIME part of type
    `application/applefile` (or with those first bytes), which Apple Mail's
