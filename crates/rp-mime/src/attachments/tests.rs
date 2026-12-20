@@ -3107,6 +3107,161 @@ fn the_scanners_working_memory_is_held() {
 }
 
 #[test]
+fn each_held_count_is_made() {
+    // Each count the scan keeps of what it holds, alone where it can be
+    // (the resident memory check bounds them only within a factor).
+    let peak_of = |f: &mut dyn FnMut()| {
+        cost::take_peak_held();
+        f();
+        cost::take_peak_held()
+    };
+    // A header block's lines and its fields.
+    let block = "a:b\r\n".repeat(1000);
+    let peak = peak_of(&mut || {
+        let _ = header::sweep(block.as_bytes(), &mut fresh());
+    });
+    assert!(
+        peak >= 16 * 1000 + 2 * block.len() + 1000 * header::FIELD_BYTES,
+        "{peak}"
+    );
+    // The parameters found, and the names they make while they are held.
+    let value: String = (0..1000).map(|i| format!("name=n{i:03};")).collect();
+    let peak = peak_of(&mut || {
+        let _ = header::parameters(&value, &mut fresh());
+    });
+    let made = 1000 * (header::PARAMETER_BYTES + 4) + 1000 * (NAME_OVERHEAD + 4);
+    assert!(peak >= made, "{peak} {made}");
+    // The set that drops duplicates.
+    let names: Vec<String> = (0..1000).map(|i| i.to_string()).collect();
+    let peak = peak_of(&mut || {
+        let _ = header::unique(names.clone());
+    });
+    assert!(peak >= cost::SET_ENTRY * 1000, "{peak}");
+    // A 7z's folder CRC flags.
+    let folders = 10_000;
+    let mut h = vec![0x01, 0x04, 0x07, 0x0B, 0xE0];
+    h.extend_from_slice(&(folders as u32).to_le_bytes()[..3]);
+    h.push(0x00);
+    for _ in 0..folders {
+        h.extend_from_slice(&[0x01, 0x01, 0x00]);
+    }
+    h.push(0x0C);
+    h.extend(std::iter::repeat_n(0x10u8, folders));
+    h.extend_from_slice(&[0x00, 0x00, 0x00]);
+    let archive = seven_z(&h);
+    let peak = peak_of(&mut || {
+        assert_eq!(sevenz::encrypted(&archive, &mut fresh()), Ok(false));
+    });
+    assert!(peak >= folders, "{peak}");
+    // A 7z header's decoder output, held up to its size while it writes,
+    // whether or not it gets there: 5,000 bytes stored, 10 there.
+    let mut encoded = vec![
+        0x17, 0x06, 0x00, 0x01, 0x09, 10, 0x00, 0x07, 0x0B, 0x01, 0x00,
+    ];
+    encoded.extend_from_slice(&[0x01, 0x01, 0x00, 0x0C]);
+    encoded.extend_from_slice(&[0x80 | (5000u16 >> 8) as u8, (5000u16 & 0xFF) as u8]);
+    encoded.extend_from_slice(&[0x00, 0x00]);
+    let mut short = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    short.extend_from_slice(&10u64.to_le_bytes());
+    short.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    short.extend_from_slice(&[0; 4]);
+    short.extend_from_slice(&[0x01; 10]);
+    short.extend_from_slice(&encoded);
+    let peak = peak_of(&mut || {
+        assert_eq!(
+            sevenz::encrypted(&short, &mut fresh()),
+            Err(Fail::Unreadable)
+        );
+    });
+    assert!(peak >= 5000, "{peak}");
+    // The header it unpacked, held while it is read: with the CRC flags
+    // of its folders, more than either alone.
+    let mut encoded = vec![0x17, 0x06, 0x00, 0x01, 0x09];
+    encoded.extend_from_slice(&[0xC0 | (h.len() >> 16) as u8]);
+    encoded.extend_from_slice(&(h.len() as u16).to_le_bytes());
+    encoded.extend_from_slice(&[0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x01, 0x00, 0x0C]);
+    encoded.extend_from_slice(&[0xC0 | (h.len() >> 16) as u8]);
+    encoded.extend_from_slice(&(h.len() as u16).to_le_bytes());
+    encoded.extend_from_slice(&[0x00, 0x00]);
+    let mut packed = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    packed.extend_from_slice(&(h.len() as u64).to_le_bytes());
+    packed.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    packed.extend_from_slice(&[0; 4]);
+    packed.extend_from_slice(&h);
+    packed.extend_from_slice(&encoded);
+    let peak = peak_of(&mut || {
+        assert_eq!(sevenz::encrypted(&packed, &mut fresh()), Ok(false));
+    });
+    assert!(peak >= h.len() + folders, "{peak}");
+    // A message's parse: the parser's records of its parts, and the tree
+    // made of them; and the same for a message sent as a file.
+    let parts = 1000;
+    let mut raw = String::from(
+        "From: a@example.org\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=b0\r\n\r\n",
+    );
+    for _ in 0..parts {
+        raw.push_str("--b0\r\nContent-Type: text/plain\r\n\r\nx\r\n");
+    }
+    raw.push_str("--b0--\r\n");
+    let parsed =
+        parts * (PARSER_PART + std::mem::size_of::<crate::BodyNode>() + 3 * cost::ALLOCATION);
+    let peak = peak_of(&mut || {
+        let _ = scan(raw.as_bytes(), &strict());
+    });
+    assert!(peak >= parsed, "{peak} {parsed}");
+    let peak = peak_of(&mut || {
+        let _ = scan_one("m.eml", raw.as_bytes(), &strict());
+    });
+    assert!(peak >= parsed, "{peak} {parsed}");
+}
+
+#[test]
+fn an_encoded_7z_header_is_the_first_folder_of_several() {
+    // The packed stream of the first folder (stored) is the header; a
+    // second folder, of another size, is listed after it.
+    let mut plain = vec![0x01, 0x04];
+    plain.extend_from_slice(&streams_with(&[0x01, 0x04, 0x06, 0xF1, 0x07, 0x01], 1));
+    plain.push(0x00);
+    let n = plain.len() as u8;
+    let encoded = [
+        0x17, 0x06, 0x00, 0x02, 0x09, n, 0x03, 0x00, 0x07, 0x0B, 0x02, 0x00, 0x01, 0x01, 0x00,
+        0x01, 0x01, 0x00, 0x0C, n, 0x03, 0x00, 0x00,
+    ];
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04\0\0\0\0".to_vec();
+    archive.extend_from_slice(&(plain.len() as u64 + 3).to_le_bytes());
+    archive.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    archive.extend_from_slice(&[0; 4]);
+    archive.extend_from_slice(&plain);
+    archive.extend_from_slice(&[0xAA; 3]);
+    archive.extend_from_slice(&encoded);
+    assert_eq!(sevenz::encrypted(&archive, &mut fresh()), Ok(true));
+}
+
+#[test]
+fn files_of_folders_without_a_crc_have_theirs_in_the_substreams() {
+    // Three stored folders, the first with its CRC, one file each (no
+    // kNumUnpackStream): the substreams give the CRCs of the other two.
+    let copy = [0x01, 0x01, 0x00];
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    let mut additional = vec![0x06, 0x00, 0x01, 0x09, 16, 0x00, 0x07, 0x0B, 0x03, 0x00];
+    for _ in 0..3 {
+        additional.extend_from_slice(&copy);
+    }
+    additional.extend_from_slice(&[0x0C, 16, 16, 16]);
+    additional.extend_from_slice(&[0x0A, 0x00, 0x80, 0x11, 0x11, 0x11, 0x11, 0x00]);
+    additional.extend_from_slice(&[0x08, 0x0A, 0x01]);
+    additional.extend(std::iter::repeat_n(0x22u8, 8));
+    additional.extend_from_slice(&[0x00, 0x00]);
+    let mut header = vec![0x01, 0x03];
+    header.extend_from_slice(&additional);
+    header.push(0x04);
+    header.extend_from_slice(&streams_with(&aes, 1));
+    header.push(0x00);
+    assert_eq!(sevenz::encrypted(&seven_z(&header), &mut fresh()), Ok(true));
+}
+
+#[test]
 fn the_walk_index_is_held() {
     // Central headers only (no local header: no reading), found by a walk
     // from the offset, or not found at all (an offset into nothing): the

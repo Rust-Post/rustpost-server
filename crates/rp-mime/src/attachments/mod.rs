@@ -1128,16 +1128,16 @@ impl Scanner<'_> {
     }
 }
 
+/// The parser's record of a part, and of a field, with their spare room.
+const PARSER_PART: usize = 128;
+const PARSER_FIELD: usize = 64;
+
 /// What parsing a message held at most, for [`cost::Held`]: the parser's
 /// record of each part and header field (`records`: how many of each),
 /// which it drops once the metadata is made, and the metadata, which the
 /// scan keeps while it walks the parts. A message of many short parts or
 /// fields makes both many times its size (review of #42).
 fn parsed_bytes(meta: &crate::MessageMeta, records: (usize, usize)) -> usize {
-    /// The parser's record of a part, and of a field, with their spare
-    /// room.
-    const PARSER_PART: usize = 128;
-    const PARSER_FIELD: usize = 64;
     fn text(text: &str) -> usize {
         cost::ALLOCATION + text.len()
     }

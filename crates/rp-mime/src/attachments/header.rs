@@ -93,7 +93,7 @@ fn fields(
 
 /// What a [`Field`] holds besides its text: the record, twice over for
 /// its list's spare room, and its three strings' allocations.
-const FIELD_BYTES: usize = 2 * std::mem::size_of::<Field>() + 3 * cost::ALLOCATION;
+pub(super) const FIELD_BYTES: usize = 2 * std::mem::size_of::<Field>() + 3 * cost::ALLOCATION;
 
 /// The names of the fields, lower case, with lines split at CRLF and LF
 /// or also at a bare CR.
@@ -172,7 +172,7 @@ pub fn names(header: &[u8], budget: &mut Budget) -> Result<Vec<String>, Fail> {
 
 /// Each name once, in the order found, without empty ones. The set that
 /// finds the ones seen borrows them, and is held.
-fn unique(names: Vec<String>) -> Vec<String> {
+pub(super) fn unique(names: Vec<String>) -> Vec<String> {
     let _set = cost::Held::new(cost::SET_ENTRY * names.len());
     let mut seen = HashSet::new();
     let first: Vec<bool> = names
@@ -240,7 +240,7 @@ struct Parameter {
 
 /// What a [`Parameter`] holds besides its value: the record, twice over
 /// for its list's spare room, and its value's allocation.
-const PARAMETER_BYTES: usize = 2 * std::mem::size_of::<Parameter>() + cost::ALLOCATION;
+pub(super) const PARAMETER_BYTES: usize = 2 * std::mem::size_of::<Parameter>() + cost::ALLOCATION;
 
 /// Every `name` and `filename` parameter in a field value, wherever it is
 /// (after `;`, `,`, white space or anything else that is not part of a
