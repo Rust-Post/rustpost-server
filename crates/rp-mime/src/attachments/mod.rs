@@ -15,6 +15,11 @@
 //!    bytes hold, never by its name alone: every part but a text body
 //!    without a name is swept for ZIP headers, and under `block_encrypted`
 //!    for a RAR or 7z signature. ZIPs are opened four levels deep.
+//!    Structure no reader this module models follows (an entry no
+//!    directory lists and no walk from the start reaches, a RAR or 7z
+//!    signature anywhere in the first MiB) may add names, passwords and
+//!    claims a reader would see, and never takes one away: real readers
+//!    skip junk and read past signatures inside data.
 //! 3. With `block_encrypted`, an archive protected by a password refuses
 //!    the message: a ZIP with an encrypted entry, a RAR 4 or 5 with
 //!    encrypted headers or files, a 7z whose coders include AES.
@@ -1013,16 +1018,20 @@ impl Scanner<'_> {
 
     /// A ZIP's entries: their names, their encryption, and the archives in
     /// them, opened to [`MAX_NESTING`] levels. Every entry's names are
-    /// checked; only a listed entry (one a reader follows) is refused as
-    /// encrypted or claimed to be an archive. An entry that is not listed
-    /// is opened when its bytes hold an archive, for its names only.
+    /// checked, and every entry's encryption counts, whether or not a
+    /// reader this scan models follows it: readers skip junk, read deflate
+    /// streams past signatures in them, and find what this scan does not
+    /// (rule 2: structure no reader follows may add, never take away). Only
+    /// a listed entry (one a reader follows) is claimed to be an archive;
+    /// an entry that is not listed is opened when its bytes hold an
+    /// archive, and what that holds counts as anywhere else.
     fn zip(&mut self, path: &[String], archive: &zip::Archive<'_>, depth: usize) -> Flow {
         for entry in &archive.entries {
             for name in &entry.names {
                 self.check(path, name)?;
             }
         }
-        let encrypted = archive.entries.iter().any(|e| e.listed && e.encrypted);
+        let encrypted = archive.entries.iter().any(|e| e.encrypted);
         if self.blocks_encrypted() && encrypted {
             return Err(Halt::Refused(Refusal::new(
                 RefusalKind::Encrypted,

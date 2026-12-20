@@ -120,10 +120,14 @@ as one.
    an entry on another disk of a split archive lists nothing in this
    piece, a directory entry has no data to miss, and in a piece of a
    split archive (one that starts with the marker) data that goes on
-   past its end is not missing. What no reader follows only adds names,
-   by construction: a central header no directory lists is an entry of
-   its own, for its names, and never changes the method, encryption or
-   size of an entry a reader follows. Listed central headers that point at
+   past its end is not missing. Structure no reader this scan models
+   follows may add names and passwords, never take them away (readers
+   skip junk between entries, read a deflate stream past a signature
+   inside it, and find what no model of them here reaches: ditto and
+   libarchive reading a stream both do): a central header no directory
+   lists is an entry of its own, for its names and its encryption, and
+   never changes the method, encryption or size of an entry a reader
+   follows. Listed central headers that point at
    one local header and read it otherwise (another method or size, as two
    directories may) each give a reading of their own; those that agree
    read it once. Each reading is of the local header as it is, never of
@@ -136,10 +140,11 @@ as one.
    reader follows the local header itself: when a directory reads it
    otherwise, that is a reading of its own too. A directory whose size
    runs past the end of the bytes says the data is there in full, and it
-   is not: missing (rule 4). Only a listed entry is refused as
-   encrypted (with a method ZIP defines) or is claimed to be an archive by
-   its name or first bytes, and only one a central header lists counts as
-   missing when its data is not there. A deflate stream is whole only when
+   is not: missing (rule 4). Every entry the sweep finds is refused as
+   encrypted (with a method ZIP defines) under `blockEncrypted`, listed or
+   not; only a listed entry is claimed to be an archive by its name or
+   first bytes, and only one a central header lists counts as missing
+   when its data is not there. A deflate stream is whole only when
    it reaches its final block: one that stops before it is damaged. A
    streamed entry whose stated size runs past the end (one cut short) is
    read as streaming readers read it, from the bytes that are there: its
@@ -151,8 +156,8 @@ as one.
    parts of a document cut short, as in the returned copy of a bounce) is
    read for its names. An empty entry or part holds nothing, whatever its
    name says. Any other header (compressed data that happens to parse, a
-   chance signature in a photo) only adds names, and is opened only for
-   the names it may hold. AppleDouble files (`._name`, anything under
+   chance signature in a photo) only adds names and passwords: it claims
+   nothing, and is opened for what it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
    never claim an archive, whatever their names say; what they hold is
    still swept for names like any other bytes, as far as their deflate

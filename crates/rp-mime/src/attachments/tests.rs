@@ -3096,13 +3096,14 @@ fn a_directory_is_followed_header_by_header_from_its_offset() {
     archive[local + 6] = 0;
     assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
     // A central header walked to that is for an entry on another disk
-    // lists nothing in this piece.
+    // lists nothing in this piece; its password still counts (rule 2:
+    // what no reader follows adds, never takes away).
     let second = archive
         .windows(4)
         .rposition(|w| w == b"PK\x01\x02")
         .unwrap();
     archive[second + 34..second + 36].copy_from_slice(&1u16.to_le_bytes());
-    assert_eq!(scan_one("a.zip", &archive, &strict()), None);
+    assert_eq!(scan_one("a.zip", &archive, &strict()), locked("a.zip"));
 }
 
 #[test]
@@ -4662,10 +4663,16 @@ fn what_no_reader_follows_claims_nothing() {
         // inflate.
         let packed = photo(local_with("inner.zip", 0, 12, b"BZh9junk"));
         assert_eq!(scan_one("photo.jpg", &packed, &policy), None);
-        // Encrypted, by chance.
-        let locked = photo(local_with("x", 1, 0, b"data"));
-        assert_eq!(scan_one("photo.jpg", &locked, &policy), None);
     }
+    // An encrypted local header claims no archive, but its password
+    // counts wherever it is (rule 2: what no reader follows adds, never
+    // takes away).
+    let encrypted = photo(local_with("x", 1, 0, b"data"));
+    assert_eq!(scan_one("photo.jpg", &encrypted, &Policy::builtin()), None);
+    assert_eq!(
+        scan_one("photo.jpg", &encrypted, &strict()),
+        locked("photo.jpg")
+    );
     // A record in front that would lead a reader that does not start at
     // the beginning to a header named as an archive, whose data is not
     // there.
@@ -4686,6 +4693,85 @@ fn what_no_reader_follows_claims_nothing() {
     central.extend_from_slice(b"inner.zip");
     archive.extend_from_slice(&central);
     assert_eq!(scan_one("a.zip", &archive, &Policy::builtin()), None);
+}
+
+#[test]
+fn what_no_reader_follows_still_counts_its_passwords() {
+    // A ZIP whose directory lists `a.txt`, and after it a local header no
+    // walk of this scan's reaches, holding a ZIP (deflated: its own headers
+    // are not in the outer bytes) with an encrypted entry. Real readers
+    // reach such entries (review of #42: ditto, libarchive reading a
+    // stream), so its password counts; its names too.
+    let deflated = |data: &[u8]| {
+        let mut deflater =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        deflater.write_all(data).unwrap();
+        deflater.finish().unwrap()
+    };
+    let holding = |name: &str| {
+        let inner = zip(&[Z {
+            flags: 1,
+            ..file(name, b"secret")
+        }]);
+        [
+            zip(&[file("a.txt", b"x")]),
+            local_with("inner.zip", 0, 8, &deflated(&inner)),
+        ]
+        .concat()
+    };
+    assert_eq!(
+        scan_one("a.zip", &holding("b.txt"), &strict()),
+        locked("a.zip (contains inner.zip)")
+    );
+    assert_eq!(
+        scan_one("a.zip", &holding("run.exe"), &strict()),
+        Some((
+            RefusalKind::Type,
+            "a.zip (contains inner.zip (contains run.exe))".to_owned()
+        ))
+    );
+    // So with a RAR whose file is encrypted, deflated in such an entry.
+    let rar = [
+        zip(&[file("a.txt", b"x")]),
+        local_with("inner.rar", 0, 8, &deflated(&rar5(false, true))),
+    ]
+    .concat();
+    assert_eq!(
+        scan_one("a.zip", &rar, &strict()),
+        locked("a.zip (contains inner.rar)")
+    );
+}
+
+#[test]
+fn the_entries_real_extractors_reach_count() {
+    // Review of #42, each built around a real `zip -P` archive: an
+    // encrypted entry or a ZIP holding one, after 64 bytes of junk (A:
+    // libarchive reading a stream skips them), after an entry whose deflate
+    // stream holds a fake end record signature (B: ditto -x -k reads the
+    // stream to its end), with or without a directory, and a directory a
+    // ZIP64 end record with extensible data gives, behind a prefix (C).
+    for name in [
+        "A1-nested-deflated",
+        "A2-nested-stored",
+        "A3-direct",
+        "B1-nested-deflated",
+        "B1-nested-deflated-nocd",
+        "B2-nested-stored",
+        "B2-nested-stored-nocd",
+        "B3-direct",
+        "B3-direct-nocd",
+        "C1-zip64ext-prefix",
+        "C2-zip64ext",
+        "C3-abs-zip64ext-prefix",
+    ] {
+        let archive = fixture(&format!("review/rvs5/rvs5-{name}.zip"));
+        let refusal = scan_one("a.zip", &archive, &strict());
+        assert_eq!(
+            refusal.map(|(kind, _)| kind),
+            Some(RefusalKind::Encrypted),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -4933,8 +5019,10 @@ fn a_stream_starts_after_a_spanning_marker() {
             "{marker:?}"
         );
     }
+    // After anything else no walk of this scan's reaches it, and its
+    // password counts anyway (rule 2).
     let data = [&b"XXXX"[..], local].concat();
-    assert_eq!(scan_one("a.zip", &data, &strict()), None);
+    assert_eq!(scan_one("a.zip", &data, &strict()), locked("a.zip"));
 }
 
 #[test]
@@ -5717,7 +5805,9 @@ fn a_streamed_entry_after_a_data_descriptor_is_followed() {
 #[test]
 fn a_stream_is_walked_only_from_a_local_header_at_the_start() {
     // Zeros read as a header would say its data ends where an encrypted
-    // entry starts; no reader takes them for one.
+    // entry starts: this scan's walk does not start there, but a reader
+    // that skips what is no header (libarchive reading a stream) reaches
+    // the entry, and its password counts anyway (rule 2).
     let mut data = vec![0u8; 30];
     data.extend_from_slice(b"PK\x03\x04\x14\x00\x01\x00");
     data.extend_from_slice(&[0; 10]);
@@ -5727,7 +5817,7 @@ fn a_stream_is_walked_only_from_a_local_header_at_the_start() {
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(b"b.txt");
     data.extend_from_slice(b"secret");
-    assert_eq!(scan_one("photo.bin", &data, &strict()), None);
+    assert_eq!(scan_one("photo.bin", &data, &strict()), locked("photo.bin"));
     // At the start, it is followed.
     assert_eq!(
         scan_one("photo.bin", &data[30..], &strict()),
