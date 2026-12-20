@@ -4775,6 +4775,42 @@ fn the_entries_real_extractors_reach_count() {
 }
 
 #[test]
+fn a_zip64_end_record_is_found_from_its_locator_as_readers_find_it() {
+    // A ZIP64 end record with extensible data does not sit right before
+    // its locator: behind a prefix, with the locator's offset counted in
+    // the archive (C1: the record ends at the locator) or in the file
+    // (C3: Info-ZIP unzip reads it there), and without a prefix (C2).
+    // Each lists both central headers of its directory (review of #42).
+    for name in [
+        "C1-zip64ext-prefix",
+        "C2-zip64ext",
+        "C3-abs-zip64ext-prefix",
+    ] {
+        let archive = fixture(&format!("review/rvs5/rvs5-{name}.zip"));
+        let centrals: Vec<usize> = archive
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"PK\x01\x02")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(centrals.len(), 2, "{name}");
+        for at in centrals {
+            assert!(zip::listed_by_ends(&archive, at, 0), "{name} at {at}");
+        }
+    }
+    // Bytes between the record and its locator: only the offset the
+    // locator gives finds it, as Info-ZIP unzip does.
+    let mut archive = fixture("review/rvs5/rvs5-C2-zip64ext.zip");
+    let locator = archive
+        .windows(4)
+        .rposition(|w| w == b"PK\x06\x07")
+        .unwrap();
+    archive.splice(locator..locator, [0u8; 16]);
+    let first = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    assert!(zip::listed_by_ends(&archive, first, 0));
+}
+
+#[test]
 fn what_a_reader_follows_claims() {
     // After a self-extractor's code, the directory lists the entry: its
     // password counts, though no stream from the start reaches it.
@@ -4873,11 +4909,13 @@ fn each_charge_is_made() {
     let (mut a, mut c) = (fresh(), fresh());
     read_zip(&archive, &mut a).unwrap();
     read_zip(&broken, &mut c).unwrap();
-    // Each entry counted also charges its fixed fields; the directory the
-    // record gives is also walked, one central header (4 bytes probed).
+    // Each entry counted also charges its fixed fields; the record is
+    // probed right before the locator and at the offset it gives (4 bytes
+    // each), and the directory the record gives is also walked, one
+    // central header (4 bytes probed).
     assert_eq!(
         a.searched - a.entries * ENTRY_BYTES,
-        c.searched - c.entries * ENTRY_BYTES + 4 + 4,
+        c.searched - c.entries * ENTRY_BYTES + 4 + 4 + 4,
         "{a:?} {c:?}"
     );
 }

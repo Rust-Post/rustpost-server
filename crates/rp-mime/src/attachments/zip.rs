@@ -75,6 +75,8 @@ struct Sweep {
     locals: Vec<usize>,
     centrals: Vec<usize>,
     ends: Vec<usize>,
+    /// ZIP64 end records.
+    records64: Vec<usize>,
     /// Every header and end record found, sorted: where data of unknown
     /// length ends (a descriptor after it is only trailing bytes).
     all: Vec<usize>,
@@ -95,6 +97,9 @@ fn sweep(data: &[u8]) -> Sweep {
             &mut found.centrals
         } else if signature == EOCD {
             &mut found.ends
+        } else if signature == EOCD64 {
+            found.records64.push(p);
+            continue;
         } else {
             continue;
         };
@@ -209,7 +214,7 @@ impl<'a> Archive<'a> {
         let signatures = found.locals.len() + found.centrals.len() + found.ends.len();
         let _found =
             super::cost::Held::new(16 * (signatures + found.all.len()) + 48 * found.locals.len());
-        let ends = ends(data, &found.ends, budget)?;
+        let ends = ends(data, &found, budget)?;
         let mut readable = ends.any;
         // The walk's index, held while the archive is read.
         let _walked = super::cost::Held::new(32 * (ends.walked.len() + ends.shared.len()));
@@ -637,7 +642,7 @@ impl Ends {
 #[cfg(test)]
 pub(super) fn walk_index_len(data: &[u8]) -> usize {
     let found = sweep(data);
-    let ends = ends(data, &found.ends, &mut Budget::default()).unwrap_or_else(|_| Ends {
+    let ends = ends(data, &found, &mut Budget::default()).unwrap_or_else(|_| Ends {
         directories: Vec::new(),
         ranges: Vec::new(),
         walked: Default::default(),
@@ -652,22 +657,34 @@ pub(super) fn walk_index_len(data: &[u8]) -> usize {
 #[cfg(test)]
 pub(super) fn listed_by_ends(data: &[u8], at: usize, disk: u32) -> bool {
     let found = sweep(data);
-    ends(data, &found.ends, &mut Budget::default()).is_ok_and(|ends| ends.lists(at, disk))
+    ends(data, &found, &mut Budget::default()).is_ok_and(|ends| ends.lists(at, disk))
 }
 
-fn ends(data: &[u8], records: &[usize], budget: &mut Budget) -> Result<Ends, Fail> {
+fn ends(data: &[u8], found: &Sweep, budget: &mut Budget) -> Result<Ends, Fail> {
     let mut directories = Vec::new();
     let mut walked = std::collections::HashMap::new();
     let mut shared = HashSet::new();
     let mut any = false;
     let mut walks = Vec::new();
-    for &eocd in records {
-        let Some((shift, (start, end, disk), offset)) = shift(data, eocd, budget)? else {
-            continue;
-        };
-        any = true;
-        directories.push((start, end, shift, disk));
-        walks.push((end, usize::try_from(offset).unwrap_or(usize::MAX), disk));
+    // Each ZIP64 end record by where its size says it ends: where its
+    // locator is when it sits right before it, extensible data and all.
+    let mut by_end: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    for &record in &found.records64 {
+        budget.search(12)?;
+        let end = u64_at(data, record + 4)
+            .and_then(|size| size.checked_add(12))
+            .and_then(|size| usize::try_from(size).ok())
+            .and_then(|size| record.checked_add(size));
+        if let Some(end) = end {
+            by_end.entry(end).or_default().push(record);
+        }
+    }
+    for &eocd in &found.ends {
+        for (shift, (start, end, disk), offset) in shift(data, eocd, &by_end, budget)? {
+            any = true;
+            directories.push((start, end, shift, disk));
+            walks.push((end, usize::try_from(offset).unwrap_or(usize::MAX), disk));
+        }
     }
     // Readers find a directory by its size before the end record (its
     // range, above), or, when that leads nowhere, by its offset: from there
@@ -761,55 +778,64 @@ fn walk(data: &[u8], local_set: &BTreeSet<usize>, all: &[usize]) -> BTreeSet<usi
 type Directory = (usize, usize, u32);
 
 /// Also where the record says the directory starts, in the archive's own
-/// numbering.
+/// numbering. An end record with a ZIP64 locator before it gives the
+/// directory of each ZIP64 end record a reader finds from the locator:
+/// right before it, at the offset it gives (as Info-ZIP unzip reads it,
+/// with data in front counted in), and one whose own size says it ends at
+/// the locator (extensible data, behind a prefix: the offset then misses
+/// it by the prefix). More readings only list more (rule 2).
 fn shift(
     data: &[u8],
     eocd: usize,
+    by_end: &std::collections::HashMap<usize, Vec<usize>>,
     budget: &mut Budget,
-) -> Result<Option<(u64, Directory, u64)>, Fail> {
+) -> Result<Vec<(u64, Directory, u64)>, Fail> {
     let mut probe = |at: usize, signature: &[u8]| -> Result<bool, Fail> {
         budget.search(signature.len())?;
         Ok(has(data, at, signature))
     };
     let (Some(size), Some(offset)) = (u32_at(data, eocd + 12), u32_at(data, eocd + 16)) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let (mut size, mut offset) = (u64::from(size), u64::from(offset));
-    let mut disk = u32::from(u16_at(data, eocd + 4).unwrap_or(0));
-    let mut end = eocd;
+    let disk = u32::from(u16_at(data, eocd + 4).unwrap_or(0));
+    // (size, offset, where the directory ends, disk) for each reading.
+    let mut readings = Vec::new();
     if let Some(locator) = eocd.checked_sub(20)
         && probe(locator, EOCD64_LOCATOR)?
     {
-        // Right before the locator, where it is unless it carries
-        // extensible data. The offset the locator gives needs no probe:
-        // without data in front it equals this place or leads nowhere the
-        // raw offsets do not already reach.
-        let before = locator.checked_sub(EOCD64_LEN);
-        let mut record = None;
-        if let Some(at) = before
+        let mut records: Vec<usize> = Vec::new();
+        if let Some(at) = locator.checked_sub(EOCD64_LEN)
             && probe(at, EOCD64)?
         {
-            record = Some(at);
+            records.push(at);
         }
-        if let Some(record) = record
-            && let (Some(s), Some(o)) = (u64_at(data, record + 40), u64_at(data, record + 48))
+        if let Some(at) = u64_at(data, locator + 8).and_then(|o| usize::try_from(o).ok())
+            && probe(at, EOCD64)?
         {
-            (size, offset, end) = (s, o, record);
-            disk = u32_at(data, record + 16).unwrap_or(disk);
+            records.push(at);
+        }
+        records.extend(by_end.get(&locator).into_iter().flatten().copied());
+        records.sort_unstable();
+        records.dedup();
+        for record in records {
+            if let (Some(s), Some(o)) = (u64_at(data, record + 40), u64_at(data, record + 48)) {
+                let disk = u32_at(data, record + 16).unwrap_or(disk);
+                readings.push((s, o, record, disk));
+            }
         }
     }
-    let Some(start) = u64::try_from(end)
-        .ok()
-        .and_then(|end| end.checked_sub(size))
-    else {
-        return Ok(None);
-    };
-    let Ok(begin) = usize::try_from(start) else {
-        return Ok(None);
-    };
-    Ok(start
-        .checked_sub(offset)
-        .map(|shift| (shift, (begin, end, disk), offset)))
+    if readings.is_empty() {
+        readings.push((u64::from(size), u64::from(offset), eocd, disk));
+    }
+    Ok(readings
+        .into_iter()
+        .filter_map(|(size, offset, end, disk)| {
+            let start = u64::try_from(end).ok()?.checked_sub(size)?;
+            let begin = usize::try_from(start).ok()?;
+            let shift = start.checked_sub(offset)?;
+            Some((shift, (begin, end, disk), offset))
+        })
+        .collect())
 }
 
 /// A central header at `at`: what it says, and where its local header is
