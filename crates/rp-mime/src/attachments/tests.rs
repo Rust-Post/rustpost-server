@@ -5523,6 +5523,77 @@ fn round_six_gaps_are_closed() {
     assert_eq!(with(b"PK\x06\x06"), with(b"PK\x06\x08") + 100 * 12);
 }
 
+/// A central header for `name`, its data `size` bytes, its local header at
+/// `offset` in the archive's own numbering.
+fn central_for(name: &str, size: u32, offset: u32) -> Vec<u8> {
+    let mut out = b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00".to_vec();
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0; 12]);
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+/// An end record of a directory of `count` headers, `size` bytes from
+/// `offset` in the archive's own numbering.
+fn end_record(count: u16, size: u32, offset: u32) -> Vec<u8> {
+    let mut out = b"PK\x05\x06\0\0\0\0".to_vec();
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn a_central_header_is_read_with_the_shift_of_every_directory_around_it() {
+    // An archive behind 400 bytes of other data, so its offsets need that
+    // shift. Its directory lists `a.txt`, `b.txt` and `inner.zip`; a
+    // second directory, of `b.txt` alone, starts after the first and
+    // ends before `inner.zip`. Where the shift-less offset of
+    // `inner.zip` points, in the data in front, is a decoy `inner.zip`
+    // that is a clean ZIP. Readers of the big directory read the real
+    // one, whose data is no ZIP: it could not be checked (review of #42:
+    // only the nearest directory's shift was tried, then none, and the
+    // decoy was read).
+    let clean = zip(&[file("c.txt", b"x")]);
+    let local_a = local_with("a.txt", 0, 0, b"hello");
+    let local_inner = local_with("inner.zip", 0, 0, &vec![b'N'; clean.len()]);
+    let k = local_a.len();
+    let mut front = vec![0x11u8; 400];
+    let decoy = local_with("inner.zip", 0, 0, &clean);
+    front[k..k + decoy.len()].copy_from_slice(&decoy);
+    let directory = (k + local_inner.len()) as u32;
+    let central_a = central_for("a.txt", 5, 0);
+    let central_b = central_for("b.txt", 0, 0);
+    let central_inner = central_for("inner.zip", clean.len() as u32, k as u32);
+    let small = end_record(
+        1,
+        central_b.len() as u32,
+        directory + central_a.len() as u32,
+    );
+    let size = central_a.len() + central_b.len() + small.len() + central_inner.len();
+    let archive = [
+        front,
+        local_a,
+        local_inner,
+        central_a,
+        central_b,
+        small,
+        central_inner,
+        end_record(3, size as u32, directory),
+    ]
+    .concat();
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
 #[test]
 fn a_stream_starts_after_a_spanning_marker() {
     let archive = zip(&[Z {

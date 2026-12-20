@@ -247,11 +247,9 @@ impl<'a> Archive<'a> {
             readable = true;
             header.names = bytes_of.names(budget)?;
             held.add(bytes(&header.names) + HEADER_BYTES);
-            let listed = ends.lists(at, header.disk);
-            let local = ends.shifts_for(at).find_map(|shift| {
-                let local = usize::try_from(offset.checked_add(shift)?).ok()?;
-                local_set.contains(&local).then_some(local)
-            });
+            // Every directory around it lists it for its disk, and gives
+            // its shift to find its local header with (rule 2).
+            let (listed, local) = ends.read_central(at, header.disk, offset, &local_set, budget)?;
             centrals.push((header, listed, local));
         }
         let pointed: BTreeSet<usize> = centrals
@@ -581,13 +579,15 @@ fn reading(base: &Entry, header: &Header, data: &[u8]) -> Entry {
 /// an archive without data in front has it and as some extractors read it
 /// when the directory's size is wrong, is tried after).
 /// Every end record is read, each charged. A ZIP64 record is looked for
-/// only right before its locator.
+/// right before its locator, at the offset the locator gives, and where
+/// one's own size says it ends at the locator ([`shift`]).
 struct Ends {
     /// Each directory's byte range, its shift and its disk, sorted by
     /// start.
     directories: Vec<(usize, usize, u64, u32)>,
-    /// The directories' byte ranges, merged and sorted.
-    ranges: Vec<(usize, usize)>,
+    /// The same by shift and disk: the ranges of the directories of one
+    /// shift and disk, merged and sorted.
+    readings: BTreeMap<(u64, u32), Vec<(usize, usize)>>,
     /// Central headers a reader reaches by walking a directory header by
     /// header from the offset an end record gives, with the disk of the
     /// first end record that reaches it...
@@ -602,16 +602,48 @@ struct Ends {
 }
 
 impl Ends {
-    /// Whether a central header at `at`, for an entry on disk `disk`, is
-    /// inside a directory and lists an entry of this piece: an entry on
-    /// another disk of a split archive is in another file.
-    fn lists(&self, at: usize, disk: u32) -> bool {
-        let i = self.ranges.partition_point(|&(start, _)| start <= at);
-        let inside = i > 0 && at < self.ranges[i - 1].1;
-        if inside {
-            return self.own(at).is_none_or(|(_, this)| this == disk);
+    /// How the directories around a central header at `at` read it, for
+    /// an entry on disk `disk` whose local header is at `offset` in the
+    /// archive's own numbering: whether one lists it (one of that disk
+    /// holds it, or a walk reached it), and the local header the shift of
+    /// one finds, else the offset as it is. Every directory around it
+    /// counts, whichever starts nearest (review of #42: the nearest one
+    /// alone was asked, and one around it that started earlier was not);
+    /// the nearest is asked first, and the others, by shift and disk, only
+    /// while something is left to learn, each charged: end records may be
+    /// many, each with a shift of its own.
+    fn read_central(
+        &self,
+        at: usize,
+        disk: u32,
+        offset: u64,
+        locals: &BTreeSet<usize>,
+        budget: &mut Budget,
+    ) -> Result<(bool, Option<usize>), Fail> {
+        let find = |shift: u64| {
+            let local = usize::try_from(offset.checked_add(shift)?).ok()?;
+            locals.contains(&local).then_some(local)
+        };
+        let mut listed = self.shared.contains(&at) || self.walked.get(&at) == Some(&disk);
+        let mut local = None;
+        if let Some((shift, this)) = self.own(at) {
+            listed |= this == disk;
+            local = find(shift);
         }
-        self.shared.contains(&at) || self.walked.get(&at) == Some(&disk)
+        if !listed || local.is_none() {
+            for (&(shift, this), ranges) in &self.readings {
+                if listed && local.is_some() {
+                    break;
+                }
+                budget.search(DIRECTORY_LOOK)?;
+                let i = ranges.partition_point(|&(start, _)| start <= at);
+                if i > 0 && at < ranges[i - 1].1 {
+                    listed |= this == disk;
+                    local = local.or_else(|| find(shift));
+                }
+            }
+        }
+        Ok((listed, local.or_else(|| find(0))))
     }
 
     /// The directory a central header at `at` is in: the nearest one
@@ -625,17 +657,10 @@ impl Ends {
             .filter(|&(_, end, _, _)| at < end)
             .map(|(_, _, shift, disk)| (shift, disk))
     }
-
-    /// The shifts to try for a central header at `at`: that of the
-    /// directory it is in (the nearest one starting before it), then 0.
-    /// A central header outside every directory is listed by none: where
-    /// its local header is matters only for its names, which it gives
-    /// anyway.
-    fn shifts_for(&self, at: usize) -> impl Iterator<Item = u64> {
-        let own = self.own(at).map(|(shift, _)| shift);
-        own.into_iter().chain(std::iter::once(0))
-    }
 }
+
+/// What looking at one directory for a central header costs, as searched.
+const DIRECTORY_LOOK: usize = 4;
 
 /// How many central headers the directory walks hold, counted once for
 /// each disk they keep (tests: the index is bounded by the headers).
@@ -644,7 +669,7 @@ pub(super) fn walk_index_len(data: &[u8]) -> usize {
     let found = sweep(data);
     let ends = ends(data, &found, &mut Budget::default()).unwrap_or_else(|_| Ends {
         directories: Vec::new(),
-        ranges: Vec::new(),
+        readings: BTreeMap::new(),
         walked: Default::default(),
         shared: Default::default(),
         any: false,
@@ -657,7 +682,11 @@ pub(super) fn walk_index_len(data: &[u8]) -> usize {
 #[cfg(test)]
 pub(super) fn listed_by_ends(data: &[u8], at: usize, disk: u32) -> bool {
     let found = sweep(data);
-    ends(data, &found, &mut Budget::default()).is_ok_and(|ends| ends.lists(at, disk))
+    let mut budget = Budget::default();
+    ends(data, &found, &mut budget).is_ok_and(|ends| {
+        ends.read_central(at, disk, 0, &BTreeSet::new(), &mut budget)
+            .is_ok_and(|(listed, _)| listed)
+    })
 }
 
 fn ends(data: &[u8], found: &Sweep, budget: &mut Budget) -> Result<Ends, Fail> {
@@ -720,17 +749,17 @@ fn ends(data: &[u8], found: &Sweep, budget: &mut Budget) -> Result<Ends, Fail> {
         }
     }
     directories.sort_unstable();
-    let ranges: Vec<(usize, usize)> = directories.iter().map(|&(s, e, _, _)| (s, e)).collect();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match merged.last_mut() {
+    let mut by_reading: BTreeMap<(u64, u32), Vec<(usize, usize)>> = BTreeMap::new();
+    for &(start, end, shift, disk) in &directories {
+        let ranges = by_reading.entry((shift, disk)).or_default();
+        match ranges.last_mut() {
             Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
+            _ => ranges.push((start, end)),
         }
     }
     Ok(Ends {
         directories,
-        ranges: merged,
+        readings: by_reading,
         walked,
         shared,
         any,
