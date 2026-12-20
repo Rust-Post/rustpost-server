@@ -13,8 +13,9 @@ use mail_parser::Encoding;
 
 /// What the body is once decoded.
 pub(super) enum Decoded {
-    /// The mechanism is not one of the five of RFC 2045 section 6.1.
-    Unknown,
+    /// The mechanism is not one of the five of RFC 2045 section 6.1: the
+    /// body as it is.
+    Unknown(Vec<u8>),
     /// Base64 that readers decode differently; the parser's reading.
     Unclear(Vec<u8>),
     /// Every distinct reading, the parser's first.
@@ -24,12 +25,13 @@ pub(super) enum Decoded {
 /// The readings of `node`'s body in `raw`. Each reading, the parser's
 /// included, is charged as a search of the body.
 pub(super) fn readings(raw: &[u8], node: &BodyNode, budget: &mut Budget) -> Result<Decoded, Fail> {
-    let Some(encoding) = crate::decode::transfer_encoding(node) else {
-        return Ok(Decoded::Unknown);
-    };
     let body = crate::decode::body(raw, node);
-    // Decoding reads the body: charged like a search, before it runs.
+    // Decoding or copying reads the body: charged like a search, before it
+    // runs.
     budget.search(body.len())?;
+    let Some(encoding) = crate::decode::transfer_encoding(node) else {
+        return Ok(Decoded::Unknown(body.to_vec()));
+    };
     let parser = encoding.decode(body).into_owned();
     // So does each check of it.
     if matches!(encoding, Encoding::Base64) {

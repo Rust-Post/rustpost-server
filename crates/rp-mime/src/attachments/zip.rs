@@ -466,28 +466,37 @@ impl<'a> Archive<'a> {
         head: Option<usize>,
         budget: &mut Budget,
     ) -> Result<Vec<u8>, Fail> {
-        self.read_entry(entry, head, budget, false)
+        let (out, whole) = self.read_entry(entry, head, budget)?;
+        if head.is_none() && !whole {
+            return Err(Fail::Unreadable);
+        }
+        Ok(out)
     }
 
-    /// All of the entry's content for its names only (an entry that claims
-    /// nothing): a deflate stream that stops before its end gives what
-    /// inflated, as for an entry cut short.
-    pub fn extract_for_names(&self, entry: &Entry, budget: &mut Budget) -> Result<Vec<u8>, Fail> {
-        self.read_entry(entry, None, budget, true)
+    /// The entry's content as far as it goes, and whether that is all of
+    /// it. One reading, charged once: what a damaged stream gave before it
+    /// stopped is there to be swept, whatever the entry claims (review of
+    /// #42).
+    pub fn extract_as_far(
+        &self,
+        entry: &Entry,
+        budget: &mut Budget,
+    ) -> Result<(Vec<u8>, bool), Fail> {
+        self.read_entry(entry, None, budget)
     }
 
-    /// See [`Archive::extract`]. A deflate stream is whole only when it
-    /// reaches its end (its final block): one that stops before it is
-    /// `Unreadable`, unless the entry is cut short ([`Entry::cut`]), which
-    /// gives what inflated before its bytes ran out, as a streaming reader
-    /// does; stored data cut short gives what is there.
+    /// See [`Archive::extract`], and whether the content is whole. A
+    /// deflate stream is whole only when it reaches its end (its final
+    /// block): one that stops before it is not, unless the entry is cut
+    /// short ([`Entry::cut`]), which gives what inflated before its bytes
+    /// ran out, as a streaming reader does; stored data cut short gives
+    /// what is there.
     fn read_entry(
         &self,
         entry: &Entry,
         head: Option<usize>,
         budget: &mut Budget,
-        for_names: bool,
-    ) -> Result<Vec<u8>, Fail> {
+    ) -> Result<(Vec<u8>, bool), Fail> {
         let Some((start, len)) = entry.data else {
             return Err(Fail::Unreadable);
         };
@@ -508,7 +517,7 @@ impl<'a> Archive<'a> {
                 }
                 budget.input(out.len())?;
                 budget.output(out.len())?;
-                Ok(out.to_vec())
+                Ok((out.to_vec(), true))
             }
             METHOD_DEFLATED => {
                 let fed = &input[..input.len().min(budget.input_left())];
@@ -516,20 +525,19 @@ impl<'a> Archive<'a> {
                 budget.input(consumed)?;
                 budget.output(out.len())?;
                 // Out of input budget before the data ended.
+                let whole = ended || entry.cut;
                 let starved = fed.len() < input.len() && consumed >= fed.len();
                 match head {
                     Some(n) if out.len() >= n => {
                         out.truncate(n);
-                        Ok(out)
+                        Ok((out, whole))
                     }
                     _ if starved => Err(Fail::Limit),
-                    Some(_) => Ok(out),
                     None if out.len() > cap => Err(Fail::Limit),
-                    None if !ended && !entry.cut && !for_names => Err(Fail::Unreadable),
-                    None => Ok(out),
+                    _ => Ok((out, whole)),
                 }
             }
-            _ if head.is_some() => Ok(Vec::new()),
+            _ if head.is_some() => Ok((Vec::new(), true)),
             _ => Err(Fail::Unreadable),
         }
     }

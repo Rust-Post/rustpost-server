@@ -98,7 +98,13 @@ as one.
    counts, whatever the others say and in whatever order they come: a
    file claims every kind of archive (ZIP, RAR, 7z) that one of its names,
    its type or its first bytes gives, and each kind it claims must read
-   as one (a RAR or 7z under `blockEncrypted`). A RAR or
+   as one (a RAR or 7z under `blockEncrypted`). One exception: when the
+   names of a part and its first bytes agree on one kind, its
+   `Content-Type` claims no other, since mail programs send a `.rar` or a
+   `.7z` as `application/zip`. A claim that fails only adds "could not be
+   checked": what can be read of the bytes is swept all the same (what a
+   deflate stream gave before it stopped, a body in an unknown encoding as
+   it is), claiming nothing. A RAR or
    7z signature further in that leads to no archive a reader could open
    holds no file, and is clean. Every
    entry of a ZIP is a file too, under every name it has. The scan does
@@ -167,7 +173,8 @@ as one.
    nothing, and is opened for what it may hold. AppleDouble files (`._name`, anything under
    `__MACOSX/`, or bytes starting `00 05 16 07`) are Finder metadata and
    never claim an archive, whatever their names say (an entry that also
-   has another name claims what that one does); what they hold is
+   has another name, or another reading of it, claims what that one
+   does); what they hold is
    still swept for names like any other bytes, as far as their deflate
    stream goes (as for any entry that claims nothing). So is a MIME part of type
    `application/applefile` (or with those first bytes), which Apple Mail's

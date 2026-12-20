@@ -698,14 +698,14 @@ fn kind_by_bytes(head: &[u8]) -> Option<Kind> {
     }
 }
 
-/// The kinds a name gives, in each of its readings.
-fn kinds_by_name(name: &str) -> impl Iterator<Item = Kind> {
-    readings(name).filter_map(|name| match extension(name).as_deref() {
+/// The kind one reading of a name gives.
+fn kind_by_reading(name: &str) -> Option<Kind> {
+    match extension(name).as_deref() {
         Some("zip") => Some(Kind::Zip),
         Some("rar") => Some(Kind::Rar),
         Some("7z") => Some(Kind::SevenZ),
         _ => None,
-    })
+    }
 }
 
 fn kind_by_type(node: &BodyNode) -> Option<Kind> {
@@ -930,34 +930,43 @@ impl Scanner<'_> {
         if node.is_text() && names.is_empty() && location.is_empty() {
             return Ok(());
         }
-        let readings = match transfer::readings(raw, node, &mut self.budget) {
-            Ok(transfer::Decoded::Readings(readings)) => readings,
+        let (readings, known) = match transfer::readings(raw, node, &mut self.budget) {
+            Ok(transfer::Decoded::Readings(readings)) => (readings, true),
             Ok(transfer::Decoded::Unclear(parser)) => {
                 self.unchecked(&path);
-                vec![parser]
+                (vec![parser], true)
             }
-            Ok(transfer::Decoded::Unknown) => {
+            // What the bytes hold as they are still counts, as readers
+            // that know no such encoding take them.
+            Ok(transfer::Decoded::Unknown(body)) => {
                 self.unchecked(&path);
-                return Ok(());
+                (vec![body], false)
             }
             Err(fail) => return self.fail(&path, fail),
         };
         let _readings = cost::Held::new(readings.iter().map(Vec::len).sum());
         let mut named = Claims::default();
-        named.extend(names.iter().flat_map(|n| kinds_by_name(n)));
-        named.extend(kind_by_type(node));
+        let each = names.iter().flat_map(|n| self::readings(n));
+        named.extend(each.filter_map(kind_by_reading));
         // An AppleDouble part (RFC 1740's `application/applefile`, or its
         // bytes) is a file's Finder data, sent under the file's name: like
         // an AppleDouble entry of a ZIP, it claims no archive.
         let applefile = node.media_type.eq_ignore_ascii_case("application")
             && node.media_subtype.eq_ignore_ascii_case("applefile");
         for data in &readings {
-            // What a reader opens the file as: by a name, its type, or
-            // its first bytes.
+            // What a reader opens the file as: by a name, its first bytes,
+            // or its type. When the names and the bytes agree on one kind,
+            // the type adds no other: mail programs send a `.rar` or a
+            // `.7z` as `application/zip`, and it is no damaged ZIP.
             let mut claimed = Claims::default();
-            if !applefile && !data.starts_with(APPLE_DOUBLE) {
+            if known && !applefile && !data.starts_with(APPLE_DOUBLE) {
+                let mut bytes = Claims::default();
+                bytes.extend(kind_by_bytes(data));
                 claimed = named;
-                claimed.extend(kind_by_bytes(data));
+                if !bytes.any() || named != bytes {
+                    claimed.extend(kind_by_bytes(data));
+                    claimed.extend(kind_by_type(node));
+                }
             }
             let origin = self.ledger.buffer();
             self.contents(&path, data, claimed, 0, origin)?;
@@ -1102,8 +1111,10 @@ impl Scanner<'_> {
             // An AppleDouble file is metadata: whatever its name or bytes
             // say, it claims no archive, but what it holds is swept for
             // names like any other bytes.
-            // So for each name: one takes away no other's claim.
-            let only_apple = entry.names.iter().all(|n| apple_double(n));
+            // So for each name, and each reading of one (rule 1): one takes
+            // away no other's claim.
+            let each = || entry.names.iter().flat_map(|n| readings(n));
+            let only_apple = each().all(apple_double);
             let head = match archive.extract(entry, Some(MAGIC_LEN), &mut self.budget) {
                 Ok(head) => head,
                 // Only an entry a central header lists can miss its data
@@ -1115,7 +1126,7 @@ impl Scanner<'_> {
                     if !entry.central
                         || only_apple
                         || archive.is_piece()
-                        || entry.names.iter().all(|n| n.ends_with('/')) =>
+                        || each().all(|n| n.ends_with('/')) =>
                 {
                     continue;
                 }
@@ -1127,11 +1138,11 @@ impl Scanner<'_> {
             let apple_bytes = head.starts_with(APPLE_DOUBLE);
             let mut claimed = Claims::default();
             if !only_apple && !apple_bytes {
-                let names = entry.names.iter().filter(|n| !apple_double(n));
-                claimed.extend(names.flat_map(|n| kinds_by_name(n)));
+                let names = each().filter(|n| !apple_double(n));
+                claimed.extend(names.filter_map(kind_by_reading));
                 claimed.extend(kind_by_bytes(&head));
             }
-            let apple = apple_bytes || entry.names.iter().any(|n| apple_double(n));
+            let apple = apple_bytes || each().any(apple_double);
             if !claimed.any() && !apple {
                 continue;
             }
@@ -1147,15 +1158,18 @@ impl Scanner<'_> {
                 }
                 continue;
             }
-            // What claims nothing is read for its names: as far as its
-            // stream goes.
-            let content = if claimed.any() {
-                archive.extract(entry, None, &mut self.budget)
-            } else {
-                archive.extract_for_names(entry, &mut self.budget)
-            };
-            match content {
-                Ok(content) => {
+            // What it claims must be whole; what its stream gave before it
+            // stopped is swept all the same, claiming nothing more: a
+            // claim that fails adds "could not be checked", and takes away
+            // nothing the bytes hold (review of #42).
+            match archive.extract_as_far(entry, &mut self.budget) {
+                Ok((content, whole)) => {
+                    if !whole {
+                        if claimed.any() && !archive.is_piece() {
+                            self.unchecked(&inner);
+                        }
+                        claimed = Claims::default();
+                    }
                     let _content = cost::Held::new(content.len());
                     let origin = archive
                         .stored_origin(entry)

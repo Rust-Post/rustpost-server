@@ -1751,17 +1751,23 @@ fn streamed_entries_are_extracted_by_their_local_headers() {
 #[test]
 fn inflating_stops_where_it_must() {
     // Content that inflates in full, then a block of a reserved type.
+    // The entry is damaged, though what came out reads as a ZIP; and what
+    // that holds still counts.
+    let damaged = |inner: &[u8]| {
+        let mut stream = sync_flushed(inner);
+        stream.push(0x07);
+        scan_one(
+            "outer.zip",
+            &overlapping(1, "inner.zip", &stream, 8),
+            &Policy::builtin(),
+        )
+    };
+    let inner = zip(&[file("notes.txt", b"hi")]);
+    assert_eq!(damaged(&inner), unchecked("outer.zip (contains inner.zip)"));
     let inner = zip(&[file("run.exe", b"MZ")]);
-    let mut compress = flate2::Compress::new(flate2::Compression::default(), false);
-    let mut stream = Vec::with_capacity(inner.len() + 64);
-    compress
-        .compress_vec(&inner, &mut stream, flate2::FlushCompress::Sync)
-        .unwrap();
-    stream.push(0x07);
-    let outer = overlapping(1, "inner.zip", &stream, 8);
     assert_eq!(
-        scan_one("outer.zip", &outer, &Policy::builtin()),
-        unchecked("outer.zip (contains inner.zip)")
+        damaged(&inner),
+        blocked("outer.zip (contains inner.zip (contains run.exe))")
     );
     // A stored entry over what is left is not copied.
     let archive = read_zip(&inner, &mut fresh()).unwrap();
@@ -6076,36 +6082,35 @@ fn a_directory_that_gives_the_right_size_makes_an_entry_whole() {
         scan_one("a.zip", &archive, &Policy::builtin()),
         unchecked("a.zip (contains inner.zip)")
     );
-    // Whole, a deflate stream without its final block is damaged: not
-    // read as far as it goes, as an entry cut short would be. (After a
-    // stub, so that no streaming reader reaches the local header and
-    // reads it cut short.)
-    let inner = zip(&[file("evil.exe", b"MZ")]);
-    let flushed = sync_flushed(&inner);
-    let stub = [b'S'; 16];
-    let mut archive = zip_after(
-        &stub,
-        &[Z {
-            method: Some(8),
-            ..file("inner.bin", &flushed)
-        }],
-    );
-    archive[16 + 18..16 + 22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+    // Whole, a deflate stream without its final block is damaged, even
+    // when what it gave reads as a ZIP: not whole as far as it goes, as an
+    // entry cut short is. (After a stub, so that no streaming reader
+    // reaches the local header and reads it cut short.)
+    let read = |name: &str, stub: usize| {
+        let flushed = sync_flushed(&zip(&[file(name, b"MZ")]));
+        let mut archive = zip_after(
+            &vec![b'S'; stub],
+            &[Z {
+                method: Some(8),
+                ..file("inner.bin", &flushed)
+            }],
+        );
+        archive[stub + 18..stub + 22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+        scan_one("a.zip", &archive, &Policy::builtin())
+    };
     assert_eq!(
-        scan_one("a.zip", &archive, &Policy::builtin()),
+        read("notes.txt", 16),
         unchecked("a.zip (contains inner.bin)")
     );
-    // A streaming reader that reaches it reads it cut short, as far as
-    // it goes: evil.exe.
-    let mut archive = zip(&[Z {
-        method: Some(8),
-        ..file("inner.bin", &flushed)
-    }]);
-    archive[18..22].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
-    assert_eq!(
-        scan_one("a.zip", &archive, &Policy::builtin()),
-        blocked("a.zip (contains inner.bin (contains evil.exe))")
-    );
+    // What it holds counts, damaged there or cut short for a streaming
+    // reader that reaches it.
+    for stub in [16, 0] {
+        assert_eq!(
+            read("evil.exe", stub),
+            blocked("a.zip (contains inner.bin (contains evil.exe))"),
+            "{stub}"
+        );
+    }
 }
 
 #[test]
@@ -6699,6 +6704,232 @@ fn no_source_of_a_claim_takes_anothers_place() {
     let rar = "Content-Type: application/octet-stream; name=\"x.rar\"";
     assert_eq!(part(rar, "PK\u{3}\u{4}"), unchecked);
     assert_eq!(part(rar, "not an archive"), None);
+}
+
+/// [`entry_named`], the data deflated: `data` is the stream.
+fn deflated_entry_named(names: &[&str], data: &[u8]) -> Vec<u8> {
+    let mut out = entry_named(names, data);
+    for i in 0..out.len() - 4 {
+        match &out[i..i + 4] {
+            b"PK\x03\x04" if i == 0 => out[8] = 8,
+            b"PK\x01\x02" => out[i + 10] = 8,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A message with one attachment, with these header fields and this body.
+fn part_of(fields: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "From: a@example.org\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=p0\r\n\r\n--p0\r\n{fields}\r\n\r\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out.extend_from_slice(b"\r\n--p0--\r\n");
+    out
+}
+
+/// What `policy` refuses in a message, and in the same message sent as a
+/// file, where nothing is noted as unchecked.
+fn both_ways(raw: &[u8], policy: &Policy) -> [Option<RefusalKind>; 2] {
+    let kind = |refusal: Option<(RefusalKind, String)>| refusal.map(|(kind, _)| kind);
+    [
+        kind(kind_name(scan(raw, policy))),
+        kind(scan_one("m.eml", raw, policy)),
+    ]
+}
+
+#[test]
+fn a_claim_that_fails_takes_away_nothing_the_bytes_hold() {
+    // Review of 5b8922b: an entry that claims a ZIP, whose deflate stream
+    // stops before its final block. It could not be checked, and what it
+    // gave is swept all the same: in a message sent as a file nothing is
+    // noted as unchecked, and that alone refuses.
+    let evil = sync_flushed(&zip(&[file("evil.exe", b"MZ")]));
+    let secret = sync_flushed(&zip(&[Z {
+        flags: 1,
+        ..file("a.txt", b"secret")
+    }]));
+    let clean = sync_flushed(&zip(&[file("a.txt", b"x")]));
+    let (kind, locked) = (Some(RefusalKind::Type), Some(RefusalKind::Encrypted));
+    for names in [
+        &["x.zip", "._x.zip"][..],
+        &["._x.zip", "x.zip"],
+        &["x.zip", "x.zip"],
+        &["x.zip"],
+        &["x.rar"],
+    ] {
+        let verdicts = |stream: &[u8], policy: &Policy| {
+            let archive = deflated_entry_named(names, stream);
+            both_ways(&message(&[(&named("a.zip"), &archive)]), policy)
+        };
+        assert_eq!(verdicts(&evil, &Policy::builtin()), [kind; 2], "{names:?}");
+        assert_eq!(verdicts(&secret, &strict()), [locked; 2], "{names:?}");
+        // Holding nothing refused, it could not be checked, where that is
+        // noted: what it gave does not answer for the whole.
+        let unchecked = Some(RefusalKind::Unchecked);
+        assert_eq!(verdicts(&clean, &strict()), [unchecked, None], "{names:?}");
+    }
+    // In one piece of a split archive, whose data may go on in the next.
+    let piece = |stream: &[u8]| {
+        let archive = deflated_entry_named(&["x.zip"], stream);
+        let piece = [&b"PK\x07\x08"[..], &archive].concat();
+        both_ways(&message(&[(&named("a.z01"), &piece)]), &Policy::builtin())
+    };
+    assert_eq!(piece(&evil), [kind; 2]);
+    assert_eq!(piece(&clean), [None; 2]);
+    // There, what it gave claims nothing either: the rest may follow.
+    assert_eq!(piece(&sync_flushed(b"not an archive")), [None; 2]);
+    // An entry that claims nothing is no damaged archive.
+    let archive = deflated_entry_named(&["._x.zip"], &clean);
+    let raw = message(&[(&named("a.zip"), &archive)]);
+    assert_eq!(both_ways(&raw, &strict()), [None; 2]);
+}
+
+#[test]
+fn a_damaged_entry_is_read_once_and_within_the_limits() {
+    // What it gives is charged once, claimed or not.
+    let inner = zip(&[file("a.txt", b"x")]);
+    let stream = sync_flushed(&inner);
+    let work = |name: &str| {
+        let archive = deflated_entry_named(&[name], &stream);
+        let raw = message(&[(&named("a.zip"), &archive)]);
+        let (_, budget) = scan_counted(&raw, &[Policy::builtin()]);
+        (budget.input, budget.output)
+    };
+    let (input, output) = work("x.bin");
+    // Its first bytes, all it gave, and the byte `a.txt` in it holds.
+    assert_eq!(output, MAGIC_LEN + 1 + inner.len() + 1);
+    assert!(input <= 2 * stream.len(), "{input}");
+    assert_eq!(work("x.zip"), (input, output));
+    // Past what is left, a limit, whether or not the stream is whole.
+    let archive = deflated_entry_named(&["x.zip"], &stream);
+    let archive = read_zip(&archive, &mut fresh()).unwrap();
+    let entry = &archive.entries[0];
+    for nearly in [
+        Budget {
+            output: MAX_INFLATED_TOTAL - inner.len() + 1,
+            ..fresh()
+        },
+        Budget {
+            input: MAX_INPUT_TOTAL - stream.len() / 2,
+            ..fresh()
+        },
+    ] {
+        let mut budget = nearly;
+        assert_eq!(
+            archive.extract_as_far(entry, &mut budget),
+            Err(Fail::Limit),
+            "{budget:?}"
+        );
+    }
+    // Each level of damaged entries is a limit's worth at most: a bomb cut
+    // short refuses, also in a message sent as a file.
+    let bomb = sync_flushed(&vec![0u8; MAX_INFLATED + 1]);
+    let archive = deflated_entry_named(&["x.zip"], &bomb);
+    let raw = message(&[(&named("a.zip"), &archive)]);
+    let unchecked = Some(RefusalKind::Unchecked);
+    assert_eq!(both_ways(&raw, &Policy::builtin()), [unchecked; 2]);
+}
+
+#[test]
+fn a_body_in_an_unknown_encoding_is_swept_as_it_is() {
+    // It could not be checked; what its bytes hold as they are counts, as
+    // above.
+    let evil = zip(&[file("evil.exe", b"MZ")]);
+    let encoding = "Content-Type: application/octet-stream; name=\"x.bin\"\r\n\
+                    Content-Transfer-Encoding: x-none";
+    let raw = part_of(encoding, &evil);
+    let (kind, unchecked) = (Some(RefusalKind::Type), Some(RefusalKind::Unchecked));
+    assert_eq!(both_ways(&raw, &Policy::builtin()), [kind; 2]);
+    // A message sent as a file in one too.
+    let encoding = encoding.replace("x.bin", "in.eml");
+    let inner = part_of("Content-Type: text/plain; name=\"evil.exe\"", b"MZ");
+    let raw = part_of(&encoding, &inner);
+    assert_eq!(both_ways(&raw, &Policy::builtin()), [kind; 2]);
+    let raw = part_of(&encoding, b"nothing");
+    assert_eq!(both_ways(&raw, &Policy::builtin()), [unchecked, None]);
+}
+
+#[test]
+fn each_reading_of_a_name_is_judged_alone() {
+    // Review of 5b8922b: `x.zip` NUL `/._y` is `x.zip` to a reader that
+    // cuts at the NUL, whatever the whole looks like.
+    let p = Policy::builtin();
+    let kind = |refusal: Option<(RefusalKind, String)>| refusal.map(|(kind, _)| kind);
+    let unchecked = Some(RefusalKind::Unchecked);
+    for name in ["x.zip\0/._y", "x.zip", "__MACOSX/\0.zip\0"] {
+        let archive = entry_named(&[name], b"not an archive");
+        let want = (name != "__MACOSX/\0.zip\0").then_some(RefusalKind::Unchecked);
+        assert_eq!(kind(scan_one("a.zip", &archive, &p)), want, "{name:?}");
+    }
+    // So for data that is not there: only a directory, or only an
+    // AppleDouble file, misses nothing.
+    for (name, want) in [
+        ("x.zip\0/._y", unchecked),
+        ("x.zip\0/", unchecked),
+        ("x/", None),
+        ("x/\0/", None),
+        ("._x", None),
+    ] {
+        let mut archive = local_with("a.txt", 0, 0, b"x");
+        let directory = archive.len() as u32;
+        let missing = central_for(name, 5, 1_000_000);
+        archive.extend(&missing);
+        archive.extend(end_record(1, missing.len() as u32, directory));
+        assert_eq!(kind(scan_one("a.zip", &archive, &p)), want, "{name:?}");
+    }
+}
+
+#[test]
+fn a_type_adds_no_claim_to_a_name_and_bytes_that_agree() {
+    // Review of 5b8922b: mail programs send a RAR or a 7z as
+    // `application/zip`. Only that narrow.
+    let (rar, seven, zipped) = (rar5(false, false), fixture("plain-header.7z"), {
+        zip(&[file("a.txt", b"x")])
+    });
+    let verdict = |mime: &str, name: Option<&str>, data: &[u8], policy: &Policy| {
+        let name = name.map_or(String::new(), |n| format!("; name=\"{n}\""));
+        let fields = format!("Content-Type: application/{mime}{name}");
+        kind_name(scan(&message(&[(&fields, data)]), policy)).map(|(kind, _)| kind)
+    };
+    let p = Policy::builtin();
+    let unchecked = Some(RefusalKind::Unchecked);
+    for mime in ["zip", "x-zip", "x-zip-compressed"] {
+        for policy in [&p, &strict()] {
+            assert_eq!(verdict(mime, Some("x.rar"), &rar, policy), None, "{mime}");
+            assert_eq!(verdict(mime, Some("x.7z"), &seven, policy), None, "{mime}");
+        }
+        // No name, a name of no kind, or one that disagrees with the
+        // bytes, or bytes of no kind: the type claims.
+        assert_eq!(verdict(mime, None, &rar, &p), unchecked, "{mime}");
+        assert_eq!(verdict(mime, Some("x.bin"), &rar, &p), unchecked, "{mime}");
+        assert_eq!(verdict(mime, Some("x.7z"), &rar, &p), unchecked, "{mime}");
+        assert_eq!(
+            verdict(mime, Some("x.rar"), b"junk", &p),
+            unchecked,
+            "{mime}"
+        );
+    }
+    // A ZIP sent as a RAR, where passwords matter.
+    assert_eq!(verdict("x-rar", Some("x.zip"), &zipped, &strict()), None);
+    assert_eq!(verdict("x-rar", None, &zipped, &strict()), unchecked);
+    // Two names, of which one disagrees.
+    let fields = "Content-Type: application/zip; name=\"x.rar\"\r\n\
+                  Content-Disposition: attachment; filename=\"x.7z\"";
+    let raw = message(&[(fields, &rar)]);
+    assert_eq!(both_ways(&raw, &p)[0], unchecked);
+    // A broken `x.zip` that starts as a RAR claims a ZIP by its name.
+    let broken = b"Rar!\x1a\x07\x00 and no ZIP";
+    for mime in ["octet-stream", "zip", "x-rar"] {
+        assert_eq!(
+            verdict(mime, Some("x.zip"), broken, &p),
+            unchecked,
+            "{mime}"
+        );
+    }
 }
 
 #[test]
