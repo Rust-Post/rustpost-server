@@ -837,7 +837,13 @@ async fn sync_collection() {
         .report(ana, &cal, &sync(&token_of(&first.body), Some(2)))
         .await;
     assert_eq!(rest.body.matches("<D:getetag>").count(), 1);
-    assert!(!rest.body.contains("507"));
+    // The status line, not the bare digits: hrefs carry the account's
+    // random id, whose hex digits contain "507" in about one run in 140.
+    assert!(
+        !rest.body.contains("507 Insufficient Storage"),
+        "{}",
+        rest.body
+    );
 
     for bad in [
         "urn:rustpost:sync:1:1",
