@@ -555,6 +555,53 @@ fn zip64_records_at_one_locator(size: usize) -> Vec<u8> {
     message(&[attachment("a.zip", &data)])
 }
 
+/// `locals` empty local headers, `centrals` central headers whose offset
+/// is 0, and `ends` end records, each of a directory around all of those,
+/// with a shift of its own: `past` bytes past each local header, then
+/// places with no header. So every directory looks for every central
+/// header's local header at a place of its own, and with `past` 0 finds
+/// one there.
+fn crossed(locals: usize, centrals: usize, ends: usize, past: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    for _ in 0..locals {
+        data.extend_from_slice(b"PK\x03\x04\x14\x00");
+        data.extend_from_slice(&[0; 24]);
+    }
+    data.extend(std::iter::repeat_n(0u8, ends.saturating_sub(locals)));
+    let directory = data.len();
+    for _ in 0..centrals {
+        data.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00");
+        data.extend_from_slice(&[0; 38]);
+    }
+    for i in 0..ends {
+        let size = (data.len() - directory) as u32;
+        let shift = if i < locals {
+            30 * i + past
+        } else {
+            30 * locals + i - locals
+        };
+        data.extend_from_slice(b"PK\x05\x06\0\0\0\0\x01\0\x01\0");
+        data.extend_from_slice(&size.to_le_bytes());
+        data.extend_from_slice(&((directory - shift) as u32).to_le_bytes());
+        data.extend_from_slice(&[0; 2]);
+    }
+    message(&[attachment("a.zip", &data)])
+}
+
+/// Directories, central headers and local headers crossed (review of
+/// #42): a reading for each directory and central header.
+fn crossed_readings(size: usize) -> Vec<u8> {
+    let third = raw_for(size) / (3 * 30 + 46 + 3 * 22);
+    crossed(3 * third, third, 3 * third, 0)
+}
+
+/// Many directories around many central headers, whose shifts lead to no
+/// local header: as many looks, and no reading.
+fn crossed_directories(size: usize) -> Vec<u8> {
+    let third = raw_for(size) / 3;
+    crossed(third / 30, third / 46, third / 23, 1)
+}
+
 /// One stored local header and as many central headers pointing at it as
 /// fit, each with a size of its own that fits: as many readings.
 fn zip_distinct_readings(size: usize) -> Vec<u8> {
@@ -785,6 +832,14 @@ fn generators() -> Vec<(&'static str, Generator)> {
         (
             "ZIP64 end records at one locator",
             zip64_records_at_one_locator,
+        ),
+        (
+            "directories, central and local headers crossed",
+            crossed_readings,
+        ),
+        (
+            "directories around many central headers",
+            crossed_directories,
         ),
         ("ZIP readings of many sizes", zip_distinct_readings),
         ("deflate bombs", deflate_bombs),

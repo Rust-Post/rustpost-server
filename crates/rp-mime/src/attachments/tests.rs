@@ -3611,9 +3611,22 @@ fn a_directory_is_walked_once_however_many_records_give_it() {
     // Each more record costs its own bytes and a probe or two, not a walk
     // of the hundred headers again; but its directory, of a shift of its
     // own, is around the headers it reaches, and is looked at for each of
-    // them (4 bytes each): each is a reading of them.
+    // them: each is a reading of them.
     let more = all.searched - one.searched - (many.len() - archive.len());
-    assert!(more <= 200 * (64 + 4 * 100), "{more}");
+    let start = archive.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let headers: Vec<usize> = archive
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i))
+        .collect();
+    let looks: usize = (1..=200)
+        .map(|i| headers.iter().filter(|&&at| at >= start + 22 * i).count())
+        .sum();
+    assert_eq!(headers.len(), 100);
+    assert!(
+        more <= 200 * 64 + looks * zip::DIRECTORY_LOOK,
+        "{more} {looks}"
+    );
 }
 
 #[test]
@@ -5347,10 +5360,10 @@ fn each_charge_is_made() {
     // Each entry counted also charges its fixed fields; the record is
     // probed right before the locator and at the offset it gives (4 bytes
     // each), the directory the record gives is also walked, one central
-    // header (4 bytes probed), and looked at for it (4 bytes).
+    // header (4 bytes probed), and looked at for it.
     assert_eq!(
         a.searched - a.entries * ENTRY_BYTES,
-        c.searched - c.entries * ENTRY_BYTES + 4 + 4 + 4 + 4,
+        c.searched - c.entries * ENTRY_BYTES + 4 + 4 + 4 + zip::DIRECTORY_LOOK,
         "{a:?} {c:?}"
     );
 }
@@ -6541,6 +6554,118 @@ fn encoded_words_in_fields_only_the_sweep_reads() {
         kind_name(scan(&raw, &p)).map(|r| r.0),
         Some(RefusalKind::Type)
     );
+}
+
+/// `locals` empty local headers, then central headers named `names`, all
+/// at offset 0, then an end record for each of `shifts`, of a directory
+/// around all the central headers that moves them by it.
+fn crossed(locals: usize, names: &[&str], shifts: &[usize]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for _ in 0..locals {
+        data.extend(local_with("", 0, 0, b""));
+    }
+    let directory = data.len();
+    for name in names {
+        data.extend(central_for(name, 0, 0));
+    }
+    for shift in shifts {
+        let size = (data.len() - directory) as u32;
+        data.extend(end_record(1, size, (directory - shift) as u32));
+    }
+    data
+}
+
+#[test]
+fn every_directory_reads_every_central_header_or_a_limit_is_reached() {
+    // Review of #42 (a list of local headers was kept for every central
+    // header: 421 MB for a message of 1.1 MB): 20 directories, each with
+    // the shift of another local header, around 10 central headers. Each
+    // local header is read by all 10.
+    let names: Vec<String> = (0..10).map(|i| format!("c{i}.txt")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let shifts: Vec<usize> = (0..20).map(|i| 30 * i).collect();
+    let archive = crossed(20, &names, &shifts);
+    let mut budget = fresh();
+    let read = read_zip(&archive, &mut budget).unwrap();
+    assert_eq!(read.entries.len(), 20);
+    for entry in &read.entries {
+        for name in &names {
+            assert!(entry.names.iter().any(|n| n == name), "{name} {entry:?}");
+        }
+    }
+    // Each reading is charged, the ten headers' own and the 190 copies,
+    // and the 20 local names: with one name less than that left, no
+    // reading is dropped, the archive reaches a limit.
+    assert_eq!(budget.name_count, 10 + 190 + 20);
+    let left = |names: usize| Budget {
+        name_count: MAX_NAMES - names,
+        ..fresh()
+    };
+    assert!(read_zip(&archive, &mut left(220)).is_ok());
+    assert!(matches!(
+        read_zip(&archive, &mut left(219)),
+        Err(Fail::Limit)
+    ));
+    // The limit is reached as the copies are made, before any local header
+    // is read.
+    let mut short = left(100);
+    assert!(matches!(read_zip(&archive, &mut short), Err(Fail::Limit)));
+    assert_eq!(short.name_count, MAX_NAMES);
+}
+
+#[test]
+fn a_local_header_is_read_once_for_each_central_header_that_reaches_it() {
+    // What the names charged count: each central header's own, a copy for
+    // each reading past its first, and each local header's.
+    let named = |archive: &[u8]| {
+        let mut budget = fresh();
+        read_zip(archive, &mut budget).unwrap();
+        budget.name_count
+    };
+    // Two directories of one shift: one reading.
+    assert_eq!(named(&crossed(1, &["b.txt"], &[0, 0])), 1 + 1);
+    // `a.txt` is only at its raw offset (its directory's shift, 30, leads
+    // to no local header), so every entry is also read there. `b.txt` is
+    // at 30 by that directory and at 0 by a smaller one around it alone,
+    // which is its raw offset too: two readings, not three.
+    let locals = local_with("", 0, 0, b"").repeat(2);
+    let a = central_for("a.txt", 0, 30);
+    let b = central_for("b.txt", 0, 0);
+    let mut data = [locals.clone(), a.clone(), b.clone()].concat();
+    let all = (a.len() + b.len()) as u32;
+    data.extend(end_record(2, all, 60 - 30));
+    data.extend(end_record(1, b.len() as u32 + 22, 60 + a.len() as u32));
+    assert_eq!(named(&data), 2 + 1 + 2);
+    // A central header no directory lists, only at its raw offset, moves
+    // no other entry there: no reader reads it as one.
+    let mut data = [locals, b.clone(), b.clone()].concat();
+    let directory = (60 + b.len() - 30) as u32;
+    data.extend(end_record(1, b.len() as u32, directory));
+    assert_eq!(named(&data), 2 + 2);
+}
+
+#[test]
+fn each_reading_of_a_central_header_is_held() {
+    let peak_of = |archive: &[u8]| {
+        cost::take_peak_held();
+        drop(read_zip(archive, &mut fresh()).unwrap());
+        cost::take_peak_held()
+    };
+    // Central headers alone: what the sweep noted of each, and the header
+    // with its name, in the list of them and as an entry.
+    let names = vec!["a.txt"; 500];
+    let alone = crossed(0, &names, &[]);
+    let each = 2 * 16 + NAME_OVERHEAD + 5 + zip::HEADER_BYTES + zip::CENTRAL_BYTES;
+    assert_eq!(peak_of(&alone), 500 * each);
+    // One more directory around a central header, whose shift leads to
+    // another local header or, one byte off, to none: one more reading,
+    // with a copy of the header and its name.
+    let name = "n".repeat(1000);
+    let two = peak_of(&crossed(2, &[&name], &[0, 30]));
+    let one = peak_of(&crossed(2, &[&name], &[0, 29]));
+    let copy =
+        NAME_OVERHEAD + name.len() + zip::HEADER_BYTES + zip::CENTRAL_BYTES + zip::READING_BYTES;
+    assert_eq!(two, one + copy);
 }
 
 #[test]

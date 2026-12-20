@@ -425,7 +425,10 @@ any of them refuses the message under rule 4. Per message:
   sweep found whose own size says it ends at the locator, which finds a
   record with extensible data behind a prefix), the size of every ZIP64
   end record the sweep found, and each directory around each central
-  header (each one's shift is a reading of it).
+  header, 64 bytes each (its shift is looked up for a local header, and
+  each one found is a reading, kept as a copy of the central header with
+  its names charged again: past the names limit, the archive could not
+  be checked).
 
 Work is charged as it is done, by the loop that does it, and also when it
 fails: a decoder that runs out of input stops there and its input and
@@ -451,7 +454,8 @@ body without its boundary, nested ZIPs, deflate bombs, 7z headers of
 many folders, of folders of many coders or of unpack info given again
 and again, RAR 5 extra areas, 7z archive properties and unpacked
 headers, and ZIP extra fields that many headers found at many signatures
-share, many header fields, many empty parts) and bounds the work the
+share, ZIP directories, central headers and local headers crossed, many
+header fields, many empty parts) and bounds the work the
 scan counts (bytes read, compared, searched or written, tables set up)
 and the memory it holds (names, decoded readings, extracted entries, the
 parse of each message) by a constant times the message's size plus what

@@ -141,6 +141,37 @@ struct Header {
     compressed: u64,
 }
 
+impl Header {
+    /// A copy for one more reading of this header: its names charged, and
+    /// the copy held, before it is kept.
+    fn charged_copy(
+        &self,
+        budget: &mut Budget,
+        held: &mut super::cost::Held,
+    ) -> Result<Self, Fail> {
+        let names = charged_copy(&self.names, budget, held)?;
+        held.add(HEADER_BYTES + CENTRAL_BYTES);
+        Ok(Self { names, ..*self })
+    }
+}
+
+/// A reading of a central header: the header, whether a directory lists
+/// it, and the local header it is read at.
+type Central = (Header, bool, Option<usize>);
+
+/// What a [`Central`] holds in the list of them, with its place among
+/// those with a raw offset. The list is kept while the entries
+/// ([`HEADER_BYTES`]) are made from it.
+pub(super) const CENTRAL_BYTES: usize =
+    std::mem::size_of::<Central>() + std::mem::size_of::<(usize, usize)>();
+
+/// Where the local header `offset` gives is, moved by `shift`, when there
+/// is one.
+fn local_at(offset: u64, shift: u64, locals: &BTreeSet<usize>) -> Option<usize> {
+    let local = usize::try_from(offset.checked_add(shift)?).ok()?;
+    locals.contains(&local).then_some(local)
+}
+
 /// Encrypted, by a header whose method ZIP defines.
 fn encrypted(flags: u16, method: u16) -> bool {
     METHODS.contains(&method) && (flags & FLAG_ENCRYPTED != 0 || method == METHOD_AES)
@@ -234,11 +265,24 @@ impl<'a> Archive<'a> {
             if fresh { budget.entries(1) } else { Ok(()) }
         };
         // Central headers first: each counts, and says where its local
-        // header is: under its own directory's shift, else at its raw
-        // offset.
-        let mut centrals = Vec::new();
-        let mut found_centrals = Vec::new();
+        // headers are: under the shift of each directory around it, else at
+        // its raw offset. Each local header found is a reading of its own
+        // (rule 2), with a copy of the central header whose names are
+        // charged before it is kept: nothing is kept per header and shift
+        // but the readings the names limit lets in, and past it the
+        // archive cannot be checked (review of #42).
+        let mut centrals: Vec<Central> = Vec::new();
         let mut around = ends.around();
+        // The local headers the shifts find for one header (room for the
+        // directories around it: DIRECTORY_BYTES).
+        let mut shifted = Vec::new();
+        // Central headers, by their place in `centrals`, whose raw offset
+        // leads to a local header that no shift found.
+        let mut raws: Vec<(usize, usize)> = Vec::new();
+        // Info-ZIP unzip drops the shift for the rest of the archive when
+        // an entry's local header is only at its offset as it is: then
+        // every entry is also read there.
+        let mut unshifted = false;
         for &at in &found.centrals {
             count(at, budget)?;
             // Its name and extra field, read for ZIP64 values and names:
@@ -249,42 +293,34 @@ impl<'a> Archive<'a> {
             };
             readable = true;
             header.names = bytes_of.names(budget)?;
-            held.add(bytes(&header.names) + HEADER_BYTES);
+            held.add(bytes(&header.names) + HEADER_BYTES + CENTRAL_BYTES);
             // Every directory around it lists it for its disk, and gives
             // its shift to find its local header with.
             let around = around.at(at, budget)?;
-            let (listed, shifted, raw) =
-                ends.read_central(at, header.disk, offset, around, &local_set);
-            found_centrals.push((header, listed, shifted, raw));
-        }
-        // Info-ZIP unzip drops the shift for the rest of the archive when
-        // an entry's local header is only at its offset as it is: then
-        // every entry is also read there. Each local header found is a
-        // reading of its own (rule 2), its names charged again.
-        let unshifted = found_centrals
-            .iter()
-            .any(|(_, listed, shifted, raw)| *listed && shifted.is_empty() && raw.is_some());
-        for (header, listed, mut locals, raw) in found_centrals {
-            if let Some(raw) = raw
-                && (unshifted || locals.is_empty())
-            {
-                locals.push(raw);
-            }
-            locals.sort_unstable();
-            locals.dedup();
-            let Some((&first, others)) = locals.split_first() else {
-                centrals.push((header, listed, None));
-                continue;
-            };
-            for &local in others {
-                let copy = Header {
-                    names: charged_copy(&header.names, budget, &mut held)?,
-                    ..header
-                };
-                held.add(HEADER_BYTES);
+            let find = |shift| local_at(offset, shift, &local_set);
+            let listed = ends.lists(at, header.disk, around);
+            shifted.clear();
+            shifted.extend(around.iter().filter_map(|&(_, shift, _)| find(shift)));
+            shifted.sort_unstable();
+            shifted.dedup();
+            let raw = find(0).filter(|raw| shifted.binary_search(raw).is_err());
+            let first = shifted.first().copied();
+            for &local in shifted.iter().skip(1) {
+                let copy = header.charged_copy(budget, &mut held)?;
                 centrals.push((copy, listed, Some(local)));
             }
-            centrals.push((header, listed, Some(first)));
+            if let (Some(raw), Some(_)) = (raw, first) {
+                raws.push((centrals.len(), raw));
+            }
+            unshifted |= listed && first.is_none() && raw.is_some();
+            centrals.push((header, listed, first.or(raw)));
+        }
+        if unshifted {
+            for (i, raw) in raws {
+                let (header, listed, _) = &centrals[i];
+                let copy = (header.charged_copy(budget, &mut held)?, *listed, Some(raw));
+                centrals.push(copy);
+            }
         }
         let pointed: BTreeSet<usize> = centrals
             .iter()
@@ -546,10 +582,10 @@ type Reading = (u16, Option<(usize, usize)>, bool);
 
 /// What a header's entry holds besides its names (its fields, its place
 /// in the lists and maps that keep it), for [`Held`](super::cost::Held).
-const HEADER_BYTES: usize = 192;
+pub(super) const HEADER_BYTES: usize = 192;
 
 /// What a reading's place in the index of readings holds, for [`Held`](super::cost::Held).
-const READING_BYTES: usize = 64;
+pub(super) const READING_BYTES: usize = 64;
 
 /// `names` again, each charged as a name and held.
 fn charged_copy(
@@ -647,7 +683,8 @@ struct Around<'e> {
 
 impl Around<'_> {
     /// The directories around a central header at `at`, no earlier than
-    /// the last one asked about; each charged, as end records may be many.
+    /// the last one asked about; each charged before it is looked at, as
+    /// end records may be many.
     fn at(&mut self, at: usize, budget: &mut Budget) -> Result<&[(usize, u64, u32)], Fail> {
         while let Some(&(start, end, shift, disk)) = self.directories.get(self.next) {
             if start > at {
@@ -656,8 +693,8 @@ impl Around<'_> {
             self.active.push((end, shift, disk));
             self.next += 1;
         }
-        self.active.retain(|&(end, _, _)| at < end);
         budget.search(DIRECTORY_LOOK.saturating_mul(self.active.len()))?;
+        self.active.retain(|&(end, _, _)| at < end);
         Ok(&self.active)
     }
 }
@@ -673,41 +710,19 @@ impl Ends {
         }
     }
 
-    /// How the directories `around` a central header at `at` read it, for
-    /// an entry on disk `disk` whose local header is at `offset` in the
-    /// archive's own numbering: whether one lists it (one of that disk
-    /// holds it, or a walk reached it), every local header the shift of
-    /// one of them reaches, and the one at the offset as it is. Each is a
-    /// reading of its own (rule 2; review of #42: the nearest directory's
-    /// alone was read, then the first one found, and a decoy where one
-    /// reader looks hid what another reads).
-    fn read_central(
-        &self,
-        at: usize,
-        disk: u32,
-        offset: u64,
-        around: &[(usize, u64, u32)],
-        locals: &BTreeSet<usize>,
-    ) -> (bool, Vec<usize>, Option<usize>) {
-        let listed = self.shared.contains(&at)
+    /// Whether one of the directories `around` a central header at `at`,
+    /// for an entry on disk `disk`, lists it: one of that disk holds it, or
+    /// a walk reached it.
+    fn lists(&self, at: usize, disk: u32, around: &[(usize, u64, u32)]) -> bool {
+        self.shared.contains(&at)
             || self.walked.get(&at) == Some(&disk)
-            || around.iter().any(|&(_, _, this)| this == disk);
-        let find = |shift: u64| {
-            let local = usize::try_from(offset.checked_add(shift)?).ok()?;
-            locals.contains(&local).then_some(local)
-        };
-        let mut shifted: Vec<usize> = around
-            .iter()
-            .filter_map(|&(_, shift, _)| find(shift))
-            .collect();
-        shifted.sort_unstable();
-        shifted.dedup();
-        (listed, shifted, find(0))
+            || around.iter().any(|&(_, _, this)| this == disk)
     }
 }
 
 /// What a directory holds while an archive is read: its place in the
-/// list, in the walks, and among those around a header.
+/// list, in the walks, and among those around a header, with the local
+/// header it finds for it.
 pub(super) const DIRECTORY_BYTES: usize = 3 * std::mem::size_of::<(usize, usize, u64, u32)>();
 
 /// What a ZIP64 end record kept by where it ends holds: its place in the
@@ -718,8 +733,12 @@ pub(super) const BY_END_BYTES: usize = 2
     + std::mem::size_of::<usize>()
     + super::cost::ALLOCATION;
 
-/// What looking at one directory for a central header costs, as searched.
-const DIRECTORY_LOOK: usize = 4;
+/// What looking at one directory for a central header costs, as searched:
+/// about the time a search of this many bytes takes, since the look is a
+/// lookup of the local header its shift leads to. Charged less, many
+/// directories around many headers took a second to reach the limit
+/// (review of #42).
+pub(super) const DIRECTORY_LOOK: usize = 64;
 
 /// How many central headers the directory walks hold, counted once for
 /// each disk they keep (tests: the index is bounded by the headers).
@@ -746,7 +765,7 @@ pub(super) fn listed_by_ends(data: &[u8], at: usize, disk: u32) -> bool {
         let mut around = ends.around();
         around
             .at(at, &mut budget)
-            .is_ok_and(|around| ends.read_central(at, disk, 0, around, &BTreeSet::new()).0)
+            .is_ok_and(|around| ends.lists(at, disk, around))
     })
 }
 
