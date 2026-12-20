@@ -1,0 +1,19 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain
+
+hello
+--b0
+Content-Type: application/x-rar-compressed; name="a.rar"
+Content-Disposition: attachment; filename="a.rar"
+Content-Transfer-Encoding: base64
+
+SlVOS1BLAwQUAAAACAAkh5FdV3V+jAcAAABmAAAACAAAAGV2aWwuZXhl841ioAMAAFBLAQIUAxQA
+AAAIACSHkV1XdX6MBwAAAGYAAAAIAAAAAAAAAAAAAACAAQAAAABldmlsLmV4ZVBLBQYAAAAAAQAB
+ADYAAAAtAAAAAAA=
+--b0--

@@ -7,6 +7,7 @@
 //! Only `rp-mail` may call the mutating methods.
 
 mod antispam;
+mod attachments;
 pub mod calendar;
 mod compose;
 pub mod conformance;
@@ -26,6 +27,7 @@ pub use antispam::{
     AntispamSenderRecord, AntispamSettingsRecord, AntispamSettingsUpdate, CONFLICT_ANTISPAM_SENDER,
     CONFLICT_ANTISPAM_ZONE,
 };
+pub use attachments::AttachmentPolicyRecord;
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
@@ -97,6 +99,40 @@ pub enum Refusal {
     /// Only notes go in the notes folder, and nothing goes under it
     /// (docs/virtual-folders.md 2, rules 1 and 2).
     NotesMailbox,
+    /// An [`QuotaCheck::Enforce`] write would take the account's usage past
+    /// its limit (docs/quota.md 1, rule 2).
+    OverQuota,
+}
+
+/// How a new email meets the account's quota (docs/quota.md 1). There is
+/// no default: every caller says which kind of write it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaCheck {
+    /// A write the user asked for: refused with [`Refusal::OverQuota`]
+    /// when `used + size` would pass the limit (rule 2).
+    Enforce,
+    /// Mail that must not be lost: inbound SMTP accepted at RCPT, DSNs,
+    /// the server's own notices. Stored past the limit (rule 6).
+    Exempt,
+}
+
+/// An account's mail usage and limit, read from one row at one moment
+/// (docs/quota.md 1, rule 9).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Quota {
+    /// Octets: the sum of the sizes of the account's emails.
+    pub used: u64,
+    /// Octets; `None` is unlimited.
+    pub limit: Option<u64>,
+}
+
+impl Quota {
+    /// Whether `size` more octets fit: the comparison the store makes for
+    /// [`QuotaCheck::Enforce`].
+    pub fn fits(&self, size: u64) -> bool {
+        self.limit
+            .is_none_or(|limit| self.used.checked_add(size).is_some_and(|n| n <= limit))
+    }
 }
 
 /// The hierarchy delimiter. `mailbox.name` is the full path joined with it,
@@ -131,11 +167,12 @@ pub struct CountsWanted {
     pub recent: bool,
     pub deleted: bool,
     pub size: bool,
+    pub deleted_storage: bool,
 }
 
 impl CountsWanted {
     pub fn any(&self) -> bool {
-        self.recent || self.deleted || self.size
+        self.recent || self.deleted || self.size || self.deleted_storage
     }
 }
 
@@ -149,6 +186,10 @@ pub struct MailboxCounts {
     /// The sum of the messages' sizes in octets, each as `MessageRow::size`
     /// gives it (IMAP's STATUS SIZE, RFC 8438).
     pub size: u64,
+    /// The sum of the sizes of the messages with `\Deleted` in this
+    /// mailbox, as `size` counts them (IMAP's STATUS DELETED-STORAGE, RFC
+    /// 9208 5.1; docs/quota.md 4).
+    pub deleted_storage: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,6 +291,8 @@ pub struct NewEmail {
     /// message is queued for the worker even without the field (it moves
     /// `last_seen`). `None` everywhere else.
     pub autocrypt_from: Option<String>,
+    /// Whether the account's quota may refuse it (docs/quota.md 3).
+    pub quota: QuotaCheck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,9 +425,9 @@ pub struct Change {
     pub op: String,
 }
 
-/// A message handed to the outbound queue.
+/// What a queue row says of a message handed to the outbound queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NewQueuedMessage {
+pub struct QueueRow {
     pub id: String,
     pub org_id: OrgId,
     /// The account that submitted it, which receives its DSNs.
@@ -399,6 +442,41 @@ pub struct NewQueuedMessage {
     /// `(address, domain)` pairs, all due at `created_at`. The domain is
     /// what delivery routes on, lowercased.
     pub recipients: Vec<(String, String)>,
+}
+
+/// A message handed to the outbound queue. It can only be made from a
+/// [`QueueRow`] and the proof that its blob's bytes went through the
+/// attachment scan (docs/attachments.md rules 6 and 12): nothing reaches
+/// the outbound queue unchecked, and what was checked is what is queued.
+/// Its fields are read through the row and cannot change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewQueuedMessage {
+    row: QueueRow,
+}
+
+impl NewQueuedMessage {
+    /// The row, if `checked` is the proof for its blob's bytes.
+    pub fn new(row: QueueRow, checked: &rp_mime::attachments::Checked) -> Option<Self> {
+        (row.blob_hash.0 == checked.sha256()).then_some(Self { row })
+    }
+
+    /// The same checked bytes under another id (queued again).
+    pub fn with_id(&self, id: String) -> Self {
+        Self {
+            row: QueueRow {
+                id,
+                ..self.row.clone()
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for NewQueuedMessage {
+    type Target = QueueRow;
+
+    fn deref(&self) -> &QueueRow {
+        &self.row
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -792,7 +870,12 @@ pub trait Store: Send + Sync + 'static {
     /// `Refused(NoMailbox)` if one of those mailboxes does not exist (any
     /// more): the caller may have looked it up just before another session
     /// deleted it.
+    /// `Refused(OverQuota)` when `email.quota` is `Enforce` and it does not
+    /// fit (docs/quota.md 1, rule 2).
     async fn deliver(&self, email: NewEmail) -> Result<Delivered>;
+    /// The account's usage and limit (docs/quota.md 1, rule 9).
+    /// `NotFound("account")` for an unknown account.
+    async fn quota(&self, account: AccountId) -> Result<Quota>;
     /// Applies `change` to `uids` and returns the rows that actually changed.
     async fn store_flags(
         &self,
@@ -1092,6 +1175,34 @@ pub trait Store: Send + Sync + 'static {
     /// `Conflict(CONFLICT_ANTISPAM_SENDER)` when `(kind, value)` exists.
     async fn add_antispam_sender(&self, sender: AntispamSenderRecord) -> Result<()>;
     async fn delete_antispam_sender(&self, id: &str) -> Result<()>;
+
+    // Blocked attachment types (docs/attachments.md). Domains are passed
+    // normalised.
+
+    /// The stored policies of those of `domains` that have one.
+    async fn attachment_policies(&self, domains: &[String]) -> Result<Vec<AttachmentPolicyRecord>>;
+    /// Saves `record` under a new revision, taken from one sequence for
+    /// every domain so that none is ever given twice, only if the stored
+    /// revision is `expected` (0: none stored), in one statement, and
+    /// returns what was saved; `None` when the revision was another.
+    /// `NotFound` for an unknown domain. `record.revision` is ignored.
+    async fn save_attachment_policy(
+        &self,
+        record: AttachmentPolicyRecord,
+        expected: i64,
+    ) -> Result<Option<AttachmentPolicyRecord>>;
+    /// `None` when the domain does not exist, else its stored policy if it
+    /// has one: one read.
+    async fn domain_attachment_policy(
+        &self,
+        domain: &str,
+    ) -> Result<Option<Option<AttachmentPolicyRecord>>>;
+    /// The domains of the account's addresses (lower case), sorted, each
+    /// with its stored policy if it has one, read at once.
+    async fn account_attachment_policies(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<(String, Option<AttachmentPolicyRecord>)>>;
 
     async fn blob_refs(&self, org: OrgId, hash: &BlobHash) -> Result<i64>;
 

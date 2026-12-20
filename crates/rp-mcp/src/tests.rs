@@ -2034,7 +2034,14 @@ async fn send_email_submits_and_keeps_a_sent_copy() {
     assert!(raw.contains("Subject: Lunch?"), "{raw}");
     assert!(raw.contains("At one.\r\nAna"), "{raw}");
     assert!(raw.contains("From: Ana Ruiz <ana@example.org>"), "{raw}");
-    assert!(!raw.to_lowercase().contains("bcc"), "{raw}");
+    // No Bcc field and no hidden address. Not a search for the letters
+    // "bcc": the random hex of the Message-ID holds them now and then.
+    assert!(
+        !raw.lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("bcc:")),
+        "{raw}"
+    );
+    assert!(!raw.contains("boss@example.com"), "{raw}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3234,4 +3241,63 @@ async fn moves_through_mcp_never_queue_spam_feedback() {
         .await
         .unwrap();
     assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// The send's attachment policy cannot be read: it fails before anything
+/// is queued, and the model hears that nothing went out, not that it may
+/// have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_whose_attachment_policy_cannot_be_read_says_it_was_not_sent() {
+    let env = Env::new().await;
+    env.store
+        .execute_sql("ALTER TABLE attachment_policy RENAME TO attachment_policy_away")
+        .await;
+    let message = env
+        .tool_error(
+            "send_email",
+            json!({ "to": ["eva@example.org"], "subject": "Hi", "body": "x" }),
+        )
+        .await;
+    assert!(message.starts_with("The email was not sent"), "{message}");
+    assert!(!message.contains("may have"), "{message}");
+    assert!(env.ids_in("drafts").await.is_empty(), "{message}");
+    env.nothing_queued().await;
+    assert_eq!(env.delivered_to(&env.eva).await.len(), 0);
+}
+
+/// docs/quota.md 3 and 4: a note that does not fit is refused with a
+/// message the assistant can relay, and writes nothing; a note replacing
+/// the client's own frees the old one's room first.
+#[tokio::test]
+async fn a_note_must_fit_in_the_quota() {
+    let env = Env::new().await;
+    env.grant(CLAUDE, "grant-c").await;
+    let keyed =
+        |title: &str| json!({ "kind": "summary", "title": title, "body": "x", "key": "daily" });
+    let first = env.note(keyed("one")).await;
+    let used = env.mail.quota(env.ana.id).await.unwrap().used;
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(Some(used + 50)),
+        ..Default::default()
+    };
+    env.mail
+        .update_user(None, env.ana.id, update)
+        .await
+        .unwrap();
+
+    let second = env.note(keyed("two")).await;
+    assert_eq!(second["replaced"], first["id"]);
+
+    let state = env.mail.state(env.ana.id, "email").await.unwrap();
+    let error = env
+        .note_error(
+            "grant-c",
+            json!({ "kind": "note", "title": "more", "body": "x" }),
+        )
+        .await;
+    assert_eq!(
+        error,
+        "The user's mailbox is full: the note does not fit in their quota. Nothing was written."
+    );
+    assert_eq!(env.mail.state(env.ana.id, "email").await.unwrap(), state);
 }

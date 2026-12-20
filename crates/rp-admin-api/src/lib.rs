@@ -8,6 +8,7 @@
 //! `rp_mail::admin`.
 
 mod antispam;
+mod attachments;
 mod auth;
 mod check;
 mod crypto;
@@ -536,6 +537,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             "/domains/{name}/sieve",
             get(sieve::get_domain).patch(sieve::update_domain),
         )
+        .route(
+            "/domains/{name}/attachments",
+            get(attachments::get_policy).put(attachments::update_policy),
+        )
         .route("/users/{id}/sieve", get(sieve::get_user))
         .route(
             "/users/{id}/sieve/suspension",
@@ -664,6 +669,8 @@ impl Modify for Security {
         sieve::get_user,
         sieve::suspend,
         sieve::resume,
+        attachments::get_policy,
+        attachments::update_policy,
         tracking::search_traces,
         tracking::get_trace,
         logs::logs,
@@ -773,6 +780,8 @@ impl Modify for Security {
         sieve::ActiveScript,
         sieve::UserVacation,
         sieve::SuspendFilters,
+        attachments::AttachmentPolicy,
+        attachments::UpdateAttachmentPolicy,
         tracking::TraceSummary,
         tracking::TraceList,
         tracking::Trace,
@@ -822,6 +831,7 @@ impl Modify for Security {
         (name = "aliases", description = "Extra addresses that deliver to a user"),
         (name = "antispam", description = "The inbound filter: settings, blocklists, senders"),
         (name = "sieve", description = "Mail filters: settings, domain overrides, users' filters"),
+        (name = "attachments", description = "Blocked attachment types per domain"),
         (name = "tracking", description = "What happened to each message"),
         (name = "logs", description = "Recent log lines of the node that answers"),
         (name = "crypto", description = "OpenPGP and S/MIME: policy, escrow, counts, trust roots"),

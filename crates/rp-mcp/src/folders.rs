@@ -239,6 +239,13 @@ async fn write_note(ctx: &ToolCtx<'_>, args: Args) -> ToolResult {
         .write_note(caller.account, author, input, now())
         .await
         .map_err(|error| {
+            if error.refusal() == Some(rp_mail::Refusal::OverQuota) {
+                // docs/quota.md 4.
+                return ToolError::failed(
+                    "The user's mailbox is full: the note does not fit in their quota. \
+                     Nothing was written.",
+                );
+            }
             tracing::error!(%error, "writing a note failed");
             ToolError::Internal
         })?;

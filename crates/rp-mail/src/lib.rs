@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod antispam;
+pub mod attachments;
 pub mod classify;
 mod compose;
 mod dkim;
@@ -12,6 +13,7 @@ mod limit;
 pub mod note;
 pub mod oauth;
 mod organize;
+mod outbound;
 mod queue;
 pub mod sieve;
 pub mod spam;
@@ -45,6 +47,7 @@ use rp_blob::{BlobError, BlobStore};
 use rp_bus::{Bus, LocalBus, Subscription};
 use rp_core::{AccountId, EmailId, MailboxId, OrgId, Seq, Uid, domain_of};
 use rp_store::{Delivered, NewEmail, Store, StoreError};
+pub use rp_store::{Quota, QuotaCheck};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,6 +67,10 @@ pub use rp_store::{
 pub enum MailError {
     #[error("submission refused: {0}")]
     Submission(String),
+    /// The sender's domain refuses an attachment (docs/attachments.md
+    /// rule 6): a submission refusal that carries the refusal as data.
+    #[error("submission refused: {}", .0.text())]
+    Attachment(rp_mime::attachments::Refusal),
     /// The account sent too much recently; try again later.
     #[error("sending rate limit exceeded")]
     RateLimited,
@@ -77,6 +84,14 @@ pub enum MailError {
     CorruptMeta,
     #[error("no secure random numbers: {0}")]
     Random(String),
+    /// The attachment scan did not finish (docs/attachments.md).
+    #[error("attachment scan failed: {0}")]
+    Scan(String),
+    /// A submission failed before anything was handed to the queue: the
+    /// message was not sent, and will not be (a failure, unlike the
+    /// refusals `Submission`, `Attachment` and `RateLimited`).
+    #[error("nothing was queued: {0}")]
+    NotQueued(Box<MailError>),
 }
 
 pub type Result<T> = std::result::Result<T, MailError>;
@@ -167,7 +182,25 @@ pub struct Mail {
     /// Whether explicit moves into and out of Junk are queued for the
     /// classifiers: on once a node runs their worker (shared by clones).
     spam_learning: Arc<std::sync::atomic::AtomicBool>,
+    /// Called on the scan's thread as each outbound scan starts (tests:
+    /// to see that it started, and to make it take its time).
+    #[cfg(test)]
+    scan_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called as each outbound scan is handed to its thread, in the same
+    /// poll as the charge is held (tests: where a drop stops giving the
+    /// rate back).
+    #[cfg(test)]
+    dispatch_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Awaited before an outbound message is signed and checked (tests:
+    /// the time before the scan, where a drop gives the rate back).
+    #[cfg(test)]
+    prepare_hook: Option<PrepareHook>,
 }
+
+/// See `Mail::prepare_hook`.
+#[cfg(test)]
+pub(crate) type PrepareHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 impl Mail {
     /// With a bus that reaches sessions in this process only.
@@ -189,7 +222,34 @@ impl Mail {
             observer: None,
             sieve_cache: Arc::new(sieve::Cache::new()),
             spam_learning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            scan_hook: None,
+            #[cfg(test)]
+            dispatch_hook: None,
+            #[cfg(test)]
+            prepare_hook: None,
         }
+    }
+
+    /// See `prepare_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_prepare_hook(mut self, hook: PrepareHook) -> Self {
+        self.prepare_hook = Some(hook);
+        self
+    }
+
+    /// See `dispatch_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_dispatch_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.dispatch_hook = Some(hook);
+        self
+    }
+
+    /// See `scan_hook`.
+    #[cfg(test)]
+    pub(crate) fn with_scan_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.scan_hook = Some(hook);
+        self
     }
 
     /// Turns queueing delivered mail for the Autocrypt worker on or off
@@ -347,6 +407,11 @@ impl Mail {
             .await?)
     }
 
+    /// The account's mail usage and limit (docs/quota.md 1, rule 9).
+    pub async fn quota(&self, account: AccountId) -> Result<Quota> {
+        Ok(self.store.quota(account).await?)
+    }
+
     pub async fn lookup_recipient(&self, address: &str) -> Result<Option<Account>> {
         Ok(self.store.account_by_address(address).await?)
     }
@@ -362,8 +427,24 @@ impl Mail {
         Ok(self.store.org_of_domain(domain).await?)
     }
 
-    /// Delivers to the account's INBOX.
+    /// Stores in the account's INBOX, unchecked: no filter, no
+    /// attachment check, and past the quota if need be, as mail accepted
+    /// from outside (docs/quota.md 1, rule 6). For tests only (feature
+    /// `test-support`); mail arrives through inbound SMTP or the queue.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn deliver(&self, account: &Account, raw: Arc<Vec<u8>>) -> Result<Delivered> {
+        self.store_accepted(account, raw).await
+    }
+
+    /// Stores mail inbound SMTP already accepted and checked in the
+    /// account's INBOX, past the quota if need be (docs/quota.md 1, rule
+    /// 6): a message released from quarantine passed the attachment check
+    /// before it was held (docs/attachments.md rule 12).
+    pub(crate) async fn store_accepted(
+        &self,
+        account: &Account,
+        raw: Arc<Vec<u8>>,
+    ) -> Result<Delivered> {
         let inbox = self
             .store
             .mailbox_by_name(account.id, "INBOX")
@@ -395,7 +476,7 @@ impl Mail {
             mailbox: inbox.id,
             ..Placement::default()
         };
-        self.store_message(account, placement, raw, meta, queues)
+        self.store_message(account, placement, raw, meta, queues, QuotaCheck::Exempt)
             .await
     }
 
@@ -420,7 +501,10 @@ impl Mail {
             keywords: keyword::split([keyword::JUNK]),
             ..Placement::default()
         };
-        self.append_to(account, placement, raw).await
+        let meta = rp_mime::parse(&raw);
+        let queues = Queues::default();
+        self.store_message(account, placement, raw, meta, queues, QuotaCheck::Exempt)
+            .await
     }
 
     /// Adds a message to a mailbox. The blob is durable before metadata
@@ -451,8 +535,9 @@ impl Mail {
     /// the message without its keywords or its other mailboxes, and no
     /// change made in between can make the rest fail after the message
     /// was stored. Refused whole when a mailbox is gone
-    /// ([`Refusal::NoMailbox`]) or there are too many keywords
-    /// ([`Refusal::TooManyKeywords`]).
+    /// ([`Refusal::NoMailbox`]), there are too many keywords
+    /// ([`Refusal::TooManyKeywords`]) or it does not fit in the quota
+    /// ([`Refusal::OverQuota`], docs/quota.md 1, rule 2).
     pub async fn append_to(
         &self,
         account: &Account,
@@ -460,7 +545,8 @@ impl Mail {
         raw: Arc<Vec<u8>>,
     ) -> Result<Delivered> {
         let meta = rp_mime::parse(&raw);
-        self.store_message(account, placement, raw, meta, Queues::default())
+        let queues = Queues::default();
+        self.store_message(account, placement, raw, meta, queues, QuotaCheck::Enforce)
             .await
     }
 
@@ -471,6 +557,7 @@ impl Mail {
         raw: Arc<Vec<u8>>,
         meta: MessageMeta,
         queues: Queues,
+        quota: QuotaCheck,
     ) -> Result<Delivered> {
         let Placement {
             mailbox,
@@ -480,6 +567,12 @@ impl Mail {
         } = placement;
         let meta = rp_mime::encode_meta(&meta);
         let size = raw.len() as u64;
+        // Before the bytes are written: a refused write would leave them
+        // behind with nothing pointing at them. The store checks again,
+        // and only its answer counts (docs/quota.md 1, rules 2 and 3).
+        if quota == QuotaCheck::Enforce && !self.store.quota(account.id).await?.fits(size) {
+            return Err(StoreError::Refused(rp_store::Refusal::OverQuota).into());
+        }
         let blob_hash = self.blobs.put(account.org_id, raw).await?;
         let internal_date = internal_date.unwrap_or_else(|| {
             SystemTime::now()
@@ -503,6 +596,7 @@ impl Mail {
                 imip: queues.imip,
                 crypto_inbox: queues.crypto_inbox,
                 autocrypt_from: queues.autocrypt_from,
+                quota,
             })
             .await?;
         self.changed(account.id);

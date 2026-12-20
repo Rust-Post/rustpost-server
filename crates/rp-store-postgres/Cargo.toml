@@ -16,6 +16,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+rp-mime.workspace = true
 rp-spam.workspace = true
 
 [features]

@@ -605,35 +605,90 @@ impl Queue {
         .into_bytes();
         copy.extend_from_slice(&raw);
         let copy = Arc::new(copy);
-        let mut delivered = Vec::new();
+        // Each account's outcome in this attempt, by account.
+        let mut attempted: Vec<(rp_core::AccountId, Outcome)> = Vec::new();
         let mut outcomes = Vec::with_capacity(rcpts.len());
+        // Blocked attachment types, by each recipient's domain (docs/
+        // attachments.md rule 7), in the copy that is delivered (rule 12);
+        // one scan per distinct policy.
+        let mut scanned: Vec<(rp_mail::attachments::Policy, Option<String>)> = Vec::new();
         for rcpt in rcpts {
-            let outcome = match self.mail.lookup_recipient(&normalize_address(rcpt)).await {
-                // Two aliases of one account get one copy.
-                Ok(Some(account)) if delivered.contains(&account.id) => {
-                    Outcome::local(Class::Success, "2.0.0", "delivered to mailbox")
+            let address = normalize_address(rcpt);
+            // Who the recipient is comes first: an unknown one is told
+            // 5.1.1 whatever the message holds.
+            let account = match self.mail.lookup_recipient(&address).await {
+                Ok(Some(account)) => account,
+                Ok(None) => {
+                    outcomes.push(Outcome::permanent("5.1.1", "no such user here"));
+                    continue;
                 }
-                Ok(Some(account)) => {
-                    match self.deliver_filtered(message, rcpt, &account, &copy).await {
-                        Ok(outcome) => {
-                            delivered.push(account.id);
-                            outcome
-                        }
+                Err(error) => {
+                    tracing::error!(%error, %rcpt, "recipient lookup failed");
+                    outcomes.push(Outcome::temporary("4.3.0", "recipient lookup failed"));
+                    continue;
+                }
+            };
+            // Then the policy of this address's domain (docs/attachments.md
+            // rule 7): a refusal is permanent, 5.7.1, and no delivery is
+            // tried, so the quota is not asked. The quota is the store's,
+            // in the delivery below (docs/quota.md 1, rule 5): a full
+            // mailbox waits, 4.2.2, for a message no policy refuses.
+            match self.attachment_refusal(&address, &copy, &mut scanned).await {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    outcomes.push(Outcome::local(Class::Permanent, "5.7.1", &text));
+                    continue;
+                }
+                Err(error) => {
+                    tracing::error!(%error, %rcpt, "attachment check failed");
+                    outcomes.push(Outcome::temporary("4.3.0", "attachment check failed"));
+                    continue;
+                }
+            }
+            // Two addresses of one account get one copy, and share what
+            // happened to it: delivered, refused, or waiting (for room,
+            // docs/quota.md 1, rule 5) all the same. Each address's own
+            // policy was asked above.
+            let outcome = match attempted.iter().find(|(id, _)| *id == account.id) {
+                Some((_, earlier)) => earlier.clone(),
+                None => {
+                    let outcome = match self.deliver_filtered(message, rcpt, &account, &copy).await
+                    {
+                        Ok(outcome) => outcome,
                         Err(error) => {
                             tracing::error!(%error, %rcpt, "local delivery failed");
                             Outcome::temporary("4.3.0", "local delivery failed")
                         }
-                    }
-                }
-                Ok(None) => Outcome::permanent("5.1.1", "no such user here"),
-                Err(error) => {
-                    tracing::error!(%error, %rcpt, "recipient lookup failed");
-                    Outcome::temporary("4.3.0", "recipient lookup failed")
+                    };
+                    attempted.push((account.id, outcome.clone()));
+                    outcome
                 }
             };
             outcomes.push(outcome);
         }
         outcomes
+    }
+
+    /// Why the policy of `rcpt`'s domain refuses the message, if it does,
+    /// in US-ASCII. `scanned` keeps the verdict of each policy seen.
+    async fn attachment_refusal(
+        &self,
+        rcpt: &str,
+        raw: &Arc<Vec<u8>>,
+        scanned: &mut Vec<(rp_mail::attachments::Policy, Option<String>)>,
+    ) -> rp_mail::Result<Option<String>> {
+        let domain = rp_core::domain_of(rcpt).unwrap_or_default();
+        let policy = self.mail.attachment_policy_of(domain).await?;
+        if let Some((_, verdict)) = scanned.iter().find(|(p, _)| *p == policy) {
+            return Ok(verdict.clone());
+        }
+        let verdict = self
+            .mail
+            .attachment_refusal(raw.clone(), vec![policy.clone()])
+            .await?
+            .map(|refusal| refusal.ascii_text());
+        scanned.push((policy, verdict.clone()));
+        Ok(verdict)
     }
 
     /// One local recipient through its filters (docs/sieve.md 3.3). A
@@ -655,7 +710,18 @@ impl Queue {
             verdict: None,
             trace: Some(message.id.clone()),
         };
-        let outcome = self.mail.deliver_inbound(account, &inbound).await?;
+        let outcome = match self.mail.deliver_inbound(account, &inbound).await {
+            Ok(outcome) => outcome,
+            // Nothing was stored: local mail waits for room on the queue's
+            // schedule (docs/quota.md 1, rule 5).
+            Err(error) if error.refusal() == Some(rp_mail::Refusal::OverQuota) => {
+                return Ok(Outcome {
+                    detail: "452 4.2.2 mailbox full".into(),
+                    ..Outcome::temporary("4.2.2", "mailbox full")
+                });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(match outcome.rejected {
             Some(reject) => Outcome::local(Class::Permanent, "5.7.1", &reject.smtp_text()),
             None if outcome.discarded => Outcome::local(
@@ -1127,5 +1193,136 @@ mod tests {
         assert!(!queue.usable(&"127.0.0.1".parse().unwrap()));
         assert!(!queue.usable(&"0.0.0.0".parse().unwrap()));
         assert!(queue.usable(&"192.0.2.1".parse().unwrap()));
+    }
+
+    /// docs/attachments.md rule 7: each local recipient is judged by its
+    /// own domain's policy, even when one call holds several domains
+    /// (jobs are grouped by domain today, which no rule requires).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_local_recipient_has_its_own_domains_verdict() {
+        use rp_mail::attachments::AttachmentPolicyChange;
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        let mail = &queue.mail;
+        let org = mail.create_org("o").await.unwrap();
+        for domain in ["a.test", "b.test"] {
+            mail.add_domain(org, domain).await.unwrap();
+        }
+        let mut sender = None;
+        for address in ["ana@a.test", "bob@a.test", "carl@b.test"] {
+            let account = mail
+                .create_user(
+                    org,
+                    address,
+                    "x",
+                    rp_core::AccountId::generate().to_string(),
+                )
+                .await
+                .unwrap();
+            sender.get_or_insert(account);
+        }
+        let allow = AttachmentPolicyChange {
+            enabled: true,
+            use_defaults: false,
+            extensions: vec!["pdf".into()],
+            block_encrypted: false,
+            expected_revision: 0,
+            save_id: None,
+        };
+        mail.update_attachment_policy("a.test", allow)
+            .await
+            .unwrap();
+        let sender = sender.unwrap();
+        let message = QueuedMessage {
+            id: "m1".into(),
+            org_id: org,
+            account_id: sender.id,
+            blob_hash: rp_core::BlobHash("unused".into()),
+            size: 0,
+            mail_from: "ana@a.test".into(),
+            created_at: 0,
+            expires_at: 0,
+            done_at: None,
+        };
+        let raw = b"From: ana@a.test\r\nMIME-Version: 1.0\r\n\
+            Content-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ\r\n";
+        for rcpts in [["bob@a.test", "carl@b.test"], ["carl@b.test", "bob@a.test"]] {
+            let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
+            let outcomes = queue.deliver_local(&message, &rcpts, raw).await;
+            let classes: Vec<(&str, Class)> = rcpts
+                .iter()
+                .map(String::as_str)
+                .zip(outcomes.iter().map(|o| o.class))
+                .collect();
+            for (rcpt, class) in classes {
+                let want = if rcpt == "bob@a.test" {
+                    Class::Success
+                } else {
+                    Class::Permanent
+                };
+                assert_eq!(class, want, "{rcpts:?}: {rcpt}");
+            }
+        }
+    }
+
+    /// docs/attachments.md 8: two addresses of one account, in domains
+    /// with different policies, in one call. Each meets its own domain's
+    /// policy before the account's one copy is shared, in either order:
+    /// the address whose domain refuses the message gets 5.7.1, not the
+    /// other address's "delivered" (review of #42).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aliases_of_one_account_each_meet_their_own_policy() {
+        use rp_mail::attachments::AttachmentPolicyChange;
+        let (_dir, queue) = queue_with(StaticResolver::default(), Vec::new()).await;
+        let mail = &queue.mail;
+        let org = mail.create_org("o").await.unwrap();
+        for domain in ["a.test", "b.test"] {
+            mail.add_domain(org, domain).await.unwrap();
+        }
+        let bob = mail
+            .create_user(
+                org,
+                "bob@a.test",
+                "x",
+                rp_core::AccountId::generate().to_string(),
+            )
+            .await
+            .unwrap();
+        mail.add_alias("bob@b.test", bob.id).await.unwrap();
+        let allow = AttachmentPolicyChange {
+            enabled: true,
+            use_defaults: false,
+            extensions: vec!["pdf".into()],
+            block_encrypted: false,
+            expected_revision: 0,
+            save_id: None,
+        };
+        mail.update_attachment_policy("a.test", allow)
+            .await
+            .unwrap();
+        let message = QueuedMessage {
+            id: "m1".into(),
+            org_id: org,
+            account_id: bob.id,
+            blob_hash: rp_core::BlobHash("unused".into()),
+            size: 0,
+            mail_from: "bob@a.test".into(),
+            created_at: 0,
+            expires_at: 0,
+            done_at: None,
+        };
+        let raw = b"From: bob@a.test\r\nMIME-Version: 1.0\r\n\
+            Content-Type: application/octet-stream; name=\"run.exe\"\r\n\r\nMZ\r\n";
+        for rcpts in [["bob@a.test", "bob@b.test"], ["bob@b.test", "bob@a.test"]] {
+            let rcpts: Vec<String> = rcpts.iter().map(|r| r.to_string()).collect();
+            let outcomes = queue.deliver_local(&message, &rcpts, raw).await;
+            for (rcpt, outcome) in rcpts.iter().zip(&outcomes) {
+                let want = if rcpt == "bob@a.test" {
+                    Class::Success
+                } else {
+                    Class::Permanent
+                };
+                assert_eq!(outcome.class, want, "{rcpts:?}: {rcpt}: {outcome:?}");
+            }
+        }
     }
 }

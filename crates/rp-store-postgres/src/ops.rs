@@ -436,6 +436,16 @@ pub async fn list_domains(
 }
 
 pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
+    // The domain's row first: a write that refers to it (a first save of
+    // its attachment policy, of its filter settings) either commits before
+    // this and is deleted below, or waits and then finds no domain. Without
+    // the lock such a write could commit between the deletes below and
+    // the domain's, and make that fail.
+    sqlx::query("SELECT name FROM domain WHERE name = $1 FOR UPDATE")
+        .bind(normalize_address(&domain))
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     let info = domain_info(conn, &domain)
         .await?
         .ok_or(StoreError::NotFound("domain"))?;
@@ -450,13 +460,14 @@ pub async fn delete_domain(conn: &mut Conn, domain: String) -> Result<()> {
         .map_err(map_err)?;
     // The signing keys go with the domain, including the table
     // nodes of the previous version still read, and so do its filter
-    // overrides and its content filter policy (a later owner of the name
-    // must not inherit them).
+    // overrides, its content filter policy and its attachment policy (a
+    // later owner of the name must not inherit them).
     for table in [
         "dkim_signing_key",
         "dkim_key",
         "sieve_domain_settings",
         "spam_domain_policy",
+        "attachment_policy",
     ] {
         let sql = format!("DELETE FROM {table} WHERE domain = $1");
         sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1577,6 +1588,49 @@ pub async fn state(conn: &mut Conn, account: AccountId, kind: &str) -> Result<Se
     Ok(seq.unwrap_or(0))
 }
 
+pub async fn quota(conn: &mut Conn, account: AccountId) -> Result<rp_store::Quota> {
+    let row = sqlx::query("SELECT quota_used, quota_bytes FROM account WHERE id = $1")
+        .bind(account.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .ok_or(StoreError::NotFound("account"))?;
+    let used: i64 = row.try_get("quota_used").map_err(map_err)?;
+    let limit: Option<i64> = row.try_get("quota_bytes").map_err(map_err)?;
+    Ok(rp_store::Quota {
+        used: used.max(0) as u64,
+        limit: limit.map(|l| l.max(0) as u64),
+    })
+}
+
+/// Adds `size` to the account's usage, first in the transaction of the
+/// write it pays for. With `Enforce`, refuses with `OverQuota` when it
+/// does not fit; the check and the addition are one statement on the
+/// account row, so two writes cannot both pass on the same room
+/// (docs/quota.md 1, rule 2).
+pub(crate) async fn charge_quota(
+    conn: &mut Conn,
+    account: AccountId,
+    size: i64,
+    check: rp_store::QuotaCheck,
+) -> Result<()> {
+    let exempt = check == rp_store::QuotaCheck::Exempt;
+    let charged: Option<i32> = sqlx::query_scalar(
+        "UPDATE account SET quota_used = quota_used + $1 WHERE id = $2 \
+         AND ($3 OR quota_bytes IS NULL OR quota_used + $1 <= quota_bytes) RETURNING 1",
+    )
+    .bind(size)
+    .bind(account.to_string())
+    .bind(exempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    match charged {
+        Some(_) => Ok(()),
+        None => Err(refused(Refusal::OverQuota)),
+    }
+}
+
 pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
     deliver_to(conn, email, false).await
 }
@@ -1598,6 +1652,9 @@ pub(crate) async fn deliver_to(conn: &mut Conn, email: NewEmail, note: bool) -> 
     // extra mailbox: change_log needs a sequence number per row.
     let first = reserve(conn, account, 2 + extra.len() as i64).await?;
     let (email_id, modseq) = (first, first + 1);
+    // After `reserve`, which locks the account row and finds it missing.
+    let size = i64::try_from(email.size).unwrap_or(i64::MAX);
+    charge_quota(conn, account, size, email.quota).await?;
     let unseen = i64::from(sys_flags & flags::SEEN == 0);
 
     // A mailbox that is gone is refused, as for the other mailboxes
@@ -1666,13 +1723,6 @@ pub(crate) async fn deliver_to(conn: &mut Conn, email: NewEmail, note: bool) -> 
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
-
-    sqlx::query("UPDATE account SET quota_used = quota_used + $1 WHERE id = $2")
-        .bind(email.size as i64)
-        .bind(account.to_string())
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
 
     if email.imip {
         // The iMIP worker picks it up (docs/calendar.md section 6.5).
@@ -1992,9 +2042,9 @@ pub async fn recent_from(conn: &mut Conn, account: AccountId, mailbox: MailboxId
         .ok_or(StoreError::NotFound("mailbox"))
 }
 
-/// The columns `recent`, `deleted` and `size` for the mailbox `b` of a
-/// query, each counted only if wanted and zero otherwise. Only these
-/// fixed fragments go into the SQL.
+/// The columns `recent`, `deleted`, `size` and `deleted_storage` for the
+/// mailbox `b` of a query, each counted only if wanted and zero otherwise.
+/// Only these fixed fragments go into the SQL.
 fn count_columns(wanted: CountsWanted) -> String {
     let recent = "(SELECT count(*) FROM mailbox_message m \
          WHERE m.account_id = b.account_id AND m.mailbox_id = b.id \
@@ -2006,12 +2056,18 @@ fn count_columns(wanted: CountsWanted) -> String {
     let size = "(SELECT coalesce(sum(e.size), 0)::bigint FROM mailbox_message m \
          JOIN email e ON e.account_id = m.account_id AND e.id = m.email_id \
          WHERE m.account_id = b.account_id AND m.mailbox_id = b.id)";
+    // `\Deleted` is per mailbox: a message flagged in another mailbox
+    // does not count here.
+    let deleted_storage = "(SELECT coalesce(sum(e.size), 0)::bigint FROM mailbox_message m \
+         JOIN email e ON e.account_id = m.account_id AND e.id = m.email_id \
+         WHERE m.account_id = b.account_id AND m.mailbox_id = b.id AND m.deleted <> 0)";
     let pick = |on: bool, column: &'static str| if on { column } else { "0::bigint" };
     format!(
-        "{} AS recent, {} AS deleted, {} AS size",
+        "{} AS recent, {} AS deleted, {} AS size, {} AS deleted_storage",
         pick(wanted.recent, recent),
         pick(wanted.deleted, deleted),
         pick(wanted.size, size),
+        pick(wanted.deleted_storage, deleted_storage),
     )
 }
 
@@ -2021,6 +2077,7 @@ fn counts_from(row: &sqlx::postgres::PgRow) -> Result<MailboxCounts> {
         recent: count("recent")? as u32,
         deleted: count("deleted")? as u32,
         size: count("size")? as u64,
+        deleted_storage: count("deleted_storage")? as u64,
     })
 }
 
@@ -2622,6 +2679,9 @@ async fn clone_email(
     let org: String = row.try_get("org_id").map_err(map_err)?;
     let hash: String = row.try_get("blob_hash").map_err(map_err)?;
     let size: i64 = row.try_get("size").map_err(map_err)?;
+    // A new email is new usage: a COPY is a write the user asked for
+    // (docs/quota.md 1, rules 1 and 2).
+    charge_quota(conn, account, size, rp_store::QuotaCheck::Enforce).await?;
     sqlx::query(
         "INSERT INTO email (account_id, id, org_id, blob_hash, thread_id, \
          internal_date, size, sys_flags, meta) \
@@ -2648,12 +2708,6 @@ async fn clone_email(
     sqlx::query("UPDATE blob SET refs = refs + 1 WHERE org_id = $1 AND hash = $2")
         .bind(org)
         .bind(hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
-    sqlx::query("UPDATE account SET quota_used = quota_used + $1 WHERE id = $2")
-        .bind(size)
-        .bind(account.to_string())
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;

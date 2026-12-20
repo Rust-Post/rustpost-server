@@ -220,6 +220,9 @@ pub(crate) fn summary(command: &Command) -> (&'static str, String) {
         Command::Rename { from, to } => ("RENAME", format!("{from:?} {to:?}")),
         Command::Idle => ("IDLE", String::new()),
         Command::Enable { capabilities } => ("ENABLE", capabilities.join(" ")),
+        Command::GetQuota { root } => ("GETQUOTA", format!("{root:?}")),
+        Command::GetQuotaRoot { mailbox } => ("GETQUOTAROOT", format!("{mailbox:?}")),
+        Command::SetQuota { root, limits } => ("SETQUOTA", format!("{root:?} {limits:?}")),
         Command::Unsupported => ("<unsupported>", String::new()),
     };
     (name, truncate(args))
@@ -392,6 +395,26 @@ mod tests {
             uids: Some(SeqSet::Saved),
         };
         assert_eq!(summary(&expunge), ("UID EXPUNGE", "$".to_owned()));
+    }
+
+    #[test]
+    fn summaries_of_the_quota_commands() {
+        let get = Command::GetQuota {
+            root: "\"\r\n".into(),
+        };
+        assert_eq!(summary(&get), ("GETQUOTA", "\"\\\"\\r\\n\"".to_owned()));
+        let root = Command::GetQuotaRoot {
+            mailbox: "Año".into(),
+        };
+        assert_eq!(summary(&root), ("GETQUOTAROOT", "\"Año\"".to_owned()));
+        let set = Command::SetQuota {
+            root: String::new(),
+            limits: vec![("STORAGE".into(), 512)],
+        };
+        assert_eq!(
+            summary(&set),
+            ("SETQUOTA", "\"\" [(\"STORAGE\", 512)]".to_owned())
+        );
     }
 
     #[test]

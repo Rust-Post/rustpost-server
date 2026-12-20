@@ -153,7 +153,10 @@ async fn import_one(
         )));
     }
     let size = raw.len();
-    let email_id = store(ctx, raw, &chosen, keywords, received_at).await?;
+    let email_id = match store(ctx, raw, &chosen, keywords, received_at).await? {
+        Ok(email_id) => email_id,
+        Err(error) => return Ok(Err(error)),
+    };
     // The email holds on to the upload, so it does not expire.
     ctx.mail
         .keep_upload(ctx.account.id, &upload.blob_hash, email_id)

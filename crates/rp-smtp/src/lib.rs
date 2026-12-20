@@ -10,12 +10,21 @@
 //! first recipient is accepted, and the message is verified and scored
 //! after DATA, before the reply, so mail that is refused is refused to the
 //! sending server and never bounced later. Submission is never filtered.
+//!
+//! Blocked attachment types (docs/attachments.md) are checked inbound at
+//! the end of DATA, after the spam filter, in the bytes that are stored
+//! (rule 12), against the policy of every recipient's domain read again
+//! then: a message the filter rejects is answered as spam, not for its
+//! attachments. One transaction only holds recipients whose policies have
+//! the same effect (rule 5), which [`TransactionPolicies`] decides.
+//! Submission is checked by [`Mail::submit_from`] (rule 6).
 
 use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rp_antispam::{Action, Checked, Client, Filter, Reason, Screening};
 use rp_core::normalize_address;
+use rp_mail::attachments::TransactionPolicies;
 use rp_mail::sieve::{Inbound, InboundSource, SpamVerdict};
 use rp_mail::spam::{PolicyFor, QuarantineNew, SpamRuntime};
 use rp_mail::trace::{
@@ -138,7 +147,15 @@ struct Envelope {
     addresses: Vec<String>,
     /// Submission: the addresses as given.
     rcpt_to: Vec<String>,
+    /// Inbound: the attachment policies of the recipients (rule 5).
+    policies: TransactionPolicies,
+    /// The `SIZE=` of MAIL FROM, 0 when not given.
+    declared_size: usize,
 }
+
+/// RFC 3463 X.2.2 is "a persistent transient failure": the user can make
+/// room (docs/quota.md 4).
+const MAILBOX_FULL: &str = "452 4.2.2 mailbox full";
 
 struct Session {
     stream: Option<Stream>,
@@ -408,6 +425,8 @@ impl Session {
             recipients: Vec::new(),
             addresses: Vec::new(),
             rcpt_to: Vec::new(),
+            policies: TransactionPolicies::default(),
+            declared_size: size,
         });
         self.reply("250 2.1.0 OK").await
     }
@@ -452,6 +471,51 @@ impl Session {
         }
         match self.mail.lookup_recipient(&address).await {
             Ok(Some(account)) => {
+                let (known, declared) = self.envelope.as_ref().map_or((false, 0), |e| {
+                    let known = e.recipients.iter().any(|a| a.id == account.id);
+                    (known, e.declared_size)
+                });
+                // An account with no room for the declared size, or for
+                // one octet, waits (docs/quota.md 1, rule 4). The quota is
+                // read here and not kept: what DATA stores is decided again
+                // there, and past this point the message is never lost.
+                // It comes before the attachment policy, which a recipient
+                // admitted records for the whole transaction: one refused
+                // for room must not set the policy the others must share
+                // (docs/attachments.md rule 5).
+                if !known {
+                    match self.mail.quota(account.id).await {
+                        Ok(quota) if !quota.fits(declared.max(1) as u64) => {
+                            return self
+                                .refuse_recipient(&to, "mailbox_full", MAILBOX_FULL)
+                                .await;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::error!(%error, "quota lookup failed");
+                            return self.reply("451 4.3.0 temporary failure").await;
+                        }
+                    }
+                }
+                // The policy of the domain as written, not the account's
+                // (rule 5); one that differs waits for another transaction.
+                let domain = rp_core::domain_of(&address).unwrap_or_default();
+                let policy = match self.mail.attachment_policy_of(domain).await {
+                    Ok(policy) => policy,
+                    Err(error) => {
+                        tracing::error!(%error, "attachment policy lookup failed");
+                        return self.reply("451 4.3.0 temporary failure").await;
+                    }
+                };
+                let admitted = self
+                    .envelope
+                    .as_mut()
+                    .is_some_and(|e| e.policies.admit(domain, &policy));
+                if !admitted {
+                    return self
+                        .reply("452 4.5.3 send this recipient in another message")
+                        .await;
+                }
                 if let Some(envelope) = self.envelope.as_mut() {
                     // Two aliases of one account get one copy.
                     if !envelope.recipients.iter().any(|a| a.id == account.id) {
@@ -927,6 +991,64 @@ impl Session {
                 trace: None,
             }
         }
+        // Blocked attachment types, by every recipient's policy read now
+        // (docs/attachments.md rule 5), in the bytes that are stored: the
+        // filter's and the trace fields are part of them (rule 12). After
+        // the content filter, so a message it refuses is answered as spam;
+        // before quarantine, which would hold a message no recipient may
+        // get. Every copy has the same parts; only their header fields
+        // differ.
+        if let Some(first) = deliveries.first() {
+            let refusal = match self
+                .mail
+                .attachment_policies(&envelope.policies.domains())
+                .await
+            {
+                Ok(policies) => {
+                    self.mail
+                        .attachment_refusal(first.raw.clone(), policies.into_values().collect())
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match refusal {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    let text = format!("550 5.7.1 {}", refusal.ascii_text());
+                    tracing::info!(peer = %self.peer, reply = %text, "refused for an attachment");
+                    let outcome = InboundOutcome::Rejected {
+                        reason: "attachment",
+                        reply: text.clone(),
+                    };
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        outcome,
+                        Vec::new(),
+                    ));
+                    return self.reply(&text).await;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "attachment check failed");
+                    let text = "451 4.3.0 temporary failure";
+                    let outcome = InboundOutcome::Deferred {
+                        cause: "attachment_check_failed",
+                        reply: text.to_owned(),
+                    };
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        outcome,
+                        Vec::new(),
+                    ));
+                    return self.reply(text).await;
+                }
+            }
+        }
         // Plan every recipient first (reads only): if every filter refuses,
         // the message is refused at DATA (docs/sieve.md 3.3, 3.7).
         let mut plans = Vec::with_capacity(deliveries.len());
@@ -982,6 +1104,61 @@ impl Session {
                 self.inbound_trace(envelope, body, trace_id, verdict, outcome, filters),
             );
             return self.reply(&text).await;
+        }
+        // When no recipient can take the message, because each one's
+        // filters refuse it or would store it in a mailbox now too full
+        // for it, the sender tries again later; when one can, every
+        // recipient gets it (docs/quota.md 1, rules 4 and 6). A copy held
+        // in quarantine is not in a mailbox: its recipient takes it.
+        let mut full = false;
+        let mut takes = false;
+        for ((account, plan), delivery) in envelope.recipients.iter().zip(&plans).zip(&deliveries) {
+            let Some(plan) = plan else {
+                takes = true;
+                continue;
+            };
+            if plan.reject.is_some() {
+                continue;
+            }
+            if plan.targets.is_empty() {
+                // Discarded or only redirected: nothing to store.
+                takes = true;
+                continue;
+            }
+            match self.mail.quota(account.id).await {
+                Ok(quota) if quota.fits(delivery.raw.len() as u64) => takes = true,
+                Ok(_) => full = true,
+                Err(error) => {
+                    tracing::error!(%error, account = %account.id, "quota lookup failed");
+                    let text = "451 4.3.0 temporary failure";
+                    let fates = vec![RcptFate::Deferred; deliveries.len()];
+                    self.mail.trace_inbound(self.inbound_trace(
+                        envelope,
+                        body,
+                        trace_id,
+                        verdict,
+                        stored(0, text, fates),
+                        Vec::new(),
+                    ));
+                    return self.reply(text).await;
+                }
+            }
+        }
+        if full && !takes {
+            tracing::info!(peer = %self.peer, reply = MAILBOX_FULL, "no recipient has room");
+            let outcome = InboundOutcome::Rejected {
+                reason: "mailbox_full",
+                reply: MAILBOX_FULL.to_owned(),
+            };
+            self.mail.trace_inbound(self.inbound_trace(
+                envelope,
+                body,
+                trace_id,
+                verdict,
+                outcome,
+                Vec::new(),
+            ));
+            return self.reply(MAILBOX_FULL).await;
         }
         // Quarantine first: if it fails nothing was delivered yet.
         let mut fates = vec![RcptFate::Deferred; deliveries.len()];
@@ -1378,6 +1555,10 @@ impl Session {
                 let text = format!("554 5.7.1 {}", header_safe_spaces(&why));
                 self.reply(&text).await
             }
+            Err(MailError::Attachment(refusal)) => {
+                let text = format!("554 5.7.1 {}", header_safe_spaces(&refusal.text()));
+                self.reply(&text).await
+            }
             Err(error) => {
                 tracing::error!(%error, "submission failed");
                 self.reply("451 4.3.0 temporary failure").await
@@ -1699,6 +1880,9 @@ mod log_tests {
 mod filter_tests;
 
 #[cfg(test)]
+mod attachment_tests;
+
+#[cfg(test)]
 mod submission_tests;
 
 #[cfg(test)]
@@ -1947,5 +2131,153 @@ mod tests {
                 .starts_with("250")
         );
         assert!(c.response().await.starts_with("221"));
+    }
+
+    async fn limit(server: &Server, account: rp_core::AccountId, bytes: Option<u64>) {
+        let update = rp_mail::admin::UserUpdate {
+            quota_bytes: Some(bytes),
+            ..Default::default()
+        };
+        server
+            .mail
+            .update_user(None, account, update)
+            .await
+            .unwrap();
+    }
+
+    async fn second_user(server: &Server) -> Account {
+        let password = rp_core::AccountId::generate().to_string();
+        server
+            .mail
+            .create_user(server.org, "bea@example.org", "Bea", password)
+            .await
+            .unwrap()
+    }
+
+    async fn rows_of(server: &Server, account: &Account) -> usize {
+        let inbox = server.mail.mailbox(account.id, "INBOX").await.unwrap();
+        let rows = server.mail.messages(account.id, inbox.unwrap().id).await;
+        rows.unwrap().len()
+    }
+
+    /// docs/quota.md 1, rule 4: RCPT refuses an account without room for
+    /// one octet, temporarily, and takes it again once there is room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rcpt_waits_for_a_full_mailbox() {
+        let server = server(1024 * 1024).await;
+        limit(&server, server.account.id, Some(0)).await;
+        let mut c = Client::connect(server.addr).await;
+        c.send("EHLO client.test\r\n").await;
+        c.send("MAIL FROM:<eva@example.net>\r\n").await;
+        let reply = c.send("RCPT TO:<ana@example.org>\r\n").await;
+        assert!(reply.starts_with("452 4.2.2"), "{reply}");
+        assert!(c.send("DATA\r\n").await.starts_with("503"));
+        limit(&server, server.account.id, Some(1)).await;
+        c.send("RSET\r\n").await;
+        c.send("MAIL FROM:<eva@example.net>\r\n").await;
+        let reply = c.send("RCPT TO:<ana@example.org>\r\n").await;
+        assert!(reply.starts_with("250"), "{reply}");
+    }
+
+    /// The SIZE of MAIL FROM is what RCPT checks when it is given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rcpt_checks_the_declared_size() {
+        let server = server(1024 * 1024).await;
+        limit(&server, server.account.id, Some(1000)).await;
+        let mut c = Client::connect(server.addr).await;
+        c.send("EHLO client.test\r\n").await;
+        c.send("MAIL FROM:<eva@example.net> SIZE=1001\r\n").await;
+        let reply = c.send("RCPT TO:<ana@example.org>\r\n").await;
+        assert!(reply.starts_with("452 4.2.2"), "{reply}");
+        c.send("RSET\r\n").await;
+        c.send("MAIL FROM:<eva@example.net> SIZE=1000\r\n").await;
+        let reply = c.send("RCPT TO:<ana@example.org>\r\n").await;
+        assert!(reply.starts_with("250"), "{reply}");
+    }
+
+    /// Accepted at RCPT, but the message is larger than the room: with no
+    /// other recipient to take it, DATA answers 452 and stores nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn data_waits_when_no_recipient_has_room() {
+        let server = server(1024 * 1024).await;
+        limit(&server, server.account.id, Some(50)).await;
+        let mut c = Client::connect(server.addr).await;
+        c.send("EHLO client.test\r\n").await;
+        c.send("MAIL FROM:<eva@example.net>\r\n").await;
+        assert!(
+            c.send("RCPT TO:<ana@example.org>\r\n")
+                .await
+                .starts_with("250")
+        );
+        assert!(c.send("DATA\r\n").await.starts_with("354"));
+        let reply = c
+            .send("Subject: big\r\n\r\nmore than fifty octets with the trace fields\r\n.\r\n")
+            .await;
+        assert!(reply.starts_with("452 4.2.2"), "{reply}");
+        assert!(inbox(&server).await.is_empty());
+        assert_eq!(server.mail.quota(server.account.id).await.unwrap().used, 0);
+        // The session goes on.
+        assert!(
+            c.send("MAIL FROM:<eva@example.net>\r\n")
+                .await
+                .starts_with("250")
+        );
+    }
+
+    /// One recipient with room is enough: every recipient gets the
+    /// message, the full one past its limit (rules 4 and 6), so a full
+    /// mailbox neither holds up the others nor makes the sender repeat it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn data_delivers_to_all_when_one_has_room() {
+        let server = server(1024 * 1024).await;
+        let bea = second_user(&server).await;
+        limit(&server, server.account.id, Some(50)).await;
+        let mut c = Client::connect(server.addr).await;
+        c.send("EHLO client.test\r\n").await;
+        c.send("MAIL FROM:<eva@example.net>\r\n").await;
+        assert!(
+            c.send("RCPT TO:<ana@example.org>\r\n")
+                .await
+                .starts_with("250")
+        );
+        assert!(
+            c.send("RCPT TO:<bea@example.org>\r\n")
+                .await
+                .starts_with("250")
+        );
+        assert!(c.send("DATA\r\n").await.starts_with("354"));
+        let reply = c
+            .send("Subject: big\r\n\r\nmore than fifty octets with the trace fields\r\n.\r\n")
+            .await;
+        assert!(reply.starts_with("250"), "{reply}");
+        assert_eq!(rows_of(&server, &server.account).await, 1);
+        assert_eq!(rows_of(&server, &bea).await, 1);
+        assert!(server.mail.quota(server.account.id).await.unwrap().used > 50);
+    }
+
+    /// A recipient refused at RCPT is not among those DATA delivers to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_recipient_refused_at_rcpt_gets_nothing() {
+        let server = server(1024 * 1024).await;
+        let bea = second_user(&server).await;
+        limit(&server, server.account.id, Some(0)).await;
+        let mut c = Client::connect(server.addr).await;
+        c.send("EHLO client.test\r\n").await;
+        c.send("MAIL FROM:<eva@example.net>\r\n").await;
+        assert!(
+            c.send("RCPT TO:<ana@example.org>\r\n")
+                .await
+                .starts_with("452")
+        );
+        assert!(
+            c.send("RCPT TO:<bea@example.org>\r\n")
+                .await
+                .starts_with("250")
+        );
+        assert!(c.send("DATA\r\n").await.starts_with("354"));
+        let reply = c.send("Subject: hi\r\n\r\nhi\r\n.\r\n").await;
+        assert!(reply.starts_with("250"), "{reply}");
+        assert_eq!(rows_of(&server, &server.account).await, 0);
+        assert_eq!(rows_of(&server, &bea).await, 1);
     }
 }

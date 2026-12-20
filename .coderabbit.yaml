@@ -1,0 +1,5 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  # Test inputs (sample messages and archives) are data, not code to review.
+  path_filters:
+    - "!**/fixtures/**"

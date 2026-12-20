@@ -1,0 +1,24 @@
+From: a@example.org
+To: b@example.org
+Subject: s
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b0
+
+--b0
+Content-Type: text/plain
+
+hello
+--b0
+Content-Type: application/zip; name="docs.zip"
+Content-Disposition: attachment; filename="docs.zip"
+Content-Transfer-Encoding: quoted-printable
+
+PK=03=04=14=00=00=00=08=00=0E=87=91]=C1HBY=0C=00=00=00,=01=00=00
+=00=00=00readme.txt=CBH=CD=C9=C9W=C8=18%=89 =01PK=01=02=14=03=14=00=00=00=
+=08=00=0E=87=91]=C1HBY=0C=00=00=00,=01=00=00
+=00=00=00=00=00=00=00=00=00=00=00=80=01=00=00=00=00readme.txtPK=05=06=00=00=
+=00=00=01=00=01=008=00=00=004=00=00=00=00=00X--b0--PK=03=04=14=00=00=00=08=
+=00=0E=87=91]&.=0Ez=07=00=00=00=CA=00=00=00=08=00=00=00evil.exe=F3=8Db=18&=
+=00=00PK=01=02=14=03=14=00=00=00=08=00=0E=87=91]&.=0Ez=07=00=00=00=CA=00=00=
+=00=08=00=00=00=00=00=00=00=00=00=00=00=80=01=00=00=00=00evil.exePK=05=06=
+=00=00=00=00=01=00=01=006=00=00=00-=00=00=00=00=00

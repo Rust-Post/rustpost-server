@@ -362,6 +362,112 @@ async fn quarantined_mail_is_held_and_released_once() {
     assert!(server.mail.quarantined_message(&held[0].id).await.is_err());
 }
 
+/// docs/quota.md 1, rules 4 and 6, with the content filter: a copy held
+/// in quarantine is not in a mailbox, so its recipient takes the message,
+/// and a full mailbox of another recipient gets its copy past the limit
+/// instead of making the sender try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantined_copy_takes_the_message_for_a_full_mailbox() {
+    let server = server(json!({ "quarantineThreshold": 8.0 })).await;
+    server
+        .mail
+        .put_spam_preference(server.ben.id, json!({ "quarantine": false }))
+        .await
+        .unwrap();
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(Some(10)),
+        ..Default::default()
+    };
+    server
+        .mail
+        .update_user(None, server.ben.id, update)
+        .await
+        .unwrap();
+    let mut c = Smtp::connect(&server).await;
+    let reply = c
+        .message(&["ana@example.org", "ben@example.org"], "Bad S=9", "")
+        .await;
+    assert!(reply.starts_with("250"), "{reply}");
+    let held = server
+        .mail
+        .quarantined(QuarantineQuery {
+            limit: 10,
+            ..QuarantineQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].rcpt, "ana@example.org");
+    assert_eq!(stored(&server, &server.ben, "Junk").await.len(), 1);
+    assert!(server.mail.quota(server.ben.id).await.unwrap().used > 10);
+}
+
+/// docs/attachments.md rule 12 with the content filter: the attachment
+/// check runs on the copy that would be stored, after the filter and
+/// before quarantine, so a message no recipient may get is refused, not
+/// held for an administrator to release.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_attachment_is_refused_before_quarantine() {
+    let server = server(json!({ "quarantineThreshold": 8.0 })).await;
+    let revision = server
+        .mail
+        .attachment_policy("example.org")
+        .await
+        .unwrap()
+        .revision;
+    server
+        .mail
+        .update_attachment_policy(
+            "example.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: true,
+                use_defaults: false,
+                extensions: vec!["exe".to_owned()],
+                block_encrypted: false,
+                expected_revision: revision,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut c = Smtp::connect(&server).await;
+    assert!(
+        c.send("MAIL FROM:<eva@sender.test>\r\n")
+            .await
+            .starts_with("250")
+    );
+    let reply = c.send("RCPT TO:<ana@example.org>\r\n").await;
+    assert!(reply.starts_with("250"), "{reply}");
+    assert!(c.send("DATA\r\n").await.starts_with("354"));
+    let reply = c
+        .send(
+            "From: Eva <eva@sender.test>\r\nTo: ana@example.org\r\nSubject: Bad S=9\r\n\
+             Date: Fri, 27 Nov 2026 10:00:00 +0000\r\nMessage-ID: <exe@sender.test>\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+             --b\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"factura.pdf.exe\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\nTVo=\r\n--b--\r\n.\r\n",
+        )
+        .await;
+    assert_eq!(
+        reply,
+        "550 5.7.1 attachment type not allowed: factura.pdf.exe\r\n"
+    );
+    let held = server
+        .mail
+        .quarantined(QuarantineQuery {
+            limit: 10,
+            ..QuarantineQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(held.is_empty(), "{held:?}");
+    assert!(stored(&server, &server.ana, "INBOX").await.is_empty());
+    assert!(stored(&server, &server.ana, "Junk").await.is_empty());
+    assert_eq!(last_trace(&server.mail).await.summary.status, "rejected");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rspamd_failures_follow_the_failure_policy() {
     let server =

@@ -351,6 +351,52 @@ not the signed-in account (another sign-in replaced the session), the
 answer is 409 `preferences.account_changed` and nothing is saved. 400
 `request.invalid` for anything else.
 
+## Blocked attachments
+
+The server refuses mail with attachments of blocked types, by domain
+([docs/attachments.md](attachments.md)). The session tells the composer
+the lists in force under the account capability
+`https://rustpost.org/ns/jmap/attachments`, which has no methods:
+`{ "policies": { "<domain>": { "blockedExtensions": [...],
+"blockEncrypted": false } } }`, one entry for each domain the account has
+an address in whose policy is enabled. It is a hint: a refused send is
+`EmailSubmission/set` `notCreated` with `forbiddenToSend` and a
+`description` such as `attachment type not allowed: factura.pdf.exe`,
+which the composer shows.
+
+## Mail quota
+
+JMAP for Quotas (RFC 9425), as [docs/quota.md](quota.md) section 4
+specifies. The session announces `urn:ietf:params:jmap:quota` with an
+empty object, in `capabilities` and in the account's
+`accountCapabilities`; `Quota/*` needs it in `using`.
+
+- An account with a limit has one `Quota`: `id` `"mail"`, `resourceType`
+  `"octets"`, `scope` `"account"`, `name` the account's login, `types`
+  `["Email"]`, `used` and `hardLimit` in octets. An unlimited account has
+  none. A request that does not also use `urn:ietf:params:jmap:mail` sees
+  none either (the only type is `Email`).
+- **`Quota/get`**: RFC 8620 §5.1 (`ids: null` is all, unknown ids are
+  `notFound`, `properties`). `warnLimit`, `softLimit` and `description` are
+  never set.
+- **`Quota/changes`**: the object `created` when a limit is set,
+  `destroyed` when it is removed, `updated` otherwise, with
+  `updatedProperties` `["used"]` when only usage may have moved and `null`
+  when the limit did. A state the server did not hand out is
+  `cannotCalculateChanges`. After fetching the whole object again, use the
+  `state` that `Quota/get` returned with it; after fetching only `used`,
+  keep `newState`.
+- **`Quota/query`**: filters `name` (contains, case-insensitive), `scope`,
+  `resourceType` and `type`, with `AND`/`OR`/`NOT`; sorts by `name` and
+  `used`; `position`, `anchor`, `anchorOffset`, `limit`, `calculateTotal`.
+  `canCalculateChanges` is false and **`Quota/queryChanges`** answers
+  `cannotCalculateChanges`.
+- **`Email/set` `create`** and **`Email/import`**: an email that does not
+  fit in the quota gets the SetError `overQuota` in `notCreated`; the other
+  emails of the call are created or refused on their own.
+- There is no JMAP push yet: a client polls `Quota/get` (or its `state`)
+  as it does mail. The webmail does not show the quota yet.
+
 ## Connected apps (AI access)
 
 Assistants reach a mailbox over the Model Context Protocol, signed in with

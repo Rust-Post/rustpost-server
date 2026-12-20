@@ -52,9 +52,15 @@ aws-lc-rs = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query"] }
 clap = { version = "4", features = ["derive", "env"] }
 der = { version = "0.8", features = ["alloc", "oid", "pem", "std"] }
+# Nested ZIP archives in the attachment scan (docs/attachments.md 4), on
+# the zlib-rs backend `pgp` already uses.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4"
 # Tests only: an HTTP/2 client that the AI node endpoint must refuse.
 h2 = "0.4"
+# Linear searches in the attachment scan (already in the tree through
+# mail-parser).
+memchr = "2"
 # dnssec-aws-lc-rs: DNSSEC validation for DANE (docs/dane.md), on the crypto
 # library rustls already uses.
 hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio", "dnssec-aws-lc-rs"] }

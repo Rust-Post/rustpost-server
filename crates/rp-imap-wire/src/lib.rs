@@ -102,6 +102,9 @@ pub enum StatusItem {
     Deleted,
     /// The mailbox's size in octets (RFC 8438, RFC 9051 6.3.11).
     Size,
+    /// The octets an EXPUNGE would take away (RFC 9208 5.1), announced
+    /// with `QUOTA=RES-STORAGE`.
+    DeletedStorage,
 }
 
 /// The options of an extended LIST (RFC 5258), with the SPECIAL-USE
@@ -314,6 +317,21 @@ pub enum Command {
     /// ENABLE (RFC 5161), with the capability names uppercased.
     Enable {
         capabilities: Vec<String>,
+    },
+    /// GETQUOTA (RFC 9208 4.1.1): a quota root's name, not a mailbox name.
+    GetQuota {
+        root: String,
+    },
+    /// GETQUOTAROOT (RFC 9208 4.1.2). The mailbox need not exist.
+    GetQuotaRoot {
+        mailbox: String,
+    },
+    /// SETQUOTA (RFC 9208 4.1.3): resource names as imap-codec writes
+    /// them (the ones RFC 9208 defines uppercase), with their limits. Only
+    /// logged: SETQUOTA is refused whatever it asks.
+    SetQuota {
+        root: String,
+        limits: Vec<(String, u64)>,
     },
     Unsupported,
 }

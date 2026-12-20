@@ -895,8 +895,15 @@ are additions and decisions made in `rp-store`, `rp-store-postgres`,
 - *Out of office* still answers when filters are off for the account but
   out of office is allowed; never while suspended.
 - *Redirects* consume the per-account submission rate limiter; when it
-  refuses, the message is kept with `redirect_limit`. The copy is signed
-  by the same code as submission (an extra DKIM signature of ours on top;
+  refuses, the message is kept with `redirect_limit`. The copy is checked
+  first under the attachment policy of the address that received the
+  message (docs/attachments.md rule 6), before the rate is taken; when
+  that refuses it, it is kept with `redirect_attachment` (also when the
+  rate is used up) and nothing of the rate is spent. Once the delivery's
+  transaction is sent, the rate stays taken even if it fails or is
+  cancelled; a copy the transaction did not write (the daily limit)
+  gives it back. The copy is
+  signed by the same code as submission (an extra DKIM signature of ours on top;
   the sender's stays as it was). With several targets the `Received`
   field says `for <multiple recipients>`.
 - *`:create`* of an invalid path is a runtime error (section 3.8); one
@@ -1122,6 +1129,9 @@ records and the same limits.
      `Resent-Cc` or `Resent-Bcc` [`not_addressed`] (RFC 5230 §4.5).
   7. The reply-record claim succeeds [`recent`] and the daily reply cap
      is not reached [`limit`].
+  8. The reply, as queued, carries nothing the attachment policy of its
+     `From` address's domain refuses [`attachment`] (docs/attachments.md
+     rule 6; a `:mime` reply can carry anything).
 - **Response identity** (the tracking key): for out of office,
   `SHA-256("vr" ‖ modseq of the VacationResponse)`, so any change to it
   starts a new period (RFC 5230 §4.2 allows a reset when the response
@@ -1223,7 +1233,7 @@ queue turn into events. New and changed kinds (fields as in
 
 | `kind` | Direction | Fields | Says |
 |---|---|---|---|
-| `sieve` (new) | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path": "Work/Clients", "role": null }]`), `notes` (codes: `missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line 4, column 9: …` or null), `steps` | what the filter decided for that recipient |
+| `sieve` (new) | both | `recipient`, `script` (name, null when none ran), `result` (`kept` \| `filed` \| `discarded` \| `rejected` \| `error` \| `skipped`), `mailboxes` (`[{ "path": "Work/Clients", "role": null }]`), `notes` (codes: `missing_mailbox`, `create_limit`, `junk_kept`, `redirect_policy`, `redirect_limit`, `redirect_attachment`, `redirect_daily_limit`, `redirect_junk`, `suspended`, `disabled`), `error` (`line 4, column 9: …` or null), `steps` | what the filter decided for that recipient |
 | `redirected` (new) | both | `recipient`, `to` (addresses), `queueId` | copies queued; the copy has its own outbound trace with `submitted.source: "filter"` |
 | `autoreply` (new) | both | `recipient`, `source` (`vacation_response` \| `script`), `to`, `sent` (bool), `reason` (the codes of section 3.6, null when sent), `queueId` | an automatic reply was or was not sent |
 | `delivered` (changed) | inbound | `mailbox` is now the folder's role (`inbox`, `junk`, `trash`, `archive`, …) or `other`, plus new `path` | stored there; one event per target |

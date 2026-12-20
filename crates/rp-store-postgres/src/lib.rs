@@ -15,6 +15,9 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 mod antispam_ops;
+mod attachments;
+#[cfg(test)]
+mod attachments_tests;
 mod blob_refs;
 mod calendar;
 mod contacts;
@@ -99,6 +102,8 @@ mod note;
 #[cfg(test)]
 mod note_tests;
 mod oauth;
+#[cfg(test)]
+mod quota_tests;
 mod sched_queue;
 mod spam_bayes;
 #[cfg(test)]
@@ -364,6 +369,10 @@ impl Store for PostgresStore {
 
     async fn deliver(&self, email: NewEmail) -> Result<Delivered> {
         write!(self, |c| ops::deliver(c, email))
+    }
+
+    async fn quota(&self, account: AccountId) -> Result<rp_store::Quota> {
+        read!(self, |c| ops::quota(c, account))
     }
 
     async fn store_flags(
@@ -835,6 +844,37 @@ impl Store for PostgresStore {
 
     async fn purge_traces(&self, before: i64, limit: u32) -> Result<u64> {
         write!(self, |c| ops::purge_traces(c, before, limit))
+    }
+
+    async fn attachment_policies(
+        &self,
+        domains: &[String],
+    ) -> Result<Vec<rp_store::AttachmentPolicyRecord>> {
+        let domains = domains.to_vec();
+        read!(self, |c| attachments::policies(c, domains))
+    }
+
+    async fn save_attachment_policy(
+        &self,
+        record: rp_store::AttachmentPolicyRecord,
+        expected: i64,
+    ) -> Result<Option<rp_store::AttachmentPolicyRecord>> {
+        write!(self, |c| attachments::save(c, record, expected))
+    }
+
+    async fn domain_attachment_policy(
+        &self,
+        domain: &str,
+    ) -> Result<Option<Option<rp_store::AttachmentPolicyRecord>>> {
+        let domain = domain.to_owned();
+        read!(self, |c| attachments::domain_policy(c, domain))
+    }
+
+    async fn account_attachment_policies(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<(String, Option<rp_store::AttachmentPolicyRecord>)>> {
+        read!(self, |c| attachments::account_policies(c, account))
     }
 
     async fn claim_job(&self, name: &str, owner: &str, now: i64, until: i64) -> Result<bool> {

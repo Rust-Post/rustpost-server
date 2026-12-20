@@ -213,3 +213,57 @@ async fn an_unverified_sender_gets_no_notice() {
     assert_eq!(all.len(), 1, "only the inbound trace");
     assert!(all[0].events.iter().all(|e| e.kind != "dsn"));
 }
+
+async fn limit(mail: &Mail, user: &str, bytes: u64) {
+    let account = mail.lookup_recipient(user).await.unwrap().unwrap();
+    let update = rp_mail::admin::UserUpdate {
+        quota_bytes: Some(Some(bytes)),
+        ..Default::default()
+    };
+    mail.update_user(None, account.id, update).await.unwrap();
+}
+
+/// docs/quota.md 1, rule 4: Otto's filter refuses and Luis has no room
+/// left for the message: nobody takes it, so the sender tries later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_recipient_and_a_full_one_get_452() {
+    let (mail, mut c) = server().await;
+    limit(&mail, "luis@example.org", 50).await;
+    let reply = c
+        .deliver("eva@sender.test", &["otto@example.org", "luis@example.org"])
+        .await;
+    assert!(reply.starts_with("452 4.2.2"), "{reply}");
+    assert_eq!(inbox(&mail, "luis@example.org").await, 0);
+}
+
+/// A recipient whose filter discards the message needs no room: it takes
+/// the message, so a full recipient beside it gets it too (rules 4, 6).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discarding_recipient_takes_the_message() {
+    let (mail, mut c) = server().await;
+    let luis = mail
+        .lookup_recipient("luis@example.org")
+        .await
+        .unwrap()
+        .unwrap();
+    let put = PutScript {
+        id: None,
+        name: Some("rules".into()),
+        content: Some("discard;\r\n".into()),
+        activate: true,
+    };
+    mail.put_script(&luis, put).await.unwrap().unwrap();
+    let password = rp_core::AccountId::generate().to_string();
+    mail.create_user(luis.org_id, "pia@example.org", "Pia", password)
+        .await
+        .unwrap();
+    // Both full for the message, not for one octet at RCPT.
+    limit(&mail, "luis@example.org", 50).await;
+    limit(&mail, "pia@example.org", 50).await;
+    let reply = c
+        .deliver("eva@sender.test", &["luis@example.org", "pia@example.org"])
+        .await;
+    assert!(reply.starts_with("250"), "{reply}");
+    assert_eq!(inbox(&mail, "luis@example.org").await, 0);
+    assert_eq!(inbox(&mail, "pia@example.org").await, 1);
+}

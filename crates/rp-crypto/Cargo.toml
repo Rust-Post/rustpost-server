@@ -39,6 +39,7 @@ x509-cert.workspace = true
 workspace = true
 
 [dev-dependencies]
+rp-mail = { workspace = true, features = ["test-support"] }
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-store-postgres = { workspace = true, features = ["test-support"] }

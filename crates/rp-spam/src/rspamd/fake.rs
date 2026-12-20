@@ -17,6 +17,11 @@ pub enum Answer {
     Text(String),
     /// Waits, then answers.
     Slow(Duration, Box<Answer>),
+    /// Waits until every request holding the same barrier has arrived,
+    /// then answers: requests sent one after another never all arrive, so
+    /// the client's time limit runs out instead. Proves requests are sent
+    /// at once without measuring time.
+    Together(Arc<tokio::sync::Barrier>, Box<Answer>),
     /// HTTP 200 whose body is not JSON.
     Malformed,
     /// HTTP 200 with a body of this many bytes; with `declared`, its
@@ -227,10 +232,19 @@ async fn serve(mut stream: TcpStream, script: Arc<Mutex<Script>>) {
 /// Whether the connection stays open.
 async fn respond(stream: &mut TcpStream, answer: Answer) -> bool {
     let mut answer = answer;
-    while let Answer::Slow(delay, next) = answer {
-        tokio::time::sleep(delay).await;
-        answer = *next;
-    }
+    let answer = loop {
+        match answer {
+            Answer::Slow(delay, next) => {
+                tokio::time::sleep(delay).await;
+                answer = *next;
+            }
+            Answer::Together(barrier, next) => {
+                barrier.wait().await;
+                answer = *next;
+            }
+            other => break other,
+        }
+    };
     let (status, content_type, body) = match answer {
         Answer::Json(status, body) => (status, "application/json", body.into_bytes()),
         Answer::Text(text) => (200, "text/plain", text.into_bytes()),
@@ -264,7 +278,7 @@ async fn respond(stream: &mut TcpStream, answer: Answer) -> bool {
             );
             return stream.write_all(head.as_bytes()).await.is_ok();
         }
-        Answer::Slow(..) => unreachable!(),
+        Answer::Slow(..) | Answer::Together(..) => unreachable!(),
     };
     let head = format!(
         "HTTP/1.1 {status} {}\r\nServer: rspamd/3.13.2\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",

@@ -11,12 +11,15 @@ limit and no license key.
 
 ## Status
 
-**Early development. Do not use it for real mail yet.** Its spam filter is a
-first version without content analysis, and its storage format may still
-change.
+**It works, but it still needs testing and may have bugs.** There are no
+stable releases yet, the spam filter is a first version without content
+analysis, and the storage format may still change. Keep backups.
 
 What works today:
 
+- Built-in certificates: ACME (Let's Encrypt by default) from the admin
+  console or the setup wizard, renewed and applied without a restart, with
+  key rotation that keeps DANE valid ([docs/acme.md](docs/acme.md))
 - Inbound SMTP with STARTTLS, recipient checks and smuggling protection
 - Inbound protection, on by default: SPF, DKIM and DMARC verification with an
   `Authentication-Results` header, an explainable score that sends
@@ -39,14 +42,18 @@ What works today:
   (`interop/sync.py`)
 - Calendars over CalDAV at `/dav/` (Apple Calendar, Thunderbird, DAVx5),
   shared read-only or read-write with other users, with free/busy
-  ([docs/calendar.md](docs/calendar.md)); invitations and the webmail
-  calendar are next
+  ([docs/calendar.md](docs/calendar.md)), with invitations by email and a
+  calendar in the webmail
 - Metadata in PostgreSQL and message bodies on the filesystem or in an S3
   bucket (AWS or S3-compatible: Garage, SeaweedFS, Cloudflare R2, Backblaze
   B2), with one change-tracking model behind IMAP and JMAP;
   `rustpost blobs migrate` moves the bodies from one to the other
   ([docs/storage.md](docs/storage.md))
 - A message is acknowledged only after it is durable
+- Mail quotas per user: mail a user stores past the limit is refused, mail
+  arriving from outside waits (`452 4.2.2`) and is never lost, and clients
+  see the usage over IMAP QUOTA (RFC 9208) and JMAP Quotas (RFC 9425)
+  ([docs/quota.md](docs/quota.md))
 - A message trace for administrators: what happened to every message that
   came in or went out, searchable from the admin console, and the server's
   recent log lines
@@ -68,6 +75,8 @@ Server-side mail filters (Sieve, ManageSieve, webmail rules and out of
 office) are designed in [docs/sieve.md](docs/sieve.md).
 OpenPGP and S/MIME in the webmail are designed in [docs/crypto.md](docs/crypto.md).
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
+Memory per node under load, its known issues and pod limits are in
+[docs/sizing.md](docs/sizing.md).
 Contacts and the global address list are designed in [docs/contacts.md](docs/contacts.md).
 Mail clients configure themselves through Autodiscover and Mozilla autoconfig
 ([docs/autoconfig.md](docs/autoconfig.md)).

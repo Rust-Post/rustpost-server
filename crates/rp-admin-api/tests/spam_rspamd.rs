@@ -17,7 +17,6 @@ use rp_spam::rspamd::fake::{Answer, FakeRspamd, refused_url};
 use rp_spam::settings::REDACTED;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -307,27 +306,26 @@ async fn the_saved_password_is_not_sent_to_a_new_host() {
 }
 
 /// Review D4: the console waits for one time limit, not one per request.
+/// Neither answer comes until both requests have arrived: asked one after
+/// the other, the first waits for the second until the shared second runs
+/// out, and a check fails. No clock is read, so a slow runner cannot fail
+/// the test (one did when it compared the elapsed time with a margin).
 #[tokio::test]
 async fn the_worker_and_the_controller_are_asked_at_once() {
     let env = env().await;
     let fake = FakeRspamd::start().await;
-    let slow = |answer: Answer| Answer::Slow(Duration::from_millis(900), Box::new(answer));
-    fake.set("/ping", slow(Answer::Text("pong".into())));
-    fake.set("/stat", slow(Answer::ok(json!({"version": "3.13.2"}))));
-    let started = Instant::now();
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let together = |answer: Answer| Answer::Together(both.clone(), Box::new(answer));
+    fake.set("/ping", together(Answer::Text("pong".into())));
+    fake.set("/stat", together(Answer::ok(json!({"version": "3.13.2"}))));
     let (status, body) = env
         .post(Some(json!({ "rspamd": {
             "url": fake.url(), "controllerUrl": fake.url(), "password": "p", "timeoutMs": 1000
         }})))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["ok"], true);
-    assert_eq!(body["controller"]["ok"], true);
-    assert!(
-        started.elapsed() < Duration::from_millis(1_700),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["controller"]["ok"], true, "{body}");
 }
 
 /// Saved settings invalid elsewhere (an older version's document) do not

@@ -1553,6 +1553,8 @@ async fn capabilities_list_imap4rev2_and_the_extensions_it_includes() {
             "MOVE",
             "NAMESPACE",
             "QRESYNC",
+            "QUOTA",
+            "QUOTA=RES-STORAGE",
             "SEARCHRES",
             "SPECIAL-USE",
             "STATUS=SIZE",
@@ -1679,7 +1681,7 @@ async fn status_counts_deleted_messages_and_the_size() {
         "{reply}"
     );
 
-    for items in ["DELETED-STORAGE", "MESSAGES X-FOO"] {
+    for items in ["DELETED-STORAGES", "MESSAGES X-FOO"] {
         let reply = client.run(&format!("STATUS INBOX ({items})")).await;
         assert!(reply.contains(" BAD "), "{items}: {reply}");
         assert!(!reply.contains("* STATUS"), "{items}: {reply}");
@@ -6645,4 +6647,386 @@ async fn moving_into_junk_queues_nothing_while_learning_is_off() {
     let reply = client.run("UID COPY 2 Junk").await;
     assert!(reply.contains("OK [COPYUID"), "{reply}");
     assert!(feedback_rows(&server).await.is_empty());
+}
+
+// QUOTA (RFC 9208; docs/quota.md 4).
+
+/// Sets the account's limit, as an administrator does.
+async fn set_limit(server: &Server, limit: Option<u64>) {
+    let update = rp_store::AccountUpdate {
+        quota_bytes: Some(limit),
+        ..Default::default()
+    };
+    server
+        .store
+        .update_account(server.account.id, update)
+        .await
+        .unwrap();
+}
+
+async fn quota_of(server: &Server) -> rp_mail::Quota {
+    server.mail.quota(server.account.id).await.unwrap()
+}
+
+/// What RFC 9208 8 asks: nothing about quotas before authentication.
+#[tokio::test(flavor = "multi_thread")]
+async fn quota_commands_need_authentication() {
+    let server = start(true).await;
+    set_limit(&server, Some(10 * 1024)).await;
+    let (mut client, _) = Client::connect(server.addr).await;
+    for command in [
+        "GETQUOTA \"\"",
+        "GETQUOTAROOT INBOX",
+        "SETQUOTA \"\" (STORAGE 1)",
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.starts_with("t"), "{command}: {reply}");
+        assert!(
+            reply.contains(" NO authenticate first"),
+            "{command}: {reply}"
+        );
+        assert!(!reply.contains("QUOTA"), "{command}: {reply}");
+    }
+    assert_eq!(quota_of(&server).await.limit, Some(10 * 1024));
+}
+
+/// One root, `""`, for every mailbox of a limited account, existing or
+/// not, with the name echoed as the session writes names.
+#[tokio::test(flavor = "multi_thread")]
+async fn getquotaroot_names_the_root_of_a_limited_account() {
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let used = quota_of(&server).await.used;
+    assert_eq!(used, MESSAGE.len() as u64);
+    // 10 KiB and one octet: the limit rounds down to 10.
+    set_limit(&server, Some(10 * 1024 + 1)).await;
+    let line = format!("* QUOTA \"\" (STORAGE {} 10)\r\n", used.div_ceil(1024));
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("GETQUOTAROOT inbox").await;
+    assert_eq!(
+        reply,
+        format!("* QUOTAROOT \"INBOX\" \"\"\r\n{line}t2 OK GETQUOTAROOT completed\r\n")
+    );
+    // A mailbox that does not exist, named in modified UTF-7 by an
+    // IMAP4rev1 client and echoed the same way.
+    let reply = client.run("GETQUOTAROOT \"Nada/Aqu&AO0-\"").await;
+    assert_eq!(
+        reply,
+        format!("* QUOTAROOT \"Nada/Aqu&AO0-\" \"\"\r\n{line}t3 OK GETQUOTAROOT completed\r\n")
+    );
+    assert!(
+        server
+            .mail
+            .mailbox(server.account.id, "Nada/Aquí")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // In UTF-8 once the client enables IMAP4rev2.
+    client.run("ENABLE IMAP4rev2").await;
+    let reply = client.run("GETQUOTAROOT \"Nada/Aquí\"").await;
+    assert_eq!(
+        reply,
+        format!("* QUOTAROOT \"Nada/Aquí\" \"\"\r\n{line}t5 OK GETQUOTAROOT completed\r\n")
+    );
+    let reply = client.run("GETQUOTAROOT \"A&B\"").await;
+    assert!(reply.starts_with("* QUOTAROOT \"A&B\" \"\"\r\n"), "{reply}");
+}
+
+/// An unlimited account has no root: GETQUOTAROOT names none and GETQUOTA
+/// finds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlimited_account_has_no_quota_root() {
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    assert_eq!(quota_of(&server).await.limit, None);
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("GETQUOTAROOT INBOX").await;
+    assert_eq!(
+        reply,
+        "* QUOTAROOT \"INBOX\"\r\nt2 OK GETQUOTAROOT completed\r\n"
+    );
+    let reply = client.run("GETQUOTA \"\"").await;
+    assert_eq!(reply, "t3 NO [NONEXISTENT] no such quota root\r\n");
+    // A limit set while the session is open is seen at once, and taking
+    // it away again leaves no root.
+    set_limit(&server, Some(1 << 20)).await;
+    let reply = client.run("GETQUOTA \"\"").await;
+    assert!(
+        reply.starts_with("* QUOTA \"\" (STORAGE 1 1024)\r\n"),
+        "{reply}"
+    );
+    set_limit(&server, None).await;
+    let reply = client.run("GETQUOTAROOT INBOX").await;
+    assert!(!reply.contains("* QUOTA "), "{reply}");
+}
+
+/// GETQUOTA answers only for `""`; usage rounds up and the limit down,
+/// in 1024-octet units.
+#[tokio::test(flavor = "multi_thread")]
+async fn getquota_answers_the_one_root_rounded() {
+    let server = start(true).await;
+    set_limit(&server, Some(1023)).await;
+    let mut client = Client::login(server.addr).await;
+    let reply = client.run("GETQUOTA \"\"").await;
+    assert_eq!(
+        reply,
+        "* QUOTA \"\" (STORAGE 0 0)\r\nt2 OK GETQUOTA completed\r\n"
+    );
+    // One octet is one unit of usage; 1023 octets of limit are none.
+    let reply = client.run_literal("APPEND INBOX", "x").await;
+    assert!(reply.contains(" OK [APPENDUID"), "{reply}");
+    assert_eq!(
+        quota_of(&server).await,
+        rp_mail::Quota {
+            used: 1,
+            limit: Some(1023)
+        }
+    );
+    let reply = client.run("GETQUOTA \"\"").await;
+    assert!(
+        reply.starts_with("* QUOTA \"\" (STORAGE 1 0)\r\n"),
+        "{reply}"
+    );
+    set_limit(&server, Some(2048)).await;
+    let reply = client.run("GETQUOTA \"\"").await;
+    assert!(
+        reply.starts_with("* QUOTA \"\" (STORAGE 1 2)\r\n"),
+        "{reply}"
+    );
+    for root in ["x", "INBOX", "\"#user/ana\"", "\" \""] {
+        let reply = client.run(&format!("GETQUOTA {root}")).await;
+        assert!(
+            reply.starts_with("t") && reply.contains(" NO [NONEXISTENT] "),
+            "{root}: {reply}"
+        );
+        assert!(!reply.contains("* QUOTA"), "{root}: {reply}");
+    }
+}
+
+/// No QUOTASET: limits are an administrator's.
+#[tokio::test(flavor = "multi_thread")]
+async fn setquota_is_refused() {
+    let server = start(true).await;
+    set_limit(&server, Some(4096)).await;
+    let mut client = Client::login(server.addr).await;
+    for command in [
+        "SETQUOTA \"\" (STORAGE 999999)",
+        "SETQUOTA \"\" ()",
+        "SETQUOTA x (STORAGE 1)",
+    ] {
+        let reply = client.run(command).await;
+        assert!(reply.contains(" NO [NOPERM] "), "{command}: {reply}");
+        assert!(!reply.contains("* QUOTA"), "{command}: {reply}");
+    }
+    assert_eq!(quota_of(&server).await.limit, Some(4096));
+}
+
+/// STATUS DELETED-STORAGE (RFC 9208 5.1): the sizes of the messages with
+/// `\Deleted` in that mailbox, alone and in LIST-STATUS. `\Deleted` is
+/// per mailbox, so a message in two mailboxes counts only where it has
+/// the flag.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_deleted_storage_sums_the_deleted_messages() {
+    let server = start(true).await;
+    for body in ["a", "bb", "cccc"] {
+        deliver_from(&server, "eva@example.net", body).await;
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("FETCH 1:* RFC822.SIZE").await;
+    let sizes: Vec<u64> = reply
+        .lines()
+        .filter_map(|line| line.split("RFC822.SIZE ").nth(1))
+        .map(|size| size.trim_end_matches(')').parse().unwrap())
+        .collect();
+    assert_eq!(sizes.len(), 3, "{reply}");
+    let reply = client.run("STATUS INBOX (DELETED-STORAGE)").await;
+    assert!(
+        reply.contains("* STATUS \"INBOX\" (DELETED-STORAGE 0)\r\n"),
+        "{reply}"
+    );
+    client.run("STORE 1,3 +FLAGS.SILENT (\\Deleted)").await;
+    let reply = client
+        .run("STATUS INBOX (DELETED DELETED-STORAGE MESSAGES)")
+        .await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (DELETED 2 DELETED-STORAGE {} MESSAGES 3)\r\n",
+            sizes[0] + sizes[2]
+        )),
+        "{reply}"
+    );
+    // Message 2 goes to Archive too, then gets `\Deleted` in INBOX only.
+    client.run("COPY 2 Archive").await;
+    client.run("STORE 2 +FLAGS.SILENT (\\Deleted)").await;
+    let total = sizes.iter().sum::<u64>();
+    let reply = client
+        .run("LIST \"\" * RETURN (STATUS (DELETED-STORAGE SIZE))")
+        .await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"INBOX\" (DELETED-STORAGE {total} SIZE {total})\r\n"
+        )),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"Archive\" (DELETED-STORAGE 0 SIZE {})\r\n",
+            sizes[1]
+        )),
+        "{reply}"
+    );
+    client.run("EXPUNGE").await;
+    let reply = client.run("STATUS INBOX (DELETED-STORAGE)").await;
+    assert!(
+        reply.contains("* STATUS \"INBOX\" (DELETED-STORAGE 0)\r\n"),
+        "{reply}"
+    );
+    // And for an IMAP4rev2 client.
+    client.run("ENABLE IMAP4rev2").await;
+    client.run("SELECT Archive").await;
+    client.run("STORE 1 +FLAGS.SILENT (\\Deleted)").await;
+    let reply = client.run("STATUS Archive (DELETED-STORAGE)").await;
+    assert!(
+        reply.contains(&format!(
+            "* STATUS \"Archive\" (DELETED-STORAGE {})\r\n",
+            sizes[1]
+        )),
+        "{reply}"
+    );
+}
+
+/// The counters a refused write must leave as they were.
+async fn mailbox_state(client: &mut Client, mailbox: &str) -> String {
+    let reply = client
+        .run(&format!("STATUS {mailbox} (MESSAGES UIDNEXT SIZE)"))
+        .await;
+    reply.lines().next().unwrap().to_owned()
+}
+
+/// APPEND over the quota is NO [OVERQUOTA] and changes nothing: no
+/// message, no UID, no usage, nothing for a session that has the mailbox
+/// selected. With flags and keywords too, which are set after the message
+/// exists.
+#[tokio::test(flavor = "multi_thread")]
+async fn append_over_quota_is_refused_and_changes_nothing() {
+    let server = start(true).await;
+    deliver(&server, 1).await;
+    let used = quota_of(&server).await.used;
+    // Room for 9 octets: a 10-octet message does not fit, a 9-octet one
+    // does, exactly.
+    set_limit(&server, Some(used + 9)).await;
+    let mut watcher = Client::login(server.addr).await;
+    watcher.run("SELECT INBOX").await;
+    let mut client = Client::login(server.addr).await;
+    let before = mailbox_state(&mut client, "INBOX").await;
+    for head in [
+        "APPEND INBOX",
+        "APPEND INBOX (\\Seen \\Deleted $Label)",
+        "APPEND INBOX () \"01-Jan-2026 00:00:00 +0000\"",
+    ] {
+        let reply = client.run_literal(head, "0123456789").await;
+        assert!(
+            reply.ends_with(" NO [OVERQUOTA] mailbox full\r\n"),
+            "{head}: {reply}"
+        );
+        assert_eq!(mailbox_state(&mut client, "INBOX").await, before);
+        assert_eq!(quota_of(&server).await.used, used);
+    }
+    let reply = watcher.run("NOOP").await;
+    assert_eq!(reply, "t3 OK done completed\r\n");
+    // What fits still goes in.
+    let reply = client.run_literal("APPEND INBOX", "012345678").await;
+    assert!(reply.contains(" OK [APPENDUID"), "{reply}");
+    assert_eq!(quota_of(&server).await.used, used + 9);
+    // A limit of 0 refuses everything; a limit below usage is allowed.
+    set_limit(&server, Some(0)).await;
+    let reply = client.run_literal("APPEND Archive", "x").await;
+    assert!(
+        reply.ends_with(" NO [OVERQUOTA] mailbox full\r\n"),
+        "{reply}"
+    );
+}
+
+/// COPY that has to make new emails (into a mailbox that holds them
+/// already) is refused whole when they do not all fit, even if some
+/// would. COPY into another mailbox adds no usage (rule 1), so it works
+/// over the quota.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_over_quota_is_refused_whole() {
+    let server = start(true).await;
+    deliver(&server, 2).await;
+    let used = quota_of(&server).await.used;
+    let size = MESSAGE.len() as u64;
+    // Room for one more copy, not two.
+    set_limit(&server, Some(used + size)).await;
+    let mut watcher = Client::login(server.addr).await;
+    watcher.run("SELECT INBOX").await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let before = mailbox_state(&mut client, "INBOX").await;
+    for command in ["COPY 1:2 INBOX", "UID COPY 1:* INBOX"] {
+        let reply = client.run(command).await;
+        assert!(
+            reply.ends_with(" NO [OVERQUOTA] mailbox full\r\n"),
+            "{command}: {reply}"
+        );
+        assert!(!reply.contains("EXISTS"), "{command}: {reply}");
+        assert_eq!(mailbox_state(&mut client, "INBOX").await, before);
+        assert_eq!(quota_of(&server).await.used, used);
+    }
+    let reply = watcher.run("NOOP").await;
+    assert_eq!(reply, "t3 OK done completed\r\n");
+    // One fits, exactly.
+    let reply = client.run("COPY 2 INBOX").await;
+    assert!(reply.contains(" OK [COPYUID "), "{reply}");
+    assert!(reply.contains("* 3 EXISTS"), "{reply}");
+    assert_eq!(quota_of(&server).await.used, used + size);
+    // Far over the quota, a copy into another mailbox is still one email.
+    set_limit(&server, Some(0)).await;
+    let reply = client.run("COPY 1:3 Archive").await;
+    assert!(reply.contains(" OK [COPYUID "), "{reply}");
+    assert_eq!(quota_of(&server).await.used, used + size);
+    // But not a second one into the same mailbox.
+    let reply = client.run("COPY 1 Archive").await;
+    assert!(
+        reply.ends_with(" NO [OVERQUOTA] mailbox full\r\n"),
+        "{reply}"
+    );
+}
+
+/// Taking things away always works, however far over the quota the
+/// account is (docs/quota.md 1, rule 7): STORE, MOVE, EXPUNGE, and the
+/// mailbox's deletion.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_move_and_expunge_work_over_quota() {
+    let server = start(true).await;
+    deliver(&server, 3).await;
+    let used = quota_of(&server).await.used;
+    set_limit(&server, Some(0)).await;
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("STORE 1 +FLAGS (\\Seen \\Flagged $Label)").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("UID MOVE 2 Archive").await;
+    assert!(reply.contains("* OK [COPYUID "), "{reply}");
+    assert!(reply.contains(" OK MOVE completed"), "{reply}");
+    // A message moved into a mailbox that holds it already.
+    client.run("SELECT Archive").await;
+    client.run("COPY 1 INBOX").await;
+    let reply = client.run("MOVE 1 INBOX").await;
+    assert!(reply.contains(" OK MOVE completed"), "{reply}");
+    client.run("SELECT INBOX").await;
+    let reply = client.run("STORE 1:* +FLAGS.SILENT (\\Deleted)").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    let reply = client.run("EXPUNGE").await;
+    assert!(reply.contains(" OK "), "{reply}");
+    assert!(reply.contains(" EXPUNGE\r\n"), "{reply}");
+    assert_eq!(quota_of(&server).await.used, 0, "was {used}");
+    let reply = client.run("GETQUOTA \"\"").await;
+    assert!(
+        reply.starts_with("* QUOTA \"\" (STORAGE 0 0)\r\n"),
+        "{reply}"
+    );
 }

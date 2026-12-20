@@ -411,9 +411,10 @@ async fn send_marked(
         rcpt_to: rcpt_to.clone(),
     };
     // From here until the submission is recorded, any way out but a
-    // refusal may leave the message in the queue: `submit` refuses
-    // (`Submission`, `RateLimited`) only before it queues, and any other
-    // error of its may be the queue's, made after the message was stored.
+    // refusal or `NotQueued` may leave the message in the queue: `submit`
+    // refuses (`Submission`, `Attachment`, `RateLimited`) and fails with
+    // `NotQueued` only before it queues, and any other error of its may be
+    // the queue's, made after the message was stored.
     *queued = Queued::Unknown;
     let submitted = match ctx
         .mail
@@ -425,10 +426,30 @@ async fn send_marked(
             *queued = Queued::No;
             return Ok(Err(set_error("forbiddenToSend", reason, &[])));
         }
+        // The refusal as data too (docs/attachments.md 3): clients name
+        // files from `path`, never from `description`.
+        Err(MailError::Attachment(refusal)) => {
+            *queued = Queued::No;
+            let mut error = set_error("forbiddenToSend", refusal.text(), &[]);
+            error["attachmentRefusal"] = json!({
+                "reason": refusal.kind.as_str(),
+                "path": refusal.path,
+            });
+            return Ok(Err(error));
+        }
         Err(MailError::RateLimited) => {
             *queued = Queued::No;
             let reason = "sending rate exceeded; try again later".to_owned();
             return Ok(Err(set_error("forbiddenToSend", reason, &[])));
+        }
+        // A failure before the queue: nothing was sent, so the client is
+        // told so, as a SetError, not as a failed method (which may have
+        // sent it).
+        Err(MailError::NotQueued(error)) => {
+            *queued = Queued::No;
+            tracing::error!(account = %ctx.account.id, %error, "a send failed before it was queued");
+            let reason = "the server failed before sending; nothing was sent".to_owned();
+            return Ok(Err(set_error("serverFail", reason, &[])));
         }
         Err(error) => return Err(error.into()),
     };

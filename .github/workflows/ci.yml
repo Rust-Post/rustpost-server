@@ -35,7 +35,8 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The run takes 9 to 17 minutes and up to 19 on a slow runner.
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:17
