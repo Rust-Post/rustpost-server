@@ -1003,7 +1003,19 @@ impl Scanner<'_> {
                         )));
                     }
                     Ok(false) => opened = true,
-                    // A signature no reader can open past holds no file.
+                    // A 7z anywhere is one a reader may open (rule 2:
+                    // structure no reader here follows only adds): when
+                    // its CRCs say it is whole, as 7-Zip checks before it
+                    // opens one, and this scan cannot read it through, it
+                    // could hide a password (rule 4). A signature no
+                    // reader can open past holds no file.
+                    Err(Fail::Unreadable) if kind == Kind::SevenZ => {
+                        match sevenz::intact(&data[start..], &mut self.budget) {
+                            Ok(true) => self.unchecked(path),
+                            Ok(false) => {}
+                            Err(fail) => return self.fail(path, fail),
+                        }
+                    }
                     Err(Fail::Unreadable) => {}
                     Err(fail) => return self.fail(path, fail),
                 }

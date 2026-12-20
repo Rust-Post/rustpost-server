@@ -1,11 +1,15 @@
 //! Whether a 7z archive is protected by a password: whether a coder of
-//! its folders is 7zAES (`06 F1 07 01`). The coders are in the header the
+//! its folders is 7zAES (method `06F10701`, its id bytes read as one
+//! big-endian number, as 7-Zip and libarchive read them: leading zero
+//! bytes change nothing). The coders are in the header the
 //! signature header points to. That is often an encoded header: a
 //! description of a packed stream that holds the real header. When that
 //! stream is itself encrypted (`-mhe`), its own coders say so; otherwise
 //! it is unpacked (stored, LZMA, LZMA2 or Deflate) and read in turn, once.
 //! Anything else, and any header that cannot be read through, is
-//! `Unreadable`: the scan fails closed.
+//! `Unreadable`: the scan fails closed. A header is read as 7-Zip reads it
+//! (7zIn.cpp): ids are numbers, a property it does not know is skipped by
+//! its size, and so is anything before the id it waits for.
 
 use super::{Budget, Fail, MAX_ENTRIES, MAX_SEARCHED, lzma};
 use flate2::read::DeflateDecoder;
@@ -14,27 +18,28 @@ use std::io::Read;
 const MAGIC: &[u8] = b"7z\xbc\xaf\x27\x1c";
 const SIGNATURE_HEADER: usize = 32;
 
-const K_END: u8 = 0x00;
-const K_HEADER: u8 = 0x01;
-const K_ARCHIVE_PROPERTIES: u8 = 0x02;
-const K_ADDITIONAL_STREAMS_INFO: u8 = 0x03;
-const K_MAIN_STREAMS_INFO: u8 = 0x04;
-const K_PACK_INFO: u8 = 0x06;
-const K_UNPACK_INFO: u8 = 0x07;
-const K_SUBSTREAMS_INFO: u8 = 0x08;
-const K_SIZE: u8 = 0x09;
-const K_CRC: u8 = 0x0A;
-const K_FOLDER: u8 = 0x0B;
-const K_NUM_UNPACK_STREAM: u8 = 0x0D;
-const K_FILES_INFO: u8 = 0x05;
-const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
-const K_ENCODED_HEADER: u8 = 0x17;
+const K_END: u64 = 0x00;
+const K_HEADER: u64 = 0x01;
+const K_ARCHIVE_PROPERTIES: u64 = 0x02;
+const K_ADDITIONAL_STREAMS_INFO: u64 = 0x03;
+const K_MAIN_STREAMS_INFO: u64 = 0x04;
+const K_PACK_INFO: u64 = 0x06;
+const K_UNPACK_INFO: u64 = 0x07;
+const K_SUBSTREAMS_INFO: u64 = 0x08;
+const K_SIZE: u64 = 0x09;
+const K_CRC: u64 = 0x0A;
+const K_FOLDER: u64 = 0x0B;
+const K_NUM_UNPACK_STREAM: u64 = 0x0D;
+const K_FILES_INFO: u64 = 0x05;
+const K_CODERS_UNPACK_SIZE: u64 = 0x0C;
+const K_ENCODED_HEADER: u64 = 0x17;
 
-const AES: &[u8] = &[0x06, 0xF1, 0x07, 0x01];
-const COPY: &[u8] = &[0x00];
-const LZMA: &[u8] = &[0x03, 0x01, 0x01];
-const LZMA2: &[u8] = &[0x21];
-const DEFLATE: &[u8] = &[0x04, 0x01, 0x08];
+/// Method ids, as numbers.
+const AES: u64 = 0x06F1_0701;
+const COPY: u64 = 0x00;
+const LZMA: u64 = 0x03_0101;
+const LZMA2: u64 = 0x21;
+const DEFLATE: u64 = 0x04_0108;
 
 /// Most coders in a folder, and streams of a coder; 7-Zip writes four at
 /// most.
@@ -46,6 +51,30 @@ const MAX_CODERS: u64 = 64;
 pub fn encrypted(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
     let header = next_header(data).ok_or(Fail::Unreadable)?;
     top(data, header, budget, true)
+}
+
+/// Whether `data` starts with a 7z whose signature header and next header
+/// are as 7-Zip checks them before it opens one: both CRCs match. One
+/// found inside other data that a compressor split (a 7z stored in
+/// deflate blocks) does not: no reader opens it there.
+pub fn intact(data: &[u8], budget: &mut Budget) -> Result<bool, Fail> {
+    let crc = |bytes: &[u8]| {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum()
+    };
+    let (Some(fields), Some(stated)) = (data.get(12..32), data.get(8..12)) else {
+        return Ok(false);
+    };
+    budget.search(fields.len())?;
+    if crc(fields).to_le_bytes() != stated {
+        return Ok(false);
+    }
+    let Some(header) = next_header(data) else {
+        return Ok(false);
+    };
+    budget.search(header.len())?;
+    Ok(crc(header).to_le_bytes() == data[28..32])
 }
 
 /// The header the signature header points to.
@@ -68,7 +97,7 @@ fn top(data: &[u8], header: &[u8], budget: &mut Budget, unpack: bool) -> Result<
     // Each header read, the one unpacked too, is charged before it is.
     budget.search(header.len())?;
     let mut r = Reader::new(header);
-    match r.byte() {
+    match r.id() {
         Some(K_HEADER) => plain_header(&mut r).ok_or(Fail::Unreadable),
         Some(K_ENCODED_HEADER) => {
             let info = streams(&mut r, false).ok_or(Fail::Unreadable)?;
@@ -86,41 +115,35 @@ fn top(data: &[u8], header: &[u8], budget: &mut Budget, unpack: bool) -> Result<
     }
 }
 
-/// A plain header: archive properties skipped, then the coders of the
-/// additional and the main streams.
+/// A plain header (7-Zip's ReadHeader): archive properties skipped, then
+/// the coders of the additional and the main streams.
 fn plain_header(r: &mut Reader<'_>) -> Option<bool> {
-    if r.peek()? == K_ARCHIVE_PROPERTIES {
-        r.byte()?;
-        loop {
-            if r.byte()? == K_END {
-                break;
-            }
-            let size = r.number()?;
-            r.skip(size)?;
+    let mut id = r.id()?;
+    if id == K_ARCHIVE_PROPERTIES {
+        while r.id()? != K_END {
+            r.skip_data()?;
         }
+        id = r.id()?;
     }
-    if r.peek()? == K_ADDITIONAL_STREAMS_INFO {
-        r.byte()?;
+    if id == K_ADDITIONAL_STREAMS_INFO {
         // Read to its end, its substreams too: the main streams follow.
         if streams(r, true)?.encrypted() {
             return Some(true);
         }
+        id = r.id()?;
     }
-    match r.peek()? {
-        K_MAIN_STREAMS_INFO => {
-            r.byte()?;
-            Some(streams(r, false)?.encrypted())
-        }
+    match id {
+        K_MAIN_STREAMS_INFO => Some(streams(r, false)?.encrypted()),
         // No main streams: the files' names, or the end.
         K_FILES_INFO | K_END => Some(false),
-        // Anything else is no header 7-Zip writes: what comes next is
-        // not known to name no coder.
+        // Anything else is no header 7-Zip reads: what comes next is not
+        // known to name no coder.
         _ => None,
     }
 }
 
 struct Coder {
-    id: Vec<u8>,
+    id: u64,
     props: Vec<u8>,
 }
 
@@ -177,7 +200,7 @@ impl Streams {
         // What the decoder writes, up to the size it was told: held while
         // it writes, whether or not it gets there.
         let _out = super::cost::Held::new(size);
-        let decoded = match coder.id.as_slice() {
+        let decoded = match coder.id {
             COPY => {
                 let out = fed.get(..size).map(<[u8]>::to_vec);
                 let n = size.min(fed.len());
@@ -242,129 +265,135 @@ impl Streams {
 /// coder).
 fn streams(r: &mut Reader<'_>, whole: bool) -> Option<Streams> {
     let mut info = Streams::default();
-    // The sections read so far: 1 after the pack info, 2 after the
-    // unpack info.
-    let mut read = 0;
+    let mut id = r.id()?;
+    if id == K_PACK_INFO {
+        pack_info(r, &mut info)?;
+        id = r.id()?;
+    }
+    if id == K_UNPACK_INFO {
+        unpack_info(r, &mut info)?;
+        id = r.id()?;
+    }
+    match id {
+        K_END => Some(info),
+        K_SUBSTREAMS_INFO if !whole => Some(info),
+        K_SUBSTREAMS_INFO => {
+            substreams(r, &info)?;
+            (r.id()? == K_END).then_some(info)
+        }
+        _ => None,
+    }
+}
+
+/// PackInfo after its id (7-Zip's ReadPackInfo): where the packed streams
+/// start, how many, then what comes before their sizes skipped, the
+/// sizes, and after them their CRCs or anything else, skipped.
+fn pack_info(r: &mut Reader<'_>, info: &mut Streams) -> Option<()> {
+    info.pack_pos = r.number()?;
+    let count = r.count()?;
+    r.wait_for(K_SIZE)?;
+    for i in 0..count {
+        let size = r.number()?;
+        if i == 0 {
+            info.first_pack_size = Some(size);
+        }
+    }
     loop {
-        match r.byte()? {
-            K_END => return Some(info),
-            K_SUBSTREAMS_INFO if !whole => return Some(info),
-            K_SUBSTREAMS_INFO => {
-                substreams(r, &info)?;
-                return (r.byte()? == K_END).then_some(info);
-            }
-            K_PACK_INFO if read < 1 => {
-                read = 1;
-                info.pack_pos = r.number()?;
-                let count = r.count()?;
-                let mut sized = false;
-                loop {
-                    match r.byte()? {
-                        K_END => break,
-                        // Once: the sizes again would be another list.
-                        K_SIZE if !sized => {
-                            sized = true;
-                            for i in 0..count {
-                                let size = r.number()?;
-                                if i == 0 {
-                                    info.first_pack_size = Some(size);
-                                }
-                            }
-                        }
-                        K_CRC => {
-                            r.skip_digests(count)?;
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            K_UNPACK_INFO if read < 2 => {
-                read = 2;
-                if r.byte()? != K_FOLDER {
-                    return None;
-                }
-                let count = r.count()?;
-                // External: the folders are in another stream (never
-                // written by 7-Zip).
-                if r.byte()? != 0 {
-                    return None;
-                }
-                // The output streams of all folders, whose sizes follow.
-                let mut outputs = 0usize;
-                for i in 0..count {
-                    let folder = folder(r, i == 0)?;
-                    info.aes |= folder.aes;
-                    if i == 0 {
-                        info.first_coder = folder.single;
-                    }
-                    outputs = outputs.checked_add(folder.outputs)?;
-                }
-                info.folders = count;
-                if r.byte()? != K_CODERS_UNPACK_SIZE {
-                    return None;
-                }
-                // The first folder's first output comes first.
-                for i in 0..outputs {
-                    let size = r.number()?;
-                    if i == 0 {
-                        info.first_unpack_size = Some(size);
-                    }
-                }
-                info.folder_crcs = vec![false; count];
-                info._held = super::cost::Held::new(count);
-                loop {
-                    match r.byte()? {
-                        K_END => break,
-                        K_CRC => info.folder_crcs = r.digests(count)?,
-                        _ => return None,
-                    }
-                }
-            }
-            _ => return None,
+        match r.id()? {
+            K_END => return Some(()),
+            K_CRC => r.skip_digests(count)?,
+            _ => r.skip_data()?,
         }
     }
 }
 
-/// SubStreamsInfo after its tag, to its `kEnd`: the number of files in
-/// each folder, their sizes but the last, and the CRCs a folder's own does
-/// not give (7zFormat.txt). Nothing is kept: the counts that follow are
-/// summed as the numbers are read.
+/// UnpackInfo after its id (7-Zip's ReadUnpackInfo): the folders, their
+/// output sizes, and their CRCs or anything else, skipped; what comes
+/// before the folders and before the sizes skipped too.
+fn unpack_info(r: &mut Reader<'_>, info: &mut Streams) -> Option<()> {
+    r.wait_for(K_FOLDER)?;
+    let count = r.count()?;
+    // External: the folders are in another stream (never written by
+    // 7-Zip).
+    if r.byte()? != 0 {
+        return None;
+    }
+    // The output streams of all folders, whose sizes follow.
+    let mut outputs = 0usize;
+    for i in 0..count {
+        let folder = folder(r, i == 0)?;
+        info.aes |= folder.aes;
+        if i == 0 {
+            info.first_coder = folder.single;
+        }
+        outputs = outputs.checked_add(folder.outputs)?;
+    }
+    info.folders = count;
+    r.wait_for(K_CODERS_UNPACK_SIZE)?;
+    // The first folder's first output comes first.
+    for i in 0..outputs {
+        let size = r.number()?;
+        if i == 0 {
+            info.first_unpack_size = Some(size);
+        }
+    }
+    info.folder_crcs = vec![false; count];
+    info._held = super::cost::Held::new(count);
+    loop {
+        match r.id()? {
+            K_END => return Some(()),
+            K_CRC => info.folder_crcs = r.digests(count)?,
+            _ => r.skip_data()?,
+        }
+    }
+}
+
+/// SubStreamsInfo after its id, to its `kEnd` (7-Zip's
+/// ReadSubStreamsInfo): the number of files in each folder, their sizes
+/// but the last, and the CRCs a folder's own does not give; anything else
+/// skipped. Nothing is kept: the counts that follow are summed as the
+/// numbers are read.
 fn substreams(r: &mut Reader<'_>, info: &Streams) -> Option<()> {
     // Sizes to skip (each file's but its folder's last), and the files
-    // whose CRC their folder's does not give.
-    let (mut sizes, mut unknown) = (0usize, 0usize);
-    let mut tag = r.byte()?;
-    if tag == K_NUM_UNPACK_STREAM {
-        for i in 0..info.folders {
-            let n = usize::try_from(r.number()?).ok()?;
-            sizes = sizes.checked_add(n.saturating_sub(1))?;
-            let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
-            if !known {
-                unknown = unknown.checked_add(n)?;
+    // whose CRC their folder's does not give: one file each, unless the
+    // numbers say otherwise (the last time they are given).
+    let mut sizes = 0usize;
+    let mut unknown = info.folder_crcs.iter().filter(|&&crc| !crc).count();
+    let mut id;
+    loop {
+        id = r.id()?;
+        match id {
+            K_NUM_UNPACK_STREAM => {
+                (sizes, unknown) = (0, 0);
+                for i in 0..info.folders {
+                    let n = usize::try_from(r.number()?).ok()?;
+                    sizes = sizes.checked_add(n.saturating_sub(1))?;
+                    let known = n == 1 && info.folder_crcs.get(i).copied().unwrap_or(false);
+                    if !known {
+                        unknown = unknown.checked_add(n)?;
+                    }
+                }
             }
+            K_CRC | K_SIZE | K_END => break,
+            _ => r.skip_data()?,
         }
-        tag = r.byte()?;
-    } else {
-        // One file each: those of folders without a CRC (the unpack
-        // info lists one flag for each of its folders).
-        unknown = info.folder_crcs.iter().filter(|&&crc| !crc).count();
     }
-    if tag == K_SIZE {
+    if id == K_SIZE {
         // Each size read takes a byte at least: the header bounds this.
         for _ in 0..sizes {
             r.number()?;
         }
-        tag = r.byte()?;
+        id = r.id()?;
     }
     // However many kCRC tags follow, each skips the same count: the work
     // stays linear in the header.
     loop {
-        match tag {
+        match id {
             K_END => return Some(()),
             K_CRC => r.skip_digests(unknown)?,
-            _ => return None,
+            _ => r.skip_data()?,
         }
-        tag = r.byte()?;
+        id = r.id()?;
     }
 }
 
@@ -379,7 +408,8 @@ struct Folder {
 }
 
 /// A folder: its coders read, only whether one is AES kept (and, with
-/// `keep`, a lone coder).
+/// `keep`, a lone coder). A method id is read as a big-endian number of
+/// its bytes, at most eight (7-Zip's limit), so `00 06 F1 07 01` is AES.
 fn folder(r: &mut Reader<'_>, keep: bool) -> Option<Folder> {
     let count = r.number()?;
     // None is caught below: no output stream to leave unbound.
@@ -391,11 +421,17 @@ fn folder(r: &mut Reader<'_>, keep: bool) -> Option<Folder> {
     let (mut total_in, mut total_out) = (0u64, 0u64);
     for _ in 0..count {
         let flags = r.byte()?;
-        // Bit 7: alternative methods, which no writer uses.
-        if flags & 0x80 != 0 {
+        // Bits 6 and 7: what 7-Zip does not support.
+        if flags & 0xC0 != 0 {
             return None;
         }
-        let id = r.take(usize::from(flags & 0x0F))?;
+        let id_bytes = r.take(usize::from(flags & 0x0F))?;
+        if id_bytes.len() > 8 {
+            return None;
+        }
+        let id = id_bytes
+            .iter()
+            .fold(0u64, |id, &b| (id << 8) | u64::from(b));
         let (inputs, outputs) = if flags & 0x10 != 0 {
             (r.number()?, r.number()?)
         } else {
@@ -415,7 +451,7 @@ fn folder(r: &mut Reader<'_>, keep: bool) -> Option<Folder> {
         aes |= id == AES;
         if keep && count == 1 {
             single = Some(Coder {
-                id: id.to_vec(),
+                id,
                 props: props.to_vec(),
             });
         }
@@ -454,10 +490,6 @@ impl<'a> Reader<'a> {
         Some(b)
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.data.get(self.at).copied()
-    }
-
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let bytes = self.data.get(self.at..self.at.checked_add(n)?)?;
         self.at += n;
@@ -482,6 +514,30 @@ impl<'a> Reader<'a> {
             value |= high << (8 * extra);
         }
         Some(value)
+    }
+
+    /// A property id: a NUMBER, as 7-Zip reads it.
+    fn id(&mut self) -> Option<u64> {
+        self.number()
+    }
+
+    /// A property 7-Zip does not know here: its size, then that many
+    /// bytes skipped (7-Zip's SkipData).
+    fn skip_data(&mut self) -> Option<()> {
+        let size = self.number()?;
+        self.skip(size)
+    }
+
+    /// Ids up to `id` (7-Zip's WaitId): each other one skipped with its
+    /// data; the end before it is no header.
+    fn wait_for(&mut self, id: u64) -> Option<()> {
+        loop {
+            match self.id()? {
+                found if found == id => return Some(()),
+                K_END => return None,
+                _ => self.skip_data()?,
+            }
+        }
     }
 
     /// A count of items, bounded so that nothing allocates for a lie.

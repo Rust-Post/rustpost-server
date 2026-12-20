@@ -176,14 +176,23 @@ as one.
 3. When the policy has `blockEncrypted`, a message is also refused when it
    carries an archive protected by a password: a ZIP with an encrypted
    entry, a RAR (4 or 5) with encrypted headers or files, or a 7z whose
-   coders include AES. Every RAR or 7z signature is looked for in the first
+   coders include AES (a method id is read as a big-endian number, as
+   7-Zip and libarchive read it, so leading zero bytes change nothing). Every RAR or 7z signature is looked for in the first
    MiB of a file, after a self-extractor's code, as their extractors do.
    A 7z usually keeps its coders in a packed header (`-mhc`, the default):
    that header is unpacked (LZMA, LZMA2 or stored) and read once; when the
    header itself is encrypted (`-mhe`), its own coders say so. A header is
-   read as 7-Zip reads it: the pack info, the unpack info and the
-   substreams info once each and in that order; a section given again or
-   out of order is no header 7-Zip opens, and the archive is unreadable.
+   read as 7-Zip reads it (7zIn.cpp): the pack info, the unpack info and
+   the substreams info once each and in that order (a section given again
+   or out of order is no header 7-Zip opens, and the archive is
+   unreadable); ids are numbers; a property 7-Zip does not know, or one
+   before the id it waits for, is skipped by its size, as is a second
+   list of pack sizes. A 7z signature anywhere in the first MiB whose
+   signature header and next header CRCs match, as 7-Zip checks before it
+   opens one, and that the scan cannot read through, could not be checked
+   (rule 4) whatever the file's name; one whose CRCs do not match (a 7z
+   stored inside a deflate stream, split by its blocks) is opened by no
+   reader there.
 4. The scan fails closed. When a policy could refuse something (its list
    is not empty, or it has `blockEncrypted`), a message the scan cannot
    finish is refused as "could not be checked": the MIME parser stopped at

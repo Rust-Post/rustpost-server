@@ -1980,9 +1980,115 @@ fn a_7z_section_given_again_or_out_of_order_is_unreadable() {
         Err(Fail::Unreadable)
     );
     assert_eq!(read(&[&unpack(&aes), &pack]), Err(Fail::Unreadable));
-    // The pack sizes once too.
-    let sizes_twice = [0x06, 0x00, 0x01, 0x09, 16, 0x09, 16, 0x00];
-    assert_eq!(read(&[&sizes_twice, &unpack(&aes)]), Err(Fail::Unreadable));
+}
+
+#[test]
+fn a_7z_header_is_read_as_7_zip_reads_it() {
+    // Review of #42: what 7-Zip skips is skipped, so the coders after it
+    // are read (an AES coder found where 7-Zip finds it).
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    let read = |pack: &[u8], unpack: &[u8]| {
+        let mut streams = [pack, unpack].concat();
+        streams.push(0x00);
+        sevenz::encrypted(&plain_7z(&streams), &mut fresh())
+    };
+    let pack = [0x06, 0x00, 0x01, 0x09, 16, 0x00];
+    let unpack = |folder: &[u8], before_folder: &[u8], before_sizes: &[u8], after: &[u8]| {
+        let mut out = vec![0x07];
+        out.extend_from_slice(before_folder);
+        out.extend_from_slice(&[0x0B, 0x01, 0x00]);
+        out.extend_from_slice(folder);
+        out.extend_from_slice(before_sizes);
+        out.extend_from_slice(&[0x0C, 16]);
+        out.extend_from_slice(after);
+        out.push(0x00);
+        out
+    };
+    let plain = unpack(&aes, &[], &[], &[]);
+    assert_eq!(read(&pack, &plain), Ok(true));
+    // A second kSize after the pack sizes, and a property 7-Zip does not
+    // know, each skipped by its size (ReadPackInfo: SkipData).
+    let second_size = [0x06, 0x00, 0x01, 0x09, 16, 0x09, 0x01, 0xAA, 0x00];
+    assert_eq!(read(&second_size, &plain), Ok(true));
+    let unknown = [0x06, 0x00, 0x01, 0x09, 16, 0x19, 0x02, 0xAA, 0xBB, 0x00];
+    assert_eq!(read(&unknown, &plain), Ok(true));
+    // Before the sizes too (WaitId).
+    let before = [0x06, 0x00, 0x01, 0x19, 0x01, 0xAA, 0x09, 16, 0x00];
+    assert_eq!(read(&before, &plain), Ok(true));
+    // In the unpack info: before kFolder, before kCodersUnpackSize, and
+    // after the sizes.
+    let skipped = [0x19, 0x01, 0xAA];
+    assert_eq!(read(&pack, &unpack(&aes, &skipped, &[], &[])), Ok(true));
+    assert_eq!(read(&pack, &unpack(&aes, &[], &skipped, &[])), Ok(true));
+    assert_eq!(read(&pack, &unpack(&aes, &[], &[], &skipped)), Ok(true));
+    // A method id with leading zero bytes is the same number: 7zAES.
+    let padded = [0x01, 0x05, 0x00, 0x06, 0xF1, 0x07, 0x01];
+    assert_eq!(read(&pack, &unpack(&padded, &[], &[], &[])), Ok(true));
+    // More than eight id bytes, or the bits 7-Zip does not support: no
+    // header it reads.
+    let long = [0x01, 0x09, 0, 0, 0, 0, 0, 0x06, 0xF1, 0x07, 0x01];
+    assert_eq!(
+        read(&pack, &unpack(&long, &[], &[], &[])),
+        Err(Fail::Unreadable)
+    );
+    let bit6 = [0x01, 0x44, 0x06, 0xF1, 0x07, 0x01];
+    assert_eq!(
+        read(&pack, &unpack(&bit6, &[], &[], &[])),
+        Err(Fail::Unreadable)
+    );
+}
+
+/// A 7z of only `header`, with both CRCs as 7-Zip checks them.
+fn intact_7z(header: &[u8]) -> Vec<u8> {
+    let crc = |bytes: &[u8]| {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum().to_le_bytes()
+    };
+    let mut fields = 0u64.to_le_bytes().to_vec();
+    fields.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    fields.extend_from_slice(&crc(header));
+    let mut out = b"7z\xbc\xaf\x27\x1c\x00\x04".to_vec();
+    out.extend_from_slice(&crc(&fields));
+    out.extend_from_slice(&fields);
+    out.extend_from_slice(header);
+    out
+}
+
+#[test]
+fn a_7z_anywhere_counts() {
+    // Review of #42: behind junk, in a file whose name claims nothing.
+    let junk = vec![0x11u8; 64];
+    let aes = [0x01, 0x04, 0x06, 0xF1, 0x07, 0x01];
+    // An AES coder after a property 7-Zip skips.
+    let mut header = vec![
+        0x01, 0x04, 0x06, 0x00, 0x01, 0x09, 16, 0x19, 0x01, 0xAA, 0x00,
+    ];
+    header.extend_from_slice(&[0x07, 0x0B, 0x01, 0x00]);
+    header.extend_from_slice(&aes);
+    header.extend_from_slice(&[0x0C, 16, 0x00, 0x00, 0x00]);
+    let file = [junk.clone(), intact_7z(&header)].concat();
+    assert_eq!(scan_one("a.dat", &file, &strict()), locked("a.dat"));
+    // A whole 7z this scan cannot read through (its header packed with a
+    // coder it does not unpack): it could hide a password.
+    let mut encoded = vec![
+        0x17, 0x06, 0x00, 0x01, 0x09, 0x01, 0x00, 0x07, 0x0B, 0x01, 0x00,
+    ];
+    encoded.extend_from_slice(&[0x01, 0x03, 0x03, 0x04, 0x01]);
+    encoded.extend_from_slice(&[0x0C, 0x01, 0x00, 0x00]);
+    let whole = [junk.clone(), intact_7z(&encoded)].concat();
+    assert_eq!(scan_one("a.dat", &whole, &strict()), unchecked("a.dat"));
+    assert_eq!(scan_one("a.dat", &whole, &Policy::builtin()), None);
+    // Its next header's CRC wrong (a 7z split by a compressor's blocks):
+    // no reader opens it there.
+    let mut split = whole.clone();
+    let last = split.len() - 1;
+    split[last] ^= 0xFF;
+    assert_eq!(scan_one("a.dat", &split, &strict()), None);
+    // Its signature header's CRC wrong too.
+    let mut start = whole.clone();
+    start[64 + 8] ^= 0xFF;
+    assert_eq!(scan_one("a.dat", &start, &strict()), None);
 }
 
 #[test]
