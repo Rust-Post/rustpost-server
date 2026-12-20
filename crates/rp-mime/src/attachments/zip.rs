@@ -211,7 +211,8 @@ impl<'a> Archive<'a> {
         budget.search(data.len())?;
         let found = sweep(data);
         // What the sweep found, and the set of local headers made of it.
-        let signatures = found.locals.len() + found.centrals.len() + found.ends.len();
+        let signatures =
+            found.locals.len() + found.centrals.len() + found.ends.len() + found.records64.len();
         let _found =
             super::cost::Held::new(16 * (signatures + found.all.len()) + 48 * found.locals.len());
         let ends = ends(data, &found, budget)?;
@@ -659,6 +660,14 @@ impl Ends {
     }
 }
 
+/// What a ZIP64 end record kept by where it ends holds: its place in the
+/// map, twice over for the map's empty slots and its growing, and the
+/// list it is in, with its allocation.
+pub(super) const BY_END_BYTES: usize = 2
+    * (std::mem::size_of::<usize>() + std::mem::size_of::<Vec<usize>>())
+    + std::mem::size_of::<usize>()
+    + super::cost::ALLOCATION;
+
 /// What looking at one directory for a central header costs, as searched.
 const DIRECTORY_LOOK: usize = 4;
 
@@ -698,8 +707,11 @@ fn ends(data: &[u8], found: &Sweep, budget: &mut Budget) -> Result<Ends, Fail> {
     // Each ZIP64 end record by where its size says it ends: where its
     // locator is when it sits right before it, extensible data and all.
     let mut by_end: std::collections::HashMap<usize, Vec<usize>> = Default::default();
+    // Held as it grows, until the directories are read (review of #42).
+    let mut held = super::cost::Held::default();
     for &record in &found.records64 {
         budget.search(12)?;
+        held.add(BY_END_BYTES);
         let end = u64_at(data, record + 4)
             .and_then(|size| size.checked_add(12))
             .and_then(|size| usize::try_from(size).ok())

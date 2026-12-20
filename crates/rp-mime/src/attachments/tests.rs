@@ -3137,6 +3137,17 @@ fn each_held_count_is_made() {
         let _ = header::unique(names.clone());
     });
     assert!(peak >= cost::SET_ENTRY * 1000, "{peak}");
+    // ZIP64 end record signatures: noted by the sweep, and kept by where
+    // each says it ends while the directories are read.
+    let mut records = Vec::new();
+    for i in 0..1000u64 {
+        records.extend_from_slice(b"PK\x06\x06");
+        records.extend_from_slice(&(1000 + i).to_le_bytes());
+    }
+    let peak = peak_of(&mut || {
+        let _ = read_zip(&records, &mut fresh());
+    });
+    assert!(peak >= 1000 * (16 + zip::BY_END_BYTES), "{peak}");
     // A 7z's folder CRC flags.
     let folders = 10_000;
     let mut h = vec![0x01, 0x04, 0x07, 0x0B, 0xE0];

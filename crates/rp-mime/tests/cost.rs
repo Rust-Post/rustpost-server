@@ -518,6 +518,19 @@ fn zip_extra_records(size: usize) -> Vec<u8> {
     message(&[attachment("a.zip", &data)])
 }
 
+/// ZIP64 end record signatures one after the other, each with a size of
+/// its own: each is noted, and kept by where it says it ends.
+fn zip64_records(size: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut i = 0u64;
+    while data.len() + 12 <= raw_for(size) {
+        data.extend_from_slice(b"PK\x06\x06");
+        data.extend_from_slice(&(1000 + i).to_le_bytes());
+        i += 1;
+    }
+    message(&[attachment("a.zip", &data)])
+}
+
 /// One stored local header and as many central headers pointing at it as
 /// fit, each with a size of its own that fits: as many readings.
 fn zip_distinct_readings(size: usize) -> Vec<u8> {
@@ -744,6 +757,7 @@ fn generators() -> Vec<(&'static str, Generator)> {
             seven_z_unpacked_again,
         ),
         ("ZIP extra fields of many records", zip_extra_records),
+        ("ZIP64 end record signatures", zip64_records),
         ("ZIP readings of many sizes", zip_distinct_readings),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {
