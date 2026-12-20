@@ -416,10 +416,13 @@ any of them refuses the message under rule 4. Per message:
   decoder sets up (each LZMA2 chunk that resets the state sets one up
   again),
   a multipart's body up to its first boundary (searched linearly, and
-  only for a boundary of at most 70 characters), and each place a ZIP64 end
-  record is looked for (only right before its locator: without data in
-  front, the offset the locator gives adds nothing the raw offsets do
-  not).
+  only for a boundary of at most 70 characters), each place a ZIP64 end
+  record is looked for (three for each locator: right before it, at the
+  offset it gives, as Info-ZIP unzip seeks there, and any record the
+  sweep found whose own size says it ends at the locator, which finds a
+  record with extensible data behind a prefix), the size of every ZIP64
+  end record the sweep found, and each directory looked at for a central
+  header that the directory starting nearest before it does not read.
 
 Work is charged as it is done, by the loop that does it, and also when it
 fails: a decoder that runs out of input stops there and its input and
@@ -502,7 +505,7 @@ sets `save_id` to the one sent, or to NULL.
 | Request | Who | Answer |
 |---|---|---|
 | `GET /api/admin/domains/{name}/attachments` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`, 403 `admin.forbidden`, 404 `not_found` |
-| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain, also when it is deleted while the save is made; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out with `useDefaults` false), `value.invalid` on `saveId`, or a body that does not have the shape: `value.required` on a missing field, `value.invalid` on a field of the wrong type (`extensions[i]` that is not a string, `extensions` that is not a list, an `expectedRevision` that is not an integer from 0 to 2^64 - 1) |
+| `PUT /api/admin/domains/{name}/attachments` `UpdateAttachmentPolicy` | server_admin; domain_admin of it | `AttachmentPolicy`; 401 `auth.required`; 403 `admin.forbidden` (also for a domain the caller does not administer that does not exist); 404 `not_found` for an unknown domain, also when it is deleted while the save is made; 409 `attachments.changed`; 422 `request.invalid` with `extension.invalid` on `extensions[i]`, `value.range` on `extensions`, `value.required` on `extensions` (left out or `null` with `useDefaults` false; with `useDefaults` true, left out or `null` is accepted as no list), `value.invalid` on `saveId`, or a body that does not have the shape: `value.required` on a missing field, `value.invalid` on a field of the wrong type (`extensions[i]` that is not a string, `extensions` that is neither a list nor `null`, also with `useDefaults` true; an `expectedRevision` that is not an integer from 0 to 2^64 - 1) |
 
 `{name}` is read as the lookup reads it, lower case and without a
 trailing dot, for the permission too. The answers go in this order: 403
