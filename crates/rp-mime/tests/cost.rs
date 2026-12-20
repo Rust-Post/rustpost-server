@@ -531,6 +531,30 @@ fn zip64_records(size: usize) -> Vec<u8> {
     message(&[attachment("a.zip", &data)])
 }
 
+/// ZIP64 end records that all end at one locator, as many as fit, each
+/// giving a directory with a shift of its own.
+fn zip64_records_at_one_locator(size: usize) -> Vec<u8> {
+    let count = raw_for(size).saturating_sub(64) / 56;
+    let mut data = Vec::new();
+    for _ in 0..count {
+        data.extend_from_slice(b"PK\x06\x06");
+        data.extend_from_slice(&[0; 52]);
+    }
+    let locator = data.len();
+    for i in 0..count {
+        let at = 56 * i;
+        let size = (locator - at - 12) as u64;
+        data[at + 4..at + 12].copy_from_slice(&size.to_le_bytes());
+    }
+    data.extend_from_slice(b"PK\x06\x07");
+    data.extend_from_slice(&[0; 16]);
+    data.extend_from_slice(b"PK\x05\x06");
+    data.extend_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    data.extend_from_slice(&[0xFF; 8]);
+    data.extend_from_slice(&[0; 2]);
+    message(&[attachment("a.zip", &data)])
+}
+
 /// One stored local header and as many central headers pointing at it as
 /// fit, each with a size of its own that fits: as many readings.
 fn zip_distinct_readings(size: usize) -> Vec<u8> {
@@ -758,6 +782,10 @@ fn generators() -> Vec<(&'static str, Generator)> {
         ),
         ("ZIP extra fields of many records", zip_extra_records),
         ("ZIP64 end record signatures", zip64_records),
+        (
+            "ZIP64 end records at one locator",
+            zip64_records_at_one_locator,
+        ),
         ("ZIP readings of many sizes", zip_distinct_readings),
         ("deflate bombs", deflate_bombs),
         ("a long subject", |n| {

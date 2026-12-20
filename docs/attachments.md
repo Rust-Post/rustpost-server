@@ -112,9 +112,12 @@ as one.
    inside the directory an end record gives (every end record is read),
    or one a reader reaches walking that directory header by header from
    where the record says it starts, by its size or by its offset (readers
-   fall back to the offset when the size is wrong), the local header such
-   a central header points at (through its own
-   directory's offset, else its raw offset), or a local header a streaming
+   fall back to the offset when the size is wrong), each local header
+   such a central header points at (through the shift of each directory
+   around it, and at its raw offset when no shift finds it, or when any
+   listed entry's local header is only at its raw offset, as Info-ZIP
+   unzip then drops the shift for the whole archive; each local header
+   found is a reading of its own), or a local header a streaming
    reader reaches from the start of the bytes (or right after a split
    archive's `PK\x07\x08` or `PK00` marker there). A central header for
    an entry on another disk of a split archive lists nothing in this
@@ -421,8 +424,8 @@ any of them refuses the message under rule 4. Per message:
   offset it gives, as Info-ZIP unzip seeks there, and any record the
   sweep found whose own size says it ends at the locator, which finds a
   record with extensible data behind a prefix), the size of every ZIP64
-  end record the sweep found, and each directory looked at for a central
-  header that the directory starting nearest before it does not read.
+  end record the sweep found, and each directory around each central
+  header (each one's shift is a reading of it).
 
 Work is charged as it is done, by the loop that does it, and also when it
 fails: a decoder that runs out of input stops there and its input and

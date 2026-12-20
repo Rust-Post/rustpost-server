@@ -3148,6 +3148,31 @@ fn each_held_count_is_made() {
         let _ = read_zip(&records, &mut fresh());
     });
     assert!(peak >= 1000 * (16 + zip::BY_END_BYTES), "{peak}");
+    // The directories end records give, each with a shift of its own:
+    // ZIP64 end records that all end at one locator.
+    let mut records = Vec::new();
+    for _ in 0..1000 {
+        records.extend_from_slice(b"PK\x06\x06");
+        records.extend_from_slice(&[0; 52]);
+    }
+    let locator = records.len();
+    for i in 0..1000 {
+        let at = 56 * i;
+        let size = (locator - at - 12) as u64;
+        records[at + 4..at + 12].copy_from_slice(&size.to_le_bytes());
+    }
+    records.extend_from_slice(b"PK\x06\x07");
+    records.extend_from_slice(&[0; 16]);
+    records.extend_from_slice(b"PK\x05\x06");
+    records.extend_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    records.extend_from_slice(&[0xFF; 8]);
+    records.extend_from_slice(&[0; 2]);
+    let peak = peak_of(&mut || {
+        let _ = read_zip(&records, &mut fresh());
+    });
+    // The records' counts, while the directories they give are read.
+    let all = 1000 * (16 + zip::BY_END_BYTES + zip::DIRECTORY_BYTES);
+    assert!(peak >= all, "{peak} {all}");
     // A 7z's folder CRC flags.
     let folders = 10_000;
     let mut h = vec![0x01, 0x04, 0x07, 0x0B, 0xE0];
@@ -3584,9 +3609,11 @@ fn a_directory_is_walked_once_however_many_records_give_it() {
     read_zip(&archive, &mut one).unwrap();
     read_zip(&many, &mut all).unwrap();
     // Each more record costs its own bytes and a probe or two, not a walk
-    // of the hundred headers again.
+    // of the hundred headers again; but its directory, of a shift of its
+    // own, is around the headers it reaches, and is looked at for each of
+    // them (4 bytes each): each is a reading of them.
     let more = all.searched - one.searched - (many.len() - archive.len());
-    assert!(more <= 200 * 64, "{more}");
+    assert!(more <= 200 * (64 + 4 * 100), "{more}");
 }
 
 #[test]
@@ -5319,11 +5346,11 @@ fn each_charge_is_made() {
     read_zip(&broken, &mut c).unwrap();
     // Each entry counted also charges its fixed fields; the record is
     // probed right before the locator and at the offset it gives (4 bytes
-    // each), and the directory the record gives is also walked, one
-    // central header (4 bytes probed).
+    // each), the directory the record gives is also walked, one central
+    // header (4 bytes probed), and looked at for it (4 bytes).
     assert_eq!(
         a.searched - a.entries * ENTRY_BYTES,
-        c.searched - c.entries * ENTRY_BYTES + 4 + 4 + 4,
+        c.searched - c.entries * ENTRY_BYTES + 4 + 4 + 4 + 4,
         "{a:?} {c:?}"
     );
 }
@@ -6513,5 +6540,120 @@ fn encoded_words_in_fields_only_the_sweep_reads() {
     assert_eq!(
         kind_name(scan(&raw, &p)).map(|r| r.0),
         Some(RefusalKind::Type)
+    );
+}
+
+#[test]
+fn a_nearer_directory_of_another_disk_hides_no_reading() {
+    // As in rv_nearest_directory_decoy_hides_the_real_local, with the
+    // nested end record on disk 1: it lists nothing of disk 0, and its
+    // shift is still a reading; the big directory's is another.
+    let clean = zip(&[file("c.txt", b"x")]);
+    let local_a = local_with("a.txt", 0, 0, b"hello");
+    let local_inner = local_with("inner.zip", 0, 0, &vec![b'N'; clean.len()]);
+    let k = local_a.len();
+    let mut front = vec![0x11u8; 400];
+    let decoy = local_with("inner.zip", 0, 0, &clean);
+    front[k..k + decoy.len()].copy_from_slice(&decoy);
+    let d = 400 + k + local_inner.len();
+    let central_a = central_for("a.txt", 5, 0);
+    let central_inner = central_for("inner.zip", clean.len() as u32, k as u32);
+    let small_start = d + central_a.len();
+    let mut small = end_record(1, central_inner.len() as u32, small_start as u32);
+    small[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let size = central_a.len() + central_inner.len() + small.len();
+    let archive = [
+        front,
+        local_a,
+        local_inner,
+        central_a,
+        central_inner,
+        small,
+        end_record(2, size as u32, (d - 400) as u32),
+    ]
+    .concat();
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
+#[test]
+fn rv_nearest_directory_decoy_hides_the_real_local() {
+    // Big directory (last end record, what common readers read): shift 400,
+    // reads inner.zip at 400+k (not a ZIP). A nested one-header directory
+    // starting nearer, shift 0, reads it at k: a clean decoy.
+    let clean = zip(&[file("c.txt", b"x")]);
+    let local_a = local_with("a.txt", 0, 0, b"hello");
+    let local_inner = local_with("inner.zip", 0, 0, &vec![b'N'; clean.len()]);
+    let k = local_a.len();
+    let mut front = vec![0x11u8; 400];
+    let decoy = local_with("inner.zip", 0, 0, &clean);
+    front[k..k + decoy.len()].copy_from_slice(&decoy);
+    let d = 400 + k + local_inner.len();
+    let central_a = central_for("a.txt", 5, 0);
+    let central_inner = central_for("inner.zip", clean.len() as u32, k as u32);
+    let small_start = d + central_a.len();
+    let small = end_record(1, central_inner.len() as u32, small_start as u32);
+    let size = central_a.len() + central_inner.len() + small.len();
+    let archive = [
+        front,
+        local_a,
+        local_inner,
+        central_a,
+        central_inner.clone(),
+        small,
+        end_record(2, size as u32, (d - 400) as u32),
+    ]
+    .concat();
+    // Sanity: without the nested directory, the real one is read.
+    let mut plain = archive.clone();
+    let s = small_start + central_inner.len();
+    plain[s..s + 4].copy_from_slice(b"XXXX");
+    assert_eq!(
+        scan_one("a.zip", &plain, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)"),
+        "control"
+    );
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
+    );
+}
+
+#[test]
+fn rv_shift_decoy_hides_the_raw_offset_local() {
+    // One directory, shift S. a.txt's local is only at its raw offset 0
+    // (none at S), so Info-ZIP unzip drops the shift for the whole archive
+    // and reads inner.zip at its raw offset (not a ZIP). At offset+S sits
+    // a clean decoy.
+    let clean = zip(&[file("c.txt", b"x")]);
+    let local_a = local_with("a.txt", 0, 0, b"hello");
+    let gap = vec![0x11u8; 40];
+    let k2 = local_a.len() + gap.len();
+    let local_inner = local_with("inner.zip", 0, 0, &vec![b'N'; clean.len()]);
+    let s = local_inner.len() + 50;
+    let pad = vec![0x11u8; 50];
+    let decoy = local_with("inner.zip", 0, 0, &clean);
+    assert_eq!(k2 + s, k2 + local_inner.len() + pad.len());
+    let d = k2 + s + decoy.len();
+    let central_a = central_for("a.txt", 5, 0);
+    let central_inner = central_for("inner.zip", clean.len() as u32, k2 as u32);
+    let size = central_a.len() + central_inner.len();
+    let archive = [
+        local_a,
+        gap,
+        local_inner,
+        pad,
+        decoy,
+        central_a,
+        central_inner,
+        end_record(2, size as u32, (d - s) as u32),
+    ]
+    .concat();
+    assert_ne!(&archive[s..s + 4], b"PK\x03\x04");
+    assert_eq!(
+        scan_one("a.zip", &archive, &Policy::builtin()),
+        unchecked("a.zip (contains inner.zip)")
     );
 }
