@@ -57,12 +57,19 @@
 //!     knows, with a registrable domain: a public suffix (`com`,
 //!     `github.io`), an unknown top-level domain (`index.html`), an IP
 //!     address or a single label is never an entry, so no list can catch
-//!     a whole top-level domain.
+//!     a whole top-level domain. A name spelled with anything but
+//!     letters, digits, `-` and `.` (`victim.com?x`) is not an entry.
 //! 12. A line is one host name, a hosts-file line (`0.0.0.0 host...`,
 //!     every name after the address) or an `http(s)://` URL; `#` and `!`
 //!     start a comment line, and `#` anywhere ends a line. A download where
 //!     fewer than half of the other lines are entries, or with no entry,
 //!     is not a list (an error page, a captive portal) and fails.
+//!
+//! Rules of [`HttpFetch`]:
+//!
+//! 13. A download follows a redirect only on the same scheme, host and
+//!     port, and at most five of them.
+//! 14. An error names no URL: a feed's address may carry an access token.
 
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, SpamAnalyzer};
@@ -132,6 +139,12 @@ impl FeedList {
 /// A host name as a list entry (rule 11): ASCII, lower case, under a
 /// known suffix, with a registrable domain.
 fn entry(text: &str) -> Option<String> {
+    // Only what a host name is spelled with: a URL parser would read
+    // `victim.com?x`, `victim.com\\x` or `vict%69m.com` as `victim.com`.
+    let spelled = |b: u8| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
+    if !text.bytes().all(spelled) {
+        return None;
+    }
     let host = normalize_domain(text)?;
     if !known_suffix(&host) {
         return None;
@@ -762,12 +775,19 @@ impl HttpFetch {
             ))
             .connect_timeout(Duration::from_secs(15))
             .timeout(DOWNLOAD_TIMEOUT)
-            // An https:// feed never continues over plain HTTP.
+            // An https:// feed never continues over plain HTTP, nor on
+            // another host: enabling a feed trusts its address, not where
+            // its publisher points the server next.
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                let origin =
+                    |u: &url::Url| (u.host_str().map(str::to_owned), u.port_or_known_default());
+                let first = attempt.previous().first().map(origin);
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
                 } else if attempt.url().scheme() != scheme {
                     attempt.error(format!("redirect away from {scheme}"))
+                } else if first.is_some_and(|f| f != origin(attempt.url())) {
+                    attempt.error("redirect to another host")
                 } else {
                     attempt.follow()
                 }
@@ -790,7 +810,11 @@ impl HttpFetch {
         if let Some(date) = &request.last_modified {
             builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, date);
         }
-        let mut response = builder.send().await.map_err(|e| describe(&e))?;
+        // Without the URL: a feed's query may hold an access token.
+        let mut response = builder
+            .send()
+            .await
+            .map_err(|e| describe(&e.without_url()))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(Fetched::NotModified);
@@ -814,7 +838,11 @@ impl HttpFetch {
             return Err(format!("larger than {MAX_BYTES} bytes"));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| describe(&e))? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| describe(&e.without_url()))?
+        {
             if body.len() + chunk.len() > MAX_BYTES {
                 return Err(format!("larger than {MAX_BYTES} bytes"));
             }

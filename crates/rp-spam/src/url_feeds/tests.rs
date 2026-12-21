@@ -1354,3 +1354,81 @@ fn a_shrunk_list_needs_the_same_list_again() {
     ));
     assert!(matches!(answer(&mut book, &stub), Completed::Failed { .. }));
 }
+
+// --- CodeRabbit, PR #56 ---------------------------------------------------
+
+#[test]
+fn a_plain_entry_with_url_delimiters_is_not_a_host() {
+    // A URL parser would read each of these as victim.com (rule 11).
+    for line in [
+        "victim.com?garbage",
+        "victim.com\\garbage",
+        "vict%69m.com",
+        "0.0.0.0 victim.com?x",
+    ] {
+        assert_eq!(parse_line(line), Err(()), "{line}");
+    }
+    // Names spelled in other scripts are still entries.
+    assert_eq!(
+        parse_line("bücher.de"),
+        Ok(vec!["xn--bcher-kva.de".to_owned()])
+    );
+    assert_eq!(parse_line("Evil.Com."), Ok(vec!["evil.com".to_owned()]));
+}
+
+#[tokio::test]
+async fn a_failed_download_names_no_url() {
+    // A port nothing listens on: the connection fails (rule 14).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let url = format!("http://{address}/list.txt?token=s3cret");
+    let error = HttpFetch::plain()
+        .unwrap()
+        .fetch(get(&url, None, None))
+        .await
+        .expect_err("nothing listens");
+    assert!(
+        !error.contains("s3cret") && !error.contains("list.txt"),
+        "{error}"
+    );
+    assert!(!error.is_empty());
+}
+
+#[tokio::test]
+async fn the_fetch_follows_redirects_on_its_own_host_only() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = canned_on(
+        listener,
+        vec![
+            // The same host: followed.
+            response(
+                "302 Found",
+                &[&format!("location: http://127.0.0.1:{port}/moved")],
+                b"",
+            ),
+            response("200 OK", &[], b"evil.com\n"),
+            // The same machine by another name: refused (rule 13).
+            response(
+                "302 Found",
+                &[&format!(
+                    "location: http://localhost:{port}/list?token=s3cret"
+                )],
+                b"",
+            ),
+        ],
+    );
+    let fetch = HttpFetch::plain().unwrap();
+    let first = fetch.fetch(get(&server.url, None, None)).await;
+    assert!(matches!(first, Ok(Fetched::Modified { .. })), "{first:?}");
+    let second = fetch.fetch(get(&server.url, None, None)).await;
+    let error = second.expect_err("another host");
+    assert!(error.contains("redirect to another host"), "{error}");
+    assert!(!error.contains("s3cret"), "{error}");
+    assert_eq!(
+        server.heads.lock().unwrap().len(),
+        3,
+        "localhost was never asked"
+    );
+}

@@ -290,6 +290,9 @@ on by default). Each entry of `urls.feeds` has a `name`, an `https://`
   CERT Polska's 130,000 names. Lists are not kept across restarts: after
   a start, links are not matched until the first download ends, a few
   seconds. Nodes may briefly hold different versions of a list.
+  A download follows at most five redirects, all on the feed's own
+  scheme, host and port. Logged errors never carry the feed's URL, which
+  may hold an access token; the log names the feed.
 - A failed download (an error status, a timeout, too large, or a file
   that is not a list: no entry, or fewer than half of the lines are
   entries) keeps the last good list. The next try is one minute later,
@@ -299,7 +302,8 @@ on by default). Each entry of `urls.feeds` has a `name`, an `https://`
   never too old to use.
 - A line is a host name, a hosts-file line (`0.0.0.0 host...`, every
   name) or an `http(s)://` URL; `#` and `!` start comment lines, and `#`
-  anywhere ends a line. Only host names under a
+  anywhere ends a line. A name spelled with anything but letters
+  (any script), digits, `-` and `.` is not an entry. Only host names under a
   suffix the Public Suffix List knows are entries: never a public suffix,
   an unknown top-level domain, an IP address or a single label.
 - A link matches an entry equal to its host or to a parent domain of it.
