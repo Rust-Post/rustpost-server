@@ -294,19 +294,26 @@ on by default). Each entry of `urls.feeds` has a `name`, an `https://`
   that is not a list: no entry, or fewer than half of the lines are
   entries) keeps the last good list. The next try is one minute later,
   doubling, at most `refreshMinutes`. A list less than half the size of
-  the one held is refused once, as a failure; the next list is taken
-  whatever its size. A list held is never too old to use.
-- A line is a host name, a hosts-file line (`0.0.0.0 host`) or an
-  `http(s)://` URL; `#` and `!` start comments. Only host names under a
+  the one held is refused, as a failure, until a second download brings
+  the same list; it is then taken and logged as a warning. A list held is
+  never too old to use.
+- A line is a host name, a hosts-file line (`0.0.0.0 host...`, every
+  name) or an `http(s)://` URL; `#` and `!` start comment lines, and `#`
+  anywhere ends a line. Only host names under a
   suffix the Public Suffix List knows are entries: never a public suffix,
   an unknown top-level domain, an IP address or a single label.
 - A link matches an entry equal to its host or to a parent domain of it.
-  Links to IP addresses, allowlisted, protected and brand domains and the
-  server's own domains never match. A feed disabled in the settings stops
-  matching at once.
+  Links to IP addresses, allowlisted domains and the server's own domains
+  never match. An entry that is itself a protected or brand registrable
+  domain (`google.com`) never matches; a host under one
+  (`evil-tenant.sharepoint.com`) does. A feed disabled in the settings
+  stops matching at once.
+- Like every content analyzer, it sees the first `limits.maxUrls` links
+  only.
 - Sieve's `spamtest` sees a Junk with reason `url-feed` as definite (10),
-  like a DMARC failure. In `rspamd` mode the native analyzers do not
-  decide, so feeds junk nothing there.
+  like a DMARC failure. When Rspamd decides the content score (`rspamd`
+  mode, `shadow` with Rspamd primary, or `hybrid` falling back to it),
+  feeds junk nothing.
 - The status of a download is only in the log (`URL feed downloaded`,
   `URL feed download failed; keeping the last list`).
 - The scheduling rules (one request per feed, deadlines, stale answers)

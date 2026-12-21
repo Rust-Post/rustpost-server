@@ -20,9 +20,10 @@
 //! 2. A download that fails, times out, is too large or does not parse
 //!    never removes or changes a list: the last good one stays. A list
 //!    less than half the size of the one held is refused once (a truncated
-//!    or substituted file): the feed fails, and the first list it gets
-//!    after that refusal is taken whatever its size. A success forgets the
-//!    refusal.
+//!    or substituted file): the feed fails. It is taken only when the
+//!    next list the feed gets is the same list, a confirmation; another
+//!    small list is refused in its place. A list that did not shrink by
+//!    half, or a "not modified", forgets the refused one.
 //! 3. An answer to a request that is no longer its feed's current request
 //!    (the feed was removed, disabled, its URL changed, or the request
 //!    passed its deadline) changes nothing.
@@ -42,9 +43,11 @@
 //! 8. A link counts only against feeds that are enabled in the settings
 //!    the message is analyzed with, whatever the book last published.
 //! 9. A link matches an entry equal to its host or to a parent domain of
-//!    its host. Links to IP addresses, to domains on `urls.allowlist`, to
-//!    protected and brand domains and to the server's own domains never
-//!    match (the same domains `url-lists` never asks about).
+//!    its host. Links to IP addresses, to domains on `urls.allowlist` and
+//!    to the server's own domains never match. An entry that is itself a
+//!    protected or brand registrable domain (`google.com`) never matches;
+//!    a host under one (`evil-tenant.sharepoint.com`) does: phishing is
+//!    often hosted there.
 //! 10. Evidence is host names and feed names only (docs/spam-engine.md
 //!     rule 13).
 //!
@@ -55,8 +58,9 @@
 //!     `github.io`), an unknown top-level domain (`index.html`), an IP
 //!     address or a single label is never an entry, so no list can catch
 //!     a whole top-level domain.
-//! 12. A line is one host name, a hosts-file line (`0.0.0.0 host`) or an
-//!     `http(s)://` URL; `#` and `!` start comments. A download where
+//! 12. A line is one host name, a hosts-file line (`0.0.0.0 host...`,
+//!     every name after the address) or an `http(s)://` URL; `#` and `!`
+//!     start a comment line, and `#` anywhere ends a line. A download where
 //!     fewer than half of the other lines are entries, or with no entry,
 //!     is not a list (an error page, a captive portal) and fails.
 
@@ -136,27 +140,28 @@ fn entry(text: &str) -> Option<String> {
     Some(host)
 }
 
-/// One line of a list: `Ok(None)` for a comment or a blank line,
-/// `Err(())` for a line that is not an entry (rule 12).
-fn parse_line(line: &str) -> Result<Option<String>, ()> {
-    let line = line.trim();
+/// One line of a list: no entry for a comment or a blank line, `Err(())`
+/// for a line that is not entries (rule 12).
+fn parse_line(line: &str) -> Result<Vec<String>, ()> {
+    let line = line.trim_start_matches('\u{feff}').trim();
     if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let line = line.split(" #").next().unwrap_or(line).trim();
+    // `#` ends the line: a host name never holds one, and in a URL it
+    // starts the fragment, after the host.
+    let line = line.split('#').next().unwrap_or(line).trim();
     let lower = line.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let url = url::Url::parse(line).map_err(|_| ())?;
-        return url.host_str().and_then(entry).map(Some).ok_or(());
+        return url.host_str().and_then(entry).map(|h| vec![h]).ok_or(());
     }
-    let mut tokens = line.split_whitespace();
-    let (first, second, rest) = (tokens.next(), tokens.next(), tokens.next());
-    let host = match (first, second, rest) {
-        (Some(host), None, None) => host,
-        (Some(ip), Some(host), None) if ip.parse::<IpAddr>().is_ok() => host,
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let names = match tokens.as_slice() {
+        [_] => &tokens[..],
+        [ip, names @ ..] if ip.parse::<IpAddr>().is_ok() => names,
         _ => return Err(()),
     };
-    entry(host).map(Some).ok_or(())
+    names.iter().map(|n| entry(n).ok_or(())).collect()
 }
 
 /// A download as a list (rules 11 and 12).
@@ -172,10 +177,12 @@ fn parse_at_most(body: &[u8], max_entries: usize) -> Result<FeedList, String> {
             .map_err(|_| ())
             .and_then(parse_line);
         match parsed {
-            Ok(None) => {}
-            Ok(Some(host)) => {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => {
                 good += 1;
-                hosts.insert(host.into_boxed_str());
+                for host in names {
+                    hosts.insert(host.into_boxed_str());
+                }
                 if hosts.len() > max_entries {
                     return Err(format!("more than {max_entries} entries"));
                 }
@@ -225,6 +232,8 @@ pub enum Completed {
     Loaded {
         name: String,
         entries: usize,
+        /// The size of the list it replaced, when it shrank by half.
+        shrank_from: Option<usize>,
     },
     Unchanged {
         name: String,
@@ -260,9 +269,9 @@ struct Feed {
     failures: u32,
     next_at: Instant,
     in_flight: Option<InFlight>,
-    /// A list that shrank by half was refused since the last success
-    /// (rule 2).
-    shrink_refused: bool,
+    /// The last list refused for shrinking by half, waiting for a
+    /// download that confirms it (rule 2).
+    refused: Option<Arc<FeedList>>,
 }
 
 impl Feed {
@@ -331,7 +340,7 @@ impl FeedBook {
                             failures: 0,
                             next_at: now,
                             in_flight: None,
-                            shrink_refused: false,
+                            refused: None,
                         },
                     );
                 }
@@ -401,23 +410,23 @@ impl FeedBook {
                 last_modified,
             }) => {
                 let entries = list.len();
-                // Rule 2: a list that shrank by half, once.
-                if let Some(held) = &feed.held
-                    && entries * 2 < held.list.len()
-                    && !feed.shrink_refused
+                // Rule 2: a list that shrank by half needs a confirmation.
+                let before = feed.held.as_ref().map(|h| h.list.len());
+                let shrank = before.filter(|before| entries * 2 < *before);
+                if let Some(before) = shrank
+                    && feed.refused.as_deref() != Some(&*list)
                 {
-                    let before = held.list.len();
-                    feed.shrink_refused = true;
+                    feed.refused = Some(list);
                     feed.fail(now);
                     return Completed::Failed {
                         name,
                         error: format!(
                             "the list shrank from {before} to {entries} entries; keeping the \
-                             last list until the next download"
+                             last list until a download confirms the new one"
                         ),
                     };
                 }
-                feed.shrink_refused = false;
+                feed.refused = None;
                 feed.held = Some(Held {
                     list,
                     etag,
@@ -426,11 +435,15 @@ impl FeedBook {
                 feed.failures = 0;
                 feed.last_success = Some(now);
                 feed.next_at = now + feed.refresh();
-                Completed::Loaded { name, entries }
+                Completed::Loaded {
+                    name,
+                    entries,
+                    shrank_from: shrank,
+                }
             }
             // A request carries validators only while the feed holds a list.
             Ok(Fetched::NotModified) if sent.conditional => {
-                feed.shrink_refused = false;
+                feed.refused = None;
                 feed.failures = 0;
                 feed.last_success = Some(now);
                 feed.next_at = now + feed.refresh();
@@ -535,14 +548,20 @@ impl UrlFeeds {
         }
         // Rule 9.
         let settings = &input.settings;
+        let registrable = |d: &String| normalize_domain(d).and_then(|d| registrable_domain(&d));
         let skip: HashSet<String> = settings
             .urls
             .allowlist
             .iter()
-            .chain(&settings.phishing.protected_domains)
-            .chain(settings.phishing.brands.iter().flat_map(|b| &b.domains))
             .chain(input.local_domains.iter())
-            .filter_map(|d| normalize_domain(d).and_then(|d| registrable_domain(&d)))
+            .filter_map(registrable)
+            .collect();
+        let never: HashSet<String> = settings
+            .phishing
+            .protected_domains
+            .iter()
+            .chain(settings.phishing.brands.iter().flat_map(|b| &b.domains))
+            .filter_map(registrable)
             .collect();
         let mut seen = HashSet::new();
         let (mut junk, mut score) = (Vec::new(), Vec::new());
@@ -554,7 +573,10 @@ impl UrlFeeds {
                 continue;
             }
             for (feed, list) in &feeds {
-                if list.find(&link.host).is_some() {
+                if list
+                    .find(&link.host)
+                    .is_some_and(|entry| !never.contains(entry))
+                {
                     // Rule 10.
                     let shown = format!("{} ({})", link.host, feed.name.trim());
                     match feed.action {
@@ -611,6 +633,13 @@ pub const TICK: Duration = Duration::from_secs(15);
 /// The shortest wait between two turns of the driver.
 pub const MIN_WAIT: Duration = Duration::from_millis(250);
 
+/// How long the driver sleeps when the book next wakes at `wake`: until
+/// then, at most [`TICK`], and never a busy loop, whatever the book says.
+fn turn_wait(wake: Option<Instant>, now: Instant) -> Duration {
+    wake.map_or(TICK, |at| at.saturating_duration_since(now).min(TICK))
+        .max(MIN_WAIT)
+}
+
 /// Runs `book` forever: reads the settings, sends what is due, takes the
 /// answers, cancels what the book no longer waits for, and publishes the
 /// lists to `shelf` after every change. The book outlives a restart of
@@ -661,10 +690,7 @@ pub async fn run(
             keep
         });
         shelf.set(lock(&book));
-        // Never a busy loop, whatever the book says is due.
-        let wait = wake
-            .map_or(TICK, |at| at.saturating_duration_since(now).min(TICK))
-            .max(MIN_WAIT);
+        let wait = turn_wait(wake, now);
         tokio::select! {
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Ok((id, outcome)) = joined {
@@ -674,8 +700,11 @@ pub async fn run(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .complete(id, outcome, clock());
                     match completed {
-                        Completed::Loaded { name, entries } => {
+                        Completed::Loaded { name, entries, shrank_from: None } => {
                             tracing::info!(feed = %name, entries, "URL feed downloaded");
+                        }
+                        Completed::Loaded { name, entries, shrank_from: Some(before) } => {
+                            tracing::warn!(feed = %name, entries, before, "URL feed shrank by more than half, confirmed by a second download");
                         }
                         Completed::Unchanged { name } => {
                             tracing::debug!(feed = %name, "URL feed unchanged");

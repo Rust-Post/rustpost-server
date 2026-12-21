@@ -188,8 +188,9 @@ fn own_allowlisted_protected_and_address_links_never_match() {
         &[
             "mail.rustpost.com",
             "partner.com",
-            "login.mybank.com",
-            "www.paypal.com",
+            "mybank.com",
+            "paypal.com",
+            "evil-tenant.sharepoint.com",
             "evil.com",
         ],
     )]);
@@ -199,15 +200,23 @@ fn own_allowlisted_protected_and_address_links_never_match() {
     let mut input = input_with(
         &message(
             "https://mail.rustpost.com/ https://www.partner.com/ https://login.mybank.com/ \
-             https://www.paypal.com/ http://203.0.113.5/ https://evil.com/ https://evil.com/again",
+             https://www.paypal.com/ http://203.0.113.5/ https://evil.com/ https://evil.com/again \
+             https://evil-tenant.sharepoint.com/sites/x https://sharepoint.com/",
         ),
         None,
         settings,
     );
     input.local_domains = Arc::new(vec!["rustpost.com".into()]);
     let output = UrlFeeds::new(shelf).check(&input).unwrap();
-    // One line per host, however many links go there.
-    assert_eq!(output.hits[0].evidence, ["evil.com (CERT Polska)"]);
+    // A protected or brand domain named itself never matches; a host a
+    // phisher rents under a brand's domain does. One line per host.
+    assert_eq!(
+        output.hits[0].evidence,
+        [
+            "evil.com (CERT Polska)",
+            "evil-tenant.sharepoint.com (CERT Polska)"
+        ]
+    );
 }
 
 #[test]
@@ -564,18 +573,16 @@ const URLS: [&str; 3] = [
     "https://c.example/list",
 ];
 
-/// What feed `u` serves at version `v`: distinct per feed and version.
-/// Every fourth version is a third of the size (rule 2's shrink).
+/// What feed `u` serves at version `v`: distinct per feed and version,
+/// of 1, 2 or 4 entries, so lists shrink by more than half and by exactly
+/// half (rule 2).
 fn content(u: usize, v: u32) -> FeedList {
-    if v.is_multiple_of(4) {
-        FeedList::from_hosts([format!("v{v}.feed{u}.com")])
-    } else {
-        FeedList::from_hosts([
-            format!("v{v}.feed{u}.com"),
-            format!("all.feed{u}.com"),
-            format!("more.feed{u}.com"),
-        ])
-    }
+    let size = match v % 4 {
+        0 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    FeedList::from_hosts((0..size).map(|i| format!("e{i}.v{v}.feed{u}.com")))
 }
 
 fn etag(u: usize, v: u32) -> String {
@@ -618,7 +625,9 @@ struct Reference {
     next_at: Instant,
     failures: u32,
     last_success: Option<Instant>,
-    shrink_refused: bool,
+    /// The version refused for shrinking by half, waiting for a second
+    /// download of it.
+    refused: Option<u32>,
 }
 
 impl Reference {
@@ -709,7 +718,7 @@ fn book_run(seed: u64, steps: usize) -> Seen {
     for step in 0..steps {
         match rng.below(13) {
             // Time passes, around the deadlines and the refreshes.
-            0..=2 => {
+            0..=2 | 11 => {
                 let secs = [1, 30, 59, 61, 89, 91, 300, 960, 1800, 3700][rng.below(10) as usize];
                 now += Duration::from_secs(secs);
                 trace.step(format!("{step}: +{secs}s"));
@@ -758,7 +767,7 @@ fn book_run(seed: u64, steps: usize) -> Seen {
                                 next_at: now,
                                 failures: 0,
                                 last_success: None,
-                                shrink_refused: false,
+                                refused: None,
                             });
                         }
                     },
@@ -864,8 +873,8 @@ fn book_run(seed: u64, steps: usize) -> Seen {
                         let shrank = r.held.is_some_and(|(held, _)| {
                             content(u, v).len() * 2 < content(u, held).len()
                         });
-                        if shrank && !r.shrink_refused {
-                            r.shrink_refused = true;
+                        if shrank && r.refused != Some(v) {
+                            r.refused = Some(v);
                             r.fail(now);
                             seen.shrinks_refused += 1;
                             assert!(matches!(completed, Completed::Failed { .. }), "rule 2");
@@ -873,7 +882,7 @@ fn book_run(seed: u64, steps: usize) -> Seen {
                             if shrank {
                                 seen.shrinks_taken += 1;
                             }
-                            r.shrink_refused = false;
+                            r.refused = None;
                             r.held = Some((v, has));
                             r.failures = 0;
                             r.last_success = Some(now);
@@ -883,7 +892,7 @@ fn book_run(seed: u64, steps: usize) -> Seen {
                         }
                     }
                     Planned::NotModified if sent.conditional => {
-                        r.shrink_refused = false;
+                        r.refused = None;
                         r.failures = 0;
                         r.last_success = Some(now);
                         r.next_at = now + r.refresh();
@@ -922,12 +931,19 @@ fn book_run(seed: u64, steps: usize) -> Seen {
                     trace.step(format!("{step}: feed{u} down {}", down[u]));
                 }
             }
-            // The server's list changes.
-            _ => {
+            // The server rolls its list back to the one before.
+            _ if rng.chance(12) => {
+                let u = rng.below(3) as usize;
+                version[u] = version[u].saturating_sub(1).max(1);
+                trace.step(format!("{step}: feed{u} back to v{}", version[u]));
+            }
+            // The server's list changes, now and then.
+            _ if rng.chance(3) => {
                 let u = rng.below(3) as usize;
                 version[u] += 1;
                 trace.step(format!("{step}: feed{u} now v{}", version[u]));
             }
+            _ => {}
         }
 
         // After every step: the lists are exactly what the rules say.
@@ -952,6 +968,12 @@ fn book_run(seed: u64, steps: usize) -> Seen {
             .filter_map(|r| r.open.as_ref().map(|s| s.id))
             .collect();
         assert_eq!(book.in_flight(), open, "rule 4: requests in flight");
+        let wake = reference
+            .iter()
+            .flatten()
+            .map(|r| r.open.as_ref().map_or(r.next_at, |s| s.at + DEADLINE))
+            .min();
+        assert_eq!(book.next_wake(), wake, "the driver wakes for what is next");
     }
     seen
 }
@@ -1061,8 +1083,12 @@ struct Canned {
 }
 
 async fn canned(responses: Vec<Vec<u8>>) -> Canned {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    canned_on(listener, responses)
+}
+
+fn canned_on(listener: tokio::net::TcpListener, responses: Vec<Vec<u8>>) -> Canned {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let url = format!("http://{}", listener.local_addr().unwrap());
     let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = heads.clone();
@@ -1201,4 +1227,130 @@ fn feed_urls_are_compared_as_the_fetch_reads_them() {
     ));
     let fields: Vec<String> = settings.validate().into_iter().map(|e| e.field).collect();
     assert_eq!(fields, ["urls.feeds[1].url"]);
+}
+
+// --- round two of review ------------------------------------------------
+
+#[test]
+fn hosts_file_lines_give_every_name_and_end_at_a_comment() {
+    let list = parse(b"0.0.0.0 a.evil.com b.evil.com\nc.evil.com\t# added\n\xef\xbb\xbfd.evil.com\nhttps://e.evil.com/#top\n")
+        .unwrap();
+    assert_eq!(
+        hosts(&list),
+        [
+            "a.evil.com",
+            "b.evil.com",
+            "c.evil.com",
+            "d.evil.com",
+            "e.evil.com"
+        ]
+    );
+    // One bad name makes the whole line bad.
+    assert!(parse(b"0.0.0.0 a.evil.com index.html\n").is_err());
+}
+
+#[test]
+fn the_driver_never_loops_without_waiting() {
+    let now = Instant::now();
+    assert_eq!(turn_wait(None, now), TICK);
+    assert_eq!(turn_wait(Some(now - Duration::from_secs(5)), now), MIN_WAIT);
+    assert_eq!(
+        turn_wait(Some(now + Duration::from_secs(5)), now),
+        Duration::from_secs(5)
+    );
+    assert_eq!(turn_wait(Some(now + Duration::from_secs(500)), now), TICK);
+}
+
+#[tokio::test]
+async fn the_fetch_stops_after_five_redirects() {
+    // The server learns its own address before it answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let looping = response("302 Found", &[&format!("location: {url}/again")], b"");
+    let server = canned_on(listener, vec![looping; 7]);
+    let outcome = HttpFetch::plain()
+        .unwrap()
+        .fetch(get(&server.url, None, None))
+        .await;
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(|e| e.contains("too many redirects")),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_authentication_reason_wins_over_the_feed() {
+    // Both say Junk: the auth policy's reason is the one recorded.
+    let shelf = shelf(&[(CERT, &["allegrolokalnie.87lf0f5rezerwacja4vb.shop"])]);
+    let settings = Settings::default();
+    let engine = engine(shelf, settings.clone());
+    let raw = message(REPORTED);
+    let analysis = engine.analyze(request(&raw)).await;
+    let mut quarantine = auth();
+    quarantine.action = rp_antispam::Action::Junk;
+    quarantine.reason = Some(rp_antispam::Reason::DmarcQuarantine);
+    let policy = policy(5.0, 12.0, &settings, None, None);
+    let decision = crate::evaluate(&analysis, &quarantine, &[policy]).recipients[0]
+        .decision
+        .clone();
+    assert_eq!(decision.disposition, Disposition::Junk);
+    assert_eq!(decision.reason, "dmarc-quarantine");
+}
+
+#[test]
+fn a_shrunk_list_needs_the_same_list_again() {
+    let start = Instant::now();
+    let mut book = FeedBook::new();
+    book.configure(&[feed("F", CERT, FeedAction::Junk)], start);
+    let big = FeedList::from_hosts((0..100).map(|i| format!("h{i}.evil.com")));
+    let stub = FeedList::from_hosts(["hole.cert.pl"]);
+    let other = FeedList::from_hosts(["other.cert.pl"]);
+    let mut now = start;
+    let mut answer = |book: &mut FeedBook, list: &FeedList| {
+        let request = book.due(now).pop().expect("due");
+        let completed = book.complete(
+            request.id,
+            Ok(Fetched::Modified {
+                list: Arc::new(list.clone()),
+                etag: None,
+                last_modified: None,
+            }),
+            now,
+        );
+        now = book.next_wake().unwrap();
+        completed
+    };
+    assert!(matches!(
+        answer(&mut book, &big),
+        Completed::Loaded { entries: 100, .. }
+    ));
+    assert!(matches!(answer(&mut book, &stub), Completed::Failed { .. }));
+    // A different small list is no confirmation.
+    assert!(matches!(
+        answer(&mut book, &other),
+        Completed::Failed { .. }
+    ));
+    assert_eq!(book.lists()[CERT].len(), 100);
+    assert_eq!(
+        answer(&mut book, &other),
+        Completed::Loaded {
+            name: "F".into(),
+            entries: 1,
+            shrank_from: Some(100)
+        }
+    );
+    // A list that grows in between forgets a refused one: the same small
+    // list later needs its own confirmation.
+    assert!(matches!(
+        answer(&mut book, &big),
+        Completed::Loaded { entries: 100, .. }
+    ));
+    assert!(matches!(answer(&mut book, &stub), Completed::Failed { .. }));
+    assert!(matches!(
+        answer(&mut book, &big),
+        Completed::Loaded { entries: 100, .. }
+    ));
+    assert!(matches!(answer(&mut book, &stub), Completed::Failed { .. }));
 }
