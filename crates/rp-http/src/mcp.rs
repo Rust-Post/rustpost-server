@@ -43,6 +43,12 @@ fn with_challenge(mut response: Response, challenge: &str) -> Response {
 
 /// 401: where to learn how to get a token, and whether the one sent was
 /// refused.
+///
+/// The challenge names every scope of the catalogue. An MCP client asks for
+/// the scopes of this challenge before `scopes_supported`, and `tools/list`
+/// shows only the tools its token allows, so a scope left out here is one
+/// the client never learns to ask for. The consent page lets the user untick
+/// any of them, and leaves `mail:send` unticked until the user ticks it.
 fn unauthorized(mcp: &McpState, token_sent: bool) -> Response {
     let error = if token_sent {
         "error=\"invalid_token\", "
@@ -52,7 +58,7 @@ fn unauthorized(mcp: &McpState, token_sent: bool) -> Response {
     let challenge = format!(
         "Bearer {error}resource_metadata=\"{}\", scope=\"{}\"",
         mcp.resource_metadata(),
-        mcp.server.default_scope
+        mcp.server.scopes.join(" ")
     );
     with_challenge(StatusCode::UNAUTHORIZED.into_response(), &challenge)
 }

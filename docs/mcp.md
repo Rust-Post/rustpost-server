@@ -688,7 +688,7 @@ session cookie is ignored: only a bearer token authenticates.
 
 | Case | Answer |
 |---|---|
-| No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read"` (with `error="invalid_token"` first when an `Authorization` header was sent) |
+| No `Authorization: Bearer`, or the token is unknown, expired, not an access token, or not for this resource | 401, `WWW-Authenticate: Bearer resource_metadata="<public_url>/.well-known/oauth-protected-resource/mcp", scope="mail:read mail:write mail:send folders:write"` (with `error="invalid_token"` first when an `Authorization` header was sent). The scope is the whole catalogue of 5.3: a client asks for what this challenge names before `scopes_supported`, and `tools/list` hides the tools its token lacks, so a scope left out here is never asked for. The user chooses on the consent page, where `mail:send` starts unticked |
 | The token lacks the scope a tool needs | 403, `WWW-Authenticate: Bearer error="insufficient_scope", scope="<all needed>", resource_metadata="..."` |
 | `GET`, `DELETE`, any other method | 405 with `Allow: POST` |
 | More than 120 requests a minute with one grant | 429 with `Retry-After` |

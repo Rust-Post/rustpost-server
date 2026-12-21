@@ -20,6 +20,9 @@ const ISSUER: &str = "https://mail.example.org";
 const RESOURCE: &str = "https://mail.example.org/mcp";
 const REDIRECT: &str = "https://app.example/callback";
 const START: i64 = 1_800_000_000;
+/// The scope catalogue of docs/mcp.md 5.3, which the 401 of the resource
+/// names in full. Written out, so a scope dropped from the catalogue shows.
+const EVERY_SCOPE: &str = "mail:read mail:write mail:send folders:write";
 const INDEX: &str = "<!doctype html><title>webmail</title>";
 
 fn password() -> &'static str {
@@ -549,7 +552,7 @@ async fn metadata_is_built_from_the_public_url_and_never_from_host() {
     assert_eq!(
         challenge.header("www-authenticate"),
         "Bearer resource_metadata=\"https://mail.example.org/.well-known/oauth-protected-resource/mcp\", \
-         scope=\"mail:read\""
+         scope=\"mail:read mail:write mail:send folders:write\""
     );
 }
 
@@ -3096,7 +3099,7 @@ async fn the_transport_authenticates_limits_and_hands_over() {
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         none.header("www-authenticate"),
-        format!("Bearer {metadata}, scope=\"mail:read\"")
+        format!("Bearer {metadata}, scope=\"{EVERY_SCOPE}\"")
     );
     assert_eq!(none.header("access-control-allow-origin"), "*");
     assert_eq!(
@@ -3115,7 +3118,7 @@ async fn the_transport_authenticates_limits_and_hands_over() {
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{bad}");
         assert_eq!(
             reply.header("www-authenticate"),
-            format!("Bearer error=\"invalid_token\", {metadata}, scope=\"mail:read\""),
+            format!("Bearer error=\"invalid_token\", {metadata}, scope=\"{EVERY_SCOPE}\""),
             "{bad}"
         );
     }
