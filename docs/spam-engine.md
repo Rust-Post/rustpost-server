@@ -273,6 +273,36 @@ What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
   older question never replaces a newer one, even after the newer one
   was evicted.
 
+### url-feeds (Cpu)
+
+`URL_FEED_JUNK` 4.5 (and junk at least, section 6), `URL_FEED` 4.0; both
+in the `url-list` group with `URL_BLOCKLISTED` and `URL_DNSBL`.
+
+Lists of dangerous host names that are published as files, not as DNS
+zones, such as CERT Polska's (`https://hole.cert.pl/domains/v2/domains.txt`,
+on by default). Each entry of `urls.feeds` has a `name`, an `https://`
+`url`, `enabled`, an `action` (`junk`: `URL_FEED_JUNK`; `score`:
+`URL_FEED`) and `refreshMinutes` (15–1440, default 60); at most 10.
+
+- Every node downloads each enabled feed itself (a conditional GET with
+  the last list's `ETag` and `Last-Modified`), at most 64 MiB in 60 s, and
+  keeps it in memory: about 10 MB for CERT Polska's 130,000 names. After a
+  start, links are not matched until the first download ends, a few
+  seconds.
+- A failed download (an error, a timeout, too large, or a file that is
+  not a list: no entry, or fewer than half of the lines are entries)
+  keeps the last good list. The next try is one minute later, doubling,
+  at most `refreshMinutes`.
+- A line is a host name, a hosts-file line (`0.0.0.0 host`) or an
+  `http(s)://` URL; `#` and `!` start comments. A public suffix, an IP
+  address or a single label is never an entry.
+- A link matches an entry equal to its host or to a parent domain of it.
+  Links to IP addresses, allowlisted domains and the server's own domains
+  never match. A feed disabled in the settings stops matching at once.
+- The scheduling rules (one request per feed, deadlines, stale answers)
+  are in `url_feeds.rs`, kept by `FeedBook`, which does no I/O and is
+  tested by a model test.
+
 ### bayes (Io, Phase 3)
 
 `BAYES_SPAM` 4.0 and `BAYES_HAM` −2.0, scaled by confidence.
@@ -623,6 +653,12 @@ signal per Rspamd symbol not suppressed. See section 7.
 4. `total ≥ policy.quarantineThreshold` (if set): quarantine.
 5. `total ≥ policy.junkThreshold`: junk.
 6. Otherwise inbox.
+
+A counted `URL_FEED_JUNK` signal (a link on a downloaded list whose action
+is `junk`, see "url-feeds" in section 5) makes junk the least the
+recipient gets, with reason `url-feed`, as an auth policy's junk does in
+step 2: content that asks for more (quarantine, or reject with
+`contentReject`) still gets it. A signal only observed does not count.
 
 Policy is the global settings, overridden by the recipient domain's policy
 (`spam_domain_policy`), adjusted by the user's preference
