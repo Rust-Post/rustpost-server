@@ -302,8 +302,10 @@ on by default). Each entry of `urls.feeds` has a `name`, an `https://`
   never too old to use.
 - A line is a host name, a hosts-file line (`0.0.0.0 host...`, every
   name) or an `http(s)://` URL; `#` and `!` start comment lines, and `#`
-  anywhere ends a line. A name spelled with anything but letters
-  (any script), digits, `-` and `.` is not an entry. Only host names under a
+  anywhere ends a line. A name must be spelled as its host, in any
+  script and case: one a URL parser or IDNA would turn into another name
+  (`victim.com?x`, `vict%69m.com`, `victim。com`) is not an entry. Only
+  host names under a
   suffix the Public Suffix List knows are entries: never a public suffix,
   an unknown top-level domain, an IP address or a single label.
 - A link matches an entry equal to its host or to a parent domain of it.

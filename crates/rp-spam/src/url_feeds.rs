@@ -57,8 +57,10 @@
 //!     knows, with a registrable domain: a public suffix (`com`,
 //!     `github.io`), an unknown top-level domain (`index.html`), an IP
 //!     address or a single label is never an entry, so no list can catch
-//!     a whole top-level domain. A name spelled with anything but
-//!     letters, digits, `-` and `.` (`victim.com?x`) is not an entry.
+//!     a whole top-level domain. A name not spelled as its host, in
+//!     any case and with or without a final dot, is not an entry: no URL
+//!     delimiter (`victim.com?x`), escape (`vict%69m.com`), full stop of
+//!     another script (`victim。com`) or character IDNA drops.
 //! 12. A line is one host name, a hosts-file line (`0.0.0.0 host...`,
 //!     every name after the address) or an `http(s)://` URL; `#` and `!`
 //!     start a comment line, and `#` anywhere ends a line. A download where
@@ -74,7 +76,7 @@
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, SpamAnalyzer};
 use crate::settings::{FeedAction, UrlFeed};
-use crate::url::{known_suffix, normalize_domain, registrable_domain};
+use crate::url::{known_suffix, normalize_domain, registrable_domain, to_unicode};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -139,13 +141,14 @@ impl FeedList {
 /// A host name as a list entry (rule 11): ASCII, lower case, under a
 /// known suffix, with a registrable domain.
 fn entry(text: &str) -> Option<String> {
-    // Only what a host name is spelled with: a URL parser would read
-    // `victim.com?x`, `victim.com\\x` or `vict%69m.com` as `victim.com`.
-    let spelled = |b: u8| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
-    if !text.bytes().all(spelled) {
+    let host = normalize_domain(text)?;
+    // Only a name spelled as its host: a URL parser reads `victim.com?x`,
+    // `vict%69m.com`, `victim。com` or one with a soft hyphen as
+    // `victim.com`. Upper case, a final dot and A-labels stay names.
+    let spelled = text.trim().trim_end_matches('.').to_lowercase();
+    if spelled != host && to_unicode(&host) != spelled {
         return None;
     }
-    let host = normalize_domain(text)?;
     if !known_suffix(&host) {
         return None;
     }
@@ -782,12 +785,15 @@ impl HttpFetch {
                 let origin =
                     |u: &url::Url| (u.host_str().map(str::to_owned), u.port_or_known_default());
                 let first = attempt.previous().first().map(origin);
-                if attempt.previous().len() >= 5 {
+                // `previous` holds the feed's own URL too.
+                if attempt.previous().len() > 5 {
                     attempt.error("too many redirects")
                 } else if attempt.url().scheme() != scheme {
                     attempt.error(format!("redirect away from {scheme}"))
                 } else if first.is_some_and(|f| f != origin(attempt.url())) {
-                    attempt.error("redirect to another host")
+                    // The host only: the path and query may hold a token.
+                    let host = attempt.url().host_str().unwrap_or("none").to_owned();
+                    attempt.error(format!("redirect to another host ({host})"))
                 } else {
                     attempt.follow()
                 }

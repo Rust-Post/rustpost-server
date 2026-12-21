@@ -1368,7 +1368,37 @@ fn a_plain_entry_with_url_delimiters_is_not_a_host() {
     ] {
         assert_eq!(parse_line(line), Err(()), "{line}");
     }
-    // Names spelled in other scripts are still entries.
+    // Nor these, which IDNA maps or drops on the way to victim.com.
+    for line in [
+        "victim\u{3002}com",
+        "victim\u{ff0e}com",
+        "victim\u{ff61}com",
+        "vic\u{ad}tim.com",
+        "vic\u{200b}tim.com",
+        "vic\u{fe0f}tim.com",
+        "vic\u{2060}tim.com",
+    ] {
+        assert_eq!(parse_line(line), Err(()), "{line:?}");
+    }
+    // Names spelled in other scripts are still entries, marks and joiners
+    // included, and so are their A-labels and IDN URLs.
+    for line in [
+        "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}.\u{92d}\u{93e}\u{930}\u{924}",
+        "\u{67e}\u{627}\u{631}\u{633}\u{6cc}\u{200c}\u{647}\u{627}.com",
+        "\u{3b5}\u{3bb}\u{3bb}\u{3b7}\u{3bd}\u{3b9}\u{3ba}\u{3ac}.gr",
+        "stra\u{df}e.de",
+        "B\u{dc}CHER.de",
+    ] {
+        assert!(parse_line(line).is_ok(), "{line:?}");
+    }
+    assert_eq!(
+        parse_line("xn--bcher-kva.de"),
+        Ok(vec!["xn--bcher-kva.de".to_owned()])
+    );
+    assert_eq!(
+        parse_line("https://B\u{fc}cher.de/login?x"),
+        Ok(vec!["xn--bcher-kva.de".to_owned()])
+    );
     assert_eq!(
         parse_line("bücher.de"),
         Ok(vec!["xn--bcher-kva.de".to_owned()])
@@ -1431,4 +1461,44 @@ async fn the_fetch_follows_redirects_on_its_own_host_only() {
         3,
         "localhost was never asked"
     );
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_port_of_the_host_is_refused() {
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = other.local_addr().unwrap().port();
+    let elsewhere = canned_on(other, vec![response("200 OK", &[], b"evil.com\n")]);
+    let server = canned(vec![response(
+        "302 Found",
+        &[&format!("location: http://127.0.0.1:{port}/list")],
+        b"",
+    )])
+    .await;
+    let error = HttpFetch::plain()
+        .unwrap()
+        .fetch(get(&server.url, None, None))
+        .await
+        .expect_err("another port");
+    assert!(
+        error.contains("redirect to another host (127.0.0.1)"),
+        "{error}"
+    );
+    assert!(elsewhere.heads.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_fetch_follows_five_redirects_and_not_six() {
+    for (hops, follows) in [(5, true), (6, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut answers =
+            vec![response("302 Found", &[&format!("location: {url}/again")], b""); hops];
+        answers.push(response("200 OK", &[], b"evil.com\n"));
+        let server = canned_on(listener, answers);
+        let outcome = HttpFetch::plain()
+            .unwrap()
+            .fetch(get(&server.url, None, None))
+            .await;
+        assert_eq!(outcome.is_ok(), follows, "{hops} redirects: {outcome:?}");
+    }
 }
