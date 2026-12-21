@@ -17,23 +17,23 @@ fn hosts(list: &FeedList) -> Vec<String> {
 fn parses_plain_hosts_files_and_urls() {
     let body = b"# CERT style\n\
         allegrolokalnie.87lf0f5rezerwacja4vb.shop\n\
-        Evil.Example.\n\
+        Evil.Com.\n\
         \n\
-        0.0.0.0 tracker.bad.example\n\
-        127.0.0.1\tmalware.bad.example  # inline comment\n\
+        0.0.0.0 tracker.bad.com\n\
+        127.0.0.1\tmalware.bad.com  # inline comment\n\
         https://phish.example.net/login?x=1\n\
         ! adblock comment\n\
-        b\xc3\xbccher-login.example\n";
+        b\xc3\xbccher-login.com\n";
     let list = parse(body).unwrap();
     assert_eq!(
         hosts(&list),
         [
             "allegrolokalnie.87lf0f5rezerwacja4vb.shop",
-            "evil.example",
-            "malware.bad.example",
+            "evil.com",
+            "malware.bad.com",
             "phish.example.net",
-            "tracker.bad.example",
-            "xn--bcher-login-thb.example",
+            "tracker.bad.com",
+            "xn--bcher-login-thb.com",
         ]
     );
 }
@@ -41,19 +41,10 @@ fn parses_plain_hosts_files_and_urls() {
 #[test]
 fn public_suffixes_addresses_and_single_labels_are_never_entries() {
     // Rule 11: none of these may catch a whole top-level domain.
-    let body = b"a.example\nb.example\nc.example\nd.example\nf.example\n\
+    let body = b"a.com\nb.com\nc.com\nd.com\nf.com\n\
         com\ngithub.io\n203.0.113.9\nlocalhost\nco.uk\n";
     let list = parse(body).unwrap();
-    assert_eq!(
-        hosts(&list),
-        [
-            "a.example",
-            "b.example",
-            "c.example",
-            "d.example",
-            "f.example"
-        ]
-    );
+    assert_eq!(hosts(&list), ["a.com", "b.com", "c.com", "d.com", "f.com"]);
 }
 
 #[test]
@@ -66,27 +57,37 @@ fn an_error_page_or_an_empty_download_is_not_a_list() {
     assert!(parse(b"").is_err());
     assert!(parse(b"# only comments\n\n").is_err());
     // Text in front of a host is not a hosts-file line.
-    let list = parse(b"a.example\nb.example\nc.example\nsee www.google.com\n").unwrap();
+    let list = parse(b"a.com\nb.com\nc.com\nsee www.google.com\n").unwrap();
     assert!(!list.contains("www.google.com"));
     // A long header of comments is not garbage.
-    let list = parse(b"# one\n# two three\n! four five\n# six\n# seven\nevil.example\n").unwrap();
-    assert_eq!(hosts(&list), ["evil.example"]);
+    let list = parse(b"# one\n# two three\n! four five\n# six\n# seven\nevil.com\n").unwrap();
+    assert_eq!(hosts(&list), ["evil.com"]);
+    // An unknown top-level domain is no entry: a page saying "index.html".
+    assert!(parse(b"index.html\n").is_err());
+    assert!(parse(b"evil.com\nindex.html\n").unwrap().len() == 1);
     // Half good is still a list.
-    assert!(parse(b"a.example\nnot a host\n").is_ok());
-    assert!(parse(b"a.example\nnot a host\nnor this\n").is_err());
+    assert!(parse(b"a.com\nnot a host\n").is_ok());
+    assert!(parse(b"a.com\nnot a host\nnor this\n").is_err());
+}
+
+#[test]
+fn a_list_has_at_most_its_limit_of_entries() {
+    let body = b"a.com\nb.com\nc.com\na.com\n";
+    assert_eq!(parse_at_most(body, 3).unwrap().len(), 3);
+    assert!(parse_at_most(body, 2).is_err());
 }
 
 #[test]
 fn a_host_matches_itself_and_its_parents_never_the_suffix() {
-    let list = FeedList::from_hosts(["evil.example", "deep.host.example.co.uk"]);
-    assert_eq!(list.find("evil.example"), Some("evil.example"));
-    assert_eq!(list.find("a.b.evil.example"), Some("evil.example"));
+    let list = FeedList::from_hosts(["evil.com", "deep.host.example.co.uk"]);
+    assert_eq!(list.find("evil.com"), Some("evil.com"));
+    assert_eq!(list.find("a.b.evil.com"), Some("evil.com"));
     assert_eq!(
         list.find("x.deep.host.example.co.uk"),
         Some("deep.host.example.co.uk")
     );
     assert_eq!(list.find("host.example.co.uk"), None);
-    assert_eq!(list.find("notevil.example"), None);
+    assert_eq!(list.find("notevil.com"), None);
     assert_eq!(list.find("example"), None);
 }
 
@@ -117,7 +118,7 @@ fn shelf(lists: &[(&str, &[&str])]) -> Arc<Shelf> {
 }
 
 fn message(body: &str) -> String {
-    format!("From: a@sender.example\nTo: b@{LOCAL}\nSubject: test\n\n{body}\n")
+    format!("From: a@sender.com\nTo: b@{LOCAL}\nSubject: test\n\n{body}\n")
 }
 
 /// The message the filter let through (one link, plain text).
@@ -152,10 +153,7 @@ fn the_cut_domain_of_the_first_report_matches_nothing() {
 #[test]
 fn only_feeds_enabled_in_the_message_settings_count() {
     // Rule 8: the shelf still has the list; the settings say no more.
-    let shelf = shelf(&[
-        (CERT, &["evil.example"]),
-        (OTHER, &["evil.example", "odd.example"]),
-    ]);
+    let shelf = shelf(&[(CERT, &["evil.com"]), (OTHER, &["evil.com", "odd.com"])]);
     let analyzer = UrlFeeds::new(shelf);
     let mut settings = Settings::default();
     settings.urls.feeds = vec![
@@ -166,7 +164,7 @@ fn only_feeds_enabled_in_the_message_settings_count() {
         feed("Other", OTHER, FeedAction::Score),
     ];
     let input = input_with(
-        &message("https://www.evil.example/ https://odd.example/"),
+        &message("https://www.evil.com/ https://odd.com/"),
         None,
         settings.clone(),
     );
@@ -174,33 +172,59 @@ fn only_feeds_enabled_in_the_message_settings_count() {
     assert_eq!(rules(&output), ["URL_FEED"]);
     assert_eq!(
         output.hits[0].evidence,
-        ["www.evil.example (Other)", "odd.example (Other)"]
+        ["www.evil.com (Other)", "odd.com (Other)"]
     );
     // A feed the shelf does not have yet, or none enabled: skipped.
-    settings.urls.feeds = vec![feed("New", "https://new.example/list", FeedAction::Junk)];
-    let input = input_with(&message("https://www.evil.example/"), None, settings);
+    settings.urls.feeds = vec![feed("New", "https://new.com/list", FeedAction::Junk)];
+    let input = input_with(&message("https://www.evil.com/"), None, settings);
     assert!(matches!(analyzer.check(&input), Err(Failure::Skipped(_))));
 }
 
 #[test]
-fn own_allowlisted_and_address_links_never_match() {
+fn own_allowlisted_protected_and_address_links_never_match() {
     // Rule 9, even when a list names them.
     let shelf = shelf(&[(
         CERT,
-        &["mail.rustpost.test", "partner.example", "evil.example"],
+        &[
+            "mail.rustpost.com",
+            "partner.com",
+            "login.mybank.com",
+            "www.paypal.com",
+            "evil.com",
+        ],
     )]);
     let mut settings = Settings::default();
-    settings.urls.allowlist = vec!["partner.example".into()];
-    let input = input_with(
+    settings.urls.allowlist = vec!["partner.com".into()];
+    settings.phishing.protected_domains = vec!["mybank.com".into()];
+    let mut input = input_with(
         &message(
-            "https://mail.rustpost.test/ https://www.partner.example/ http://203.0.113.5/ \
-             https://evil.example/",
+            "https://mail.rustpost.com/ https://www.partner.com/ https://login.mybank.com/ \
+             https://www.paypal.com/ http://203.0.113.5/ https://evil.com/ https://evil.com/again",
         ),
         None,
         settings,
     );
+    input.local_domains = Arc::new(vec!["rustpost.com".into()]);
     let output = UrlFeeds::new(shelf).check(&input).unwrap();
-    assert_eq!(output.hits[0].evidence, ["evil.example (CERT Polska)"]);
+    // One line per host, however many links go there.
+    assert_eq!(output.hits[0].evidence, ["evil.com (CERT Polska)"]);
+}
+
+#[test]
+fn the_skip_reason_tells_disabled_from_not_yet_downloaded() {
+    let analyzer = UrlFeeds::new(Arc::new(Shelf::default()));
+    let input = input_with(&message(REPORTED), None, Settings::default());
+    assert_eq!(
+        analyzer.check(&input),
+        Err(Failure::Skipped("no feed downloaded yet".into()))
+    );
+    let mut settings = Settings::default();
+    settings.urls.feeds[0].enabled = false;
+    let input = input_with(&message(REPORTED), None, settings);
+    assert_eq!(
+        analyzer.check(&input),
+        Err(Failure::Skipped("no feed enabled".into()))
+    );
 }
 
 // --- the decision -------------------------------------------------------
@@ -222,7 +246,7 @@ fn request(raw: &str) -> crate::engine::Request {
         raw: input.raw.clone(),
         envelope: input.envelope.clone(),
         auth: input.auth.clone(),
-        authenticated_domain: Some("sender.example".into()),
+        authenticated_domain: Some("sender.com".into()),
         local_domains: input.local_domains.clone(),
         purpose: crate::engine::Purpose::Test,
     }
@@ -256,8 +280,8 @@ async fn decide_for(shelf: Arc<Shelf>, settings: Settings, raw: &str) -> crate::
 async fn the_reported_message_goes_to_junk() {
     let shelf = shelf(&[(CERT, &["allegrolokalnie.87lf0f5rezerwacja4vb.shop"])]);
     let raw = format!(
-        "From: Jorge <jorge@sender.example>\nTo: jorge@{LOCAL}\nSubject: test\n\
-         Date: Mon, 21 Dec 2026 03:06:38 +0000\nMessage-ID: <a@sender.example>\n\n{REPORTED}\n"
+        "From: Jorge <jorge@sender.com>\nTo: jorge@{LOCAL}\nSubject: test\n\
+         Date: Mon, 21 Dec 2026 03:06:38 +0000\nMessage-ID: <a@sender.com>\n\n{REPORTED}\n"
     );
     let decision = decide_for(shelf.clone(), Settings::default(), &raw).await;
     assert_eq!(decision.disposition, Disposition::Junk);
@@ -295,9 +319,9 @@ async fn the_reported_message_goes_to_junk() {
 #[tokio::test]
 async fn the_floor_holds_when_another_url_rule_wins_the_group() {
     // URL_BLOCKLISTED and URL_FEED_JUNK share a correlation group.
-    let shelf = shelf(&[(CERT, &["evil.example"])]);
+    let shelf = shelf(&[(CERT, &["evil.com"])]);
     let mut settings = Settings::default();
-    settings.urls.blocklist = vec!["evil.example".into()];
+    settings.urls.blocklist = vec!["evil.com".into()];
     settings.rules.insert(
         "URL_BLOCKLISTED".into(),
         crate::settings::RuleOverride {
@@ -305,7 +329,7 @@ async fn the_floor_holds_when_another_url_rule_wins_the_group() {
             weight: Some(4.9),
         },
     );
-    let raw = message("https://evil.example/");
+    let raw = message("https://evil.com/");
     let decision = decide_for(shelf, settings, &raw).await;
     assert_eq!(decision.disposition, Disposition::Junk);
 }
@@ -358,10 +382,10 @@ async fn the_loop_publishes_keeps_the_last_list_and_cancels_what_it_dropped() {
     let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fetch = Arc::new(Scripted {
         answers: std::sync::Mutex::new(vec![
-            (Duration::from_secs(1), modified(&["evil.example"], "v1")),
+            (Duration::from_secs(1), modified(&["evil.com"], "v1")),
             (Duration::from_secs(1), Err("HTTP 500".into())),
             // Never answers before the feed is removed.
-            (Duration::from_secs(3600), modified(&["late.example"], "v2")),
+            (Duration::from_secs(3600), modified(&["late.com"], "v2")),
         ]),
         asked: std::sync::Mutex::new(Vec::new()),
         dropped: dropped.clone(),
@@ -376,11 +400,11 @@ async fn the_loop_publishes_keeps_the_last_list_and_cancels_what_it_dropped() {
     });
     let has = |shelf: &Shelf, host: &str| shelf.get().get(CERT).is_some_and(|l| l.contains(host));
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(has(&shelf, "evil.example"));
+    assert!(has(&shelf, "evil.com"));
     // The next download, an hour later, fails: the list stays (rule 2),
     // and the one after that carried the validators.
     tokio::time::sleep(Duration::from_secs(3600)).await;
-    assert!(has(&shelf, "evil.example"));
+    assert!(has(&shelf, "evil.com"));
     // The retry, a minute after the failure, is in flight (sent at 3662 s).
     tokio::time::sleep(Duration::from_secs(60)).await;
     {
@@ -408,9 +432,9 @@ async fn the_loop_publishes_keeps_the_last_list_and_cancels_what_it_dropped() {
 async fn a_restarted_loop_keeps_the_lists_and_recovers_lost_requests() {
     let fetch = Arc::new(Scripted {
         answers: std::sync::Mutex::new(vec![
-            (Duration::from_secs(1), modified(&["evil.example"], "v1")),
-            (Duration::from_secs(3600), modified(&["lost.example"], "v2")),
-            (Duration::from_secs(1), modified(&["new.example"], "v3")),
+            (Duration::from_secs(1), modified(&["evil.com"], "v1")),
+            (Duration::from_secs(3600), modified(&["lost.com"], "v2")),
+            (Duration::from_secs(1), modified(&["new.com"], "v3")),
         ]),
         asked: std::sync::Mutex::new(Vec::new()),
         dropped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -429,10 +453,10 @@ async fn a_restarted_loop_keeps_the_lists_and_recovers_lost_requests() {
     let _ = first.await;
     let second = start(fetch.clone(), shelf.clone(), book.clone());
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(shelf.get()[CERT].contains("evil.example"));
+    assert!(shelf.get()[CERT].contains("evil.com"));
     // The lost request fails at its deadline and a new one is sent.
     tokio::time::sleep(DEADLINE + RETRY_FIRST + TICK).await;
-    assert!(shelf.get()[CERT].contains("new.example"));
+    assert!(shelf.get()[CERT].contains("new.com"));
     assert_eq!(fetch.asked.lock().unwrap().len(), 3);
     second.abort();
 }
@@ -441,11 +465,8 @@ async fn a_restarted_loop_keeps_the_lists_and_recovers_lost_requests() {
 async fn a_download_that_hangs_fails_after_a_minute() {
     let fetch = Arc::new(Scripted {
         answers: std::sync::Mutex::new(vec![
-            (
-                Duration::from_secs(3600),
-                modified(&["never.example"], "v1"),
-            ),
-            (Duration::from_secs(1), modified(&["evil.example"], "v2")),
+            (Duration::from_secs(3600), modified(&["never.com"], "v1")),
+            (Duration::from_secs(1), modified(&["evil.com"], "v2")),
         ]),
         asked: std::sync::Mutex::new(Vec::new()),
         dropped: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -460,7 +481,7 @@ async fn a_download_that_hangs_fails_after_a_minute() {
     // would have let it go.
     tokio::time::sleep(DOWNLOAD_TIMEOUT + RETRY_FIRST + Duration::from_secs(5)).await;
     assert_eq!(fetch.asked.lock().unwrap().len(), 2);
-    assert!(shelf.get()[CERT].contains("evil.example"));
+    assert!(shelf.get()[CERT].contains("evil.com"));
     task.abort();
 }
 
@@ -544,21 +565,37 @@ const URLS: [&str; 3] = [
 ];
 
 /// What feed `u` serves at version `v`: distinct per feed and version.
+/// Every fourth version is a third of the size (rule 2's shrink).
 fn content(u: usize, v: u32) -> FeedList {
-    FeedList::from_hosts([
-        format!("v{v}.feed{u}.example"),
-        format!("all.feed{u}.example"),
-    ])
+    if v.is_multiple_of(4) {
+        FeedList::from_hosts([format!("v{v}.feed{u}.com")])
+    } else {
+        FeedList::from_hosts([
+            format!("v{v}.feed{u}.com"),
+            format!("all.feed{u}.com"),
+            format!("more.feed{u}.com"),
+        ])
+    }
 }
 
 fn etag(u: usize, v: u32) -> String {
     format!("\"{u}-{v}\"")
 }
 
+fn date(u: usize, v: u32) -> String {
+    format!("day {v} of feed {u}")
+}
+
+/// Which validators a server sends: an ETag, a Last-Modified date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Validators {
+    etag: bool,
+    date: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Planned {
-    /// The version, and whether the answer carried a validator.
-    Modified(u32, bool),
+    Modified(u32, Validators),
     NotModified,
     Error,
 }
@@ -575,12 +612,13 @@ struct Sent {
 #[derive(Clone, Debug)]
 struct Reference {
     refresh: u32,
-    /// The version of the list it holds, and whether it has a validator.
-    held: Option<(u32, bool)>,
+    /// The version of the list it holds and the validators it came with.
+    held: Option<(u32, Validators)>,
     open: Option<Sent>,
     next_at: Instant,
     failures: u32,
     last_success: Option<Instant>,
+    shrink_refused: bool,
 }
 
 impl Reference {
@@ -600,9 +638,33 @@ impl Reference {
         }
         self.next_at = now + wait.min(self.refresh());
     }
+
+    /// What a request sent now carries (rule 6).
+    fn validators(&self, u: usize) -> (Option<String>, Option<String>) {
+        match self.held {
+            Some((v, has)) => (has.etag.then(|| etag(u, v)), has.date.then(|| date(u, v))),
+            None => (None, None),
+        }
+    }
 }
 
-fn book_run(seed: u64, steps: usize) {
+/// How often each case happened in one run.
+#[derive(Debug, Default)]
+struct Seen {
+    loaded: u32,
+    unchanged: u32,
+    stale: u32,
+    late: u32,
+    expired: u32,
+    bad_304: u32,
+    errors: u32,
+    sooner_after_failures: u32,
+    shrinks_refused: u32,
+    shrinks_taken: u32,
+    date_only: u32,
+}
+
+fn book_run(seed: u64, steps: usize) -> Seen {
     let trace = Trace {
         seed,
         steps: RefCell::new(Vec::new()),
@@ -614,18 +676,19 @@ fn book_run(seed: u64, steps: usize) {
     // Settings: per URL, absent, disabled or enabled, and its refresh.
     let mut config: [Option<(bool, u32)>; 3] = [None; 3];
     let mut reference: [Option<Reference>; 3] = [None, None, None];
-    // The server: each feed's current version, whether it sends ETags,
+    // The server: each feed's current version, the validators it sends,
     // and whether it is down (every answer an error).
     let mut version = [1u32; 3];
-    let mut validators = [true; 3];
+    let mut sends = [Validators {
+        etag: true,
+        date: false,
+    }; 3];
     let mut down = [false; 3];
-    // Answers on the way: id, feed, what the server did, sent when.
+    // Answers on the way: id, feed, what the server did.
     let mut network: Vec<(u64, usize, Planned)> = Vec::new();
     let mut delivered: Vec<(u64, usize, Planned)> = Vec::new();
     let mut last_id = 0;
-    let (mut loaded, mut unchanged, mut stale, mut late, mut expired, mut bad_304, mut errors) =
-        (0, 0, 0, 0, 0, 0, 0);
-    let mut sooner_after_failures = 0;
+    let mut seen = Seen::default();
 
     let settings = |config: &[Option<(bool, u32)>; 3]| -> Vec<UrlFeed> {
         config
@@ -664,9 +727,8 @@ fn book_run(seed: u64, steps: usize) {
                 };
                 config[u] = next;
                 trace.step(format!("{step}: settings feed{u} = {next:?}"));
-                let feeds = settings(&config);
+                let mut feeds = settings(&config);
                 // Shuffle the order the settings list them in.
-                let mut feeds = feeds;
                 if rng.chance(2) {
                     feeds.reverse();
                 }
@@ -682,7 +744,7 @@ fn book_run(seed: u64, steps: usize) {
                                     }
                                 } else {
                                     if now + r.refresh() < r.next_at {
-                                        sooner_after_failures += 1;
+                                        seen.sooner_after_failures += 1;
                                     }
                                     r.next_at = r.next_at.min(now + r.refresh());
                                 }
@@ -696,6 +758,7 @@ fn book_run(seed: u64, steps: usize) {
                                 next_at: now,
                                 failures: 0,
                                 last_success: None,
+                                shrink_refused: false,
                             });
                         }
                     },
@@ -711,18 +774,17 @@ fn book_run(seed: u64, steps: usize) {
                     if r.open.as_ref().is_some_and(|s| now >= s.at + DEADLINE) {
                         r.open = None;
                         r.fail(now);
-                        expired += 1;
+                        seen.expired += 1;
                     }
                     if r.open.is_none() && now >= r.next_at {
-                        let validator = r.held.filter(|(_, has)| *has).map(|(v, _)| etag(u, v));
-                        expected.insert(URLS[u], validator);
+                        expected.insert(URLS[u], r.validators(u));
                     }
                 }
-                let got: BTreeMap<&str, Option<String>> = requests
+                let got: BTreeMap<&str, (Option<String>, Option<String>)> = requests
                     .iter()
                     .map(|q| {
                         let u = URLS.iter().position(|x| *x == q.url).unwrap();
-                        (URLS[u], q.etag.clone())
+                        (URLS[u], (q.etag.clone(), q.last_modified.clone()))
                     })
                     .collect();
                 trace.step(format!("{step}: due -> {got:?}"));
@@ -736,20 +798,24 @@ fn book_run(seed: u64, steps: usize) {
                     last_id = q.id;
                     let u = URLS.iter().position(|x| *x == q.url).unwrap();
                     let r = reference[u].as_mut().unwrap();
+                    let conditional = q.etag.is_some() || q.last_modified.is_some();
+                    if q.etag.is_none() && q.last_modified.is_some() {
+                        seen.date_only += 1;
+                    }
                     r.open = Some(Sent {
                         id: q.id,
                         at: now,
-                        conditional: q.etag.is_some(),
+                        conditional,
                     });
                     // The server acts on the state of the moment.
+                    let current = q.etag.as_deref() == Some(etag(u, version[u]).as_str())
+                        || q.last_modified.as_deref() == Some(date(u, version[u]).as_str());
                     let planned = match rng.below(6) {
                         _ if down[u] => Planned::Error,
                         0 => Planned::Error,
                         1 => Planned::NotModified, // even without validators: a bug
-                        _ if q.etag.as_deref() == Some(etag(u, version[u]).as_str()) => {
-                            Planned::NotModified
-                        }
-                        _ => Planned::Modified(version[u], validators[u]),
+                        _ if current => Planned::NotModified,
+                        _ => Planned::Modified(version[u], sends[u]),
                     };
                     network.push((q.id, u, planned));
                 }
@@ -767,8 +833,8 @@ fn book_run(seed: u64, steps: usize) {
                 let outcome: Outcome = match planned {
                     Planned::Modified(v, has) => Ok(Fetched::Modified {
                         list: Arc::new(content(u, v)),
-                        etag: has.then(|| etag(u, v)),
-                        last_modified: None,
+                        etag: has.etag.then(|| etag(u, v)),
+                        last_modified: has.date.then(|| date(u, v)),
                     }),
                     Planned::NotModified => Ok(Fetched::NotModified),
                     Planned::Error => Err("HTTP 500".into()),
@@ -783,40 +849,55 @@ fn book_run(seed: u64, steps: usize) {
                     .filter(|r| r.open.as_ref().is_some_and(|s| s.id == id));
                 let Some(r) = current else {
                     assert_eq!(completed, Completed::Stale, "rule 3");
-                    stale += 1;
+                    seen.stale += 1;
                     continue;
                 };
                 let sent = r.open.take().unwrap();
                 if now >= sent.at + DEADLINE {
                     r.fail(now);
-                    late += 1;
+                    seen.late += 1;
                     assert!(matches!(completed, Completed::Failed { .. }), "rule 4");
                     continue;
                 }
                 match planned {
                     Planned::Modified(v, has) => {
-                        r.held = Some((v, has));
-                        r.failures = 0;
-                        r.last_success = Some(now);
-                        r.next_at = now + r.refresh();
-                        loaded += 1;
-                        assert!(matches!(completed, Completed::Loaded { .. }), "rule 1");
+                        let shrank = r.held.is_some_and(|(held, _)| {
+                            content(u, v).len() * 2 < content(u, held).len()
+                        });
+                        if shrank && !r.shrink_refused {
+                            r.shrink_refused = true;
+                            r.fail(now);
+                            seen.shrinks_refused += 1;
+                            assert!(matches!(completed, Completed::Failed { .. }), "rule 2");
+                        } else {
+                            if shrank {
+                                seen.shrinks_taken += 1;
+                            }
+                            r.shrink_refused = false;
+                            r.held = Some((v, has));
+                            r.failures = 0;
+                            r.last_success = Some(now);
+                            r.next_at = now + r.refresh();
+                            seen.loaded += 1;
+                            assert!(matches!(completed, Completed::Loaded { .. }), "rule 1");
+                        }
                     }
                     Planned::NotModified if sent.conditional => {
+                        r.shrink_refused = false;
                         r.failures = 0;
                         r.last_success = Some(now);
                         r.next_at = now + r.refresh();
-                        unchanged += 1;
+                        seen.unchanged += 1;
                         assert!(matches!(completed, Completed::Unchanged { .. }), "rule 6");
                     }
                     Planned::NotModified => {
                         r.fail(now);
-                        bad_304 += 1;
+                        seen.bad_304 += 1;
                         assert!(matches!(completed, Completed::Failed { .. }), "rule 6");
                     }
                     Planned::Error => {
                         r.fail(now);
-                        errors += 1;
+                        seen.errors += 1;
                         assert!(matches!(completed, Completed::Failed { .. }), "rule 2");
                     }
                 }
@@ -827,12 +908,15 @@ fn book_run(seed: u64, steps: usize) {
                 let (id, u, _) = network.remove(at);
                 trace.step(format!("{step}: lost {id} feed{u}"));
             }
-            // The server goes down or comes back, or stops sending ETags.
+            // The server goes down or comes back, or changes its validators.
             10 => {
                 let u = rng.below(3) as usize;
                 if rng.chance(3) {
-                    validators[u] = !validators[u];
-                    trace.step(format!("{step}: feed{u} validators {}", validators[u]));
+                    sends[u] = Validators {
+                        etag: rng.chance(2),
+                        date: rng.chance(2),
+                    };
+                    trace.step(format!("{step}: feed{u} sends {:?}", sends[u]));
                 } else {
                     down[u] = !down[u];
                     trace.step(format!("{step}: feed{u} down {}", down[u]));
@@ -869,19 +953,7 @@ fn book_run(seed: u64, steps: usize) {
             .collect();
         assert_eq!(book.in_flight(), open, "rule 4: requests in flight");
     }
-    assert!(
-        loaded > 0
-            && unchanged > 0
-            && stale > 0
-            && late > 0
-            && expired > 0
-            && bad_304 > 0
-            && errors > 0
-            && sooner_after_failures > 0,
-        "seed {seed} tested too little: {loaded} loaded, {unchanged} unchanged, {stale} stale, \
-         {late} late, {expired} expired, {bad_304} bad 304, {errors} errors, \
-         {sooner_after_failures} shorter refreshes while failing"
-    );
+    seen
 }
 
 #[test]
@@ -893,12 +965,46 @@ fn the_book_keeps_its_rules_under_random_operations() {
         book_run(seed, 4_000);
         return;
     }
+    // A fresh seed looks for new interleavings; only the fixed ones are
+    // held to covering every case, so the test never fails by chance.
     let fresh = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(7, |d| d.as_nanos() as u64);
-    for seed in [0x9e37_79b9_7f4a_7c15, 1, 27, 51, 4242, 77_777, fresh] {
-        book_run(seed, 4_000);
+    book_run(fresh, 4_000);
+    let mut total = Seen::default();
+    for seed in [0x9e37_79b9_7f4a_7c15, 1, 27, 51, 4242, 77_777] {
+        let seen = book_run(seed, 4_000);
+        total.loaded += seen.loaded;
+        total.unchanged += seen.unchanged;
+        total.stale += seen.stale;
+        total.late += seen.late;
+        total.expired += seen.expired;
+        total.bad_304 += seen.bad_304;
+        total.errors += seen.errors;
+        total.sooner_after_failures += seen.sooner_after_failures;
+        total.shrinks_refused += seen.shrinks_refused;
+        total.shrinks_taken += seen.shrinks_taken;
+        total.date_only += seen.date_only;
     }
+    let t = &total;
+    assert!(
+        [
+            t.loaded,
+            t.unchanged,
+            t.stale,
+            t.late,
+            t.expired,
+            t.bad_304,
+            t.errors,
+            t.sooner_after_failures,
+            t.shrinks_refused,
+            t.shrinks_taken,
+            t.date_only,
+        ]
+        .iter()
+        .all(|n| *n > 0),
+        "the fixed seeds tested too little: {total:?}"
+    );
 }
 
 // --- settings -----------------------------------------------------------
@@ -943,4 +1049,156 @@ fn cert_polska_is_on_by_default_and_feeds_are_validated() {
         .collect();
     let fields: Vec<String> = settings.validate().into_iter().map(|e| e.field).collect();
     assert_eq!(fields, ["urls.feeds"]);
+}
+
+// --- the HTTP fetch -----------------------------------------------------
+
+/// A local HTTP server that answers each connection with the next canned
+/// response and records the request heads it got.
+struct Canned {
+    url: String,
+    heads: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn canned(responses: Vec<Vec<u8>>) -> Canned {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = heads.clone();
+    tokio::spawn(async move {
+        for response in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && socket.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            recorded
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+            let _ = socket.write_all(&response).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    Canned { url, heads }
+}
+
+fn response(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status}\r\nconnection: close\r\n");
+    for header in headers {
+        out.push_str(header);
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+    let mut out = out.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn get(url: &str, etag: Option<&str>, date: Option<&str>) -> Request {
+    Request {
+        id: 1,
+        url: url.into(),
+        etag: etag.map(str::to_owned),
+        last_modified: date.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn the_fetch_reads_a_list_with_its_validators_and_sends_them_back() {
+    let server = canned(vec![
+        response(
+            "200 OK",
+            &[
+                "etag: \"v1\"",
+                "last-modified: Mon, 21 Dec 2026 03:00:00 GMT",
+            ],
+            b"evil.com\nbad.net\n",
+        ),
+        response("304 Not Modified", &[], b""),
+    ])
+    .await;
+    let fetch = HttpFetch::plain().unwrap();
+    let first = fetch.fetch(get(&server.url, None, None)).await.unwrap();
+    let Fetched::Modified {
+        list,
+        etag,
+        last_modified,
+    } = first
+    else {
+        panic!("{first:?}");
+    };
+    assert_eq!(hosts(&list), ["bad.net", "evil.com"]);
+    assert_eq!(etag.as_deref(), Some("\"v1\""));
+    assert_eq!(
+        last_modified.as_deref(),
+        Some("Mon, 21 Dec 2026 03:00:00 GMT")
+    );
+    let second = fetch
+        .fetch(get(
+            &server.url,
+            Some("\"v1\""),
+            Some("Mon, 21 Dec 2026 03:00:00 GMT"),
+        ))
+        .await;
+    assert_eq!(second, Ok(Fetched::NotModified));
+    let heads = server.heads.lock().unwrap();
+    assert!(!heads[0].contains("if-none-match"), "{}", heads[0]);
+    assert!(heads[1].contains("if-none-match: \"v1\""), "{}", heads[1]);
+    assert!(
+        heads[1].contains("if-modified-since: mon, 21 dec 2026 03:00:00 gmt"),
+        "{}",
+        heads[1]
+    );
+}
+
+#[tokio::test]
+async fn the_fetch_refuses_errors_large_bodies_redirects_away_and_other_schemes() {
+    let big = format!("content-length: {}", MAX_BYTES + 1);
+    let server = canned(vec![
+        // An error page is never read as a list, whatever it says.
+        response("500 Internal Server Error", &[], b"evil.com\n"),
+        // Too large, announced.
+        format!("HTTP/1.1 200 OK\r\nconnection: close\r\n{big}\r\n\r\n").into_bytes(),
+        // Too large, streamed without a length.
+        {
+            let mut body = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_vec();
+            body.extend(std::iter::repeat_n(b'a', MAX_BYTES + 10));
+            body
+        },
+        // A redirect to another scheme.
+        response("302 Found", &["location: https://127.0.0.1:1/list"], b""),
+    ])
+    .await;
+    let fetch = HttpFetch::plain().unwrap();
+    let error = |outcome: Outcome| outcome.expect_err("must fail");
+    assert_eq!(
+        error(fetch.fetch(get(&server.url, None, None)).await),
+        "HTTP 500 Internal Server Error"
+    );
+    assert!(error(fetch.fetch(get(&server.url, None, None)).await).contains("larger than"));
+    assert!(error(fetch.fetch(get(&server.url, None, None)).await).contains("larger than"));
+    assert!(
+        error(fetch.fetch(get(&server.url, None, None)).await).contains("redirect away from http"),
+        "the redirect policy, not the connection, must refuse it"
+    );
+    // The real fetch takes https:// only, in any spelling of the scheme.
+    let https = HttpFetch::new().unwrap();
+    assert!(error(https.fetch(get(&server.url, None, None)).await).contains("not an https"));
+}
+
+#[test]
+fn feed_urls_are_compared_as_the_fetch_reads_them() {
+    let mut settings = Settings::default();
+    settings.urls.feeds.push(feed(
+        "Upper",
+        "HTTPS://hole.cert.pl/domains/v2/domains.txt",
+        FeedAction::Junk,
+    ));
+    let fields: Vec<String> = settings.validate().into_iter().map(|e| e.field).collect();
+    assert_eq!(fields, ["urls.feeds[1].url"]);
 }

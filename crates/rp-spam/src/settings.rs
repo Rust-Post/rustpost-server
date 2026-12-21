@@ -791,7 +791,7 @@ impl Settings {
         if self.urls.feeds.len() > MAX_FEEDS {
             bad("urls.feeds".into(), "list.too_long");
         }
-        let mut feed_urls = std::collections::HashSet::new();
+        let mut feed_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (i, feed) in self.urls.feeds.iter().enumerate() {
             let name = feed.name.trim();
             if name.is_empty() || name.chars().count() > 64 {
@@ -799,7 +799,7 @@ impl Settings {
             }
             if !valid_feed_url(&feed.url) {
                 bad(format!("urls.feeds[{i}].url"), "feed.url_invalid");
-            } else if !feed_urls.insert(feed.url.as_str()) {
+            } else if !feed_urls.insert(canonical_url(&feed.url)) {
                 bad(format!("urls.feeds[{i}].url"), "feed.duplicate");
             }
             if !(15..=1440).contains(&feed.refresh_minutes) {
@@ -945,6 +945,12 @@ impl Settings {
 
 /// What the API shows instead of a saved password.
 pub const REDACTED: &str = "********";
+
+/// A URL as the fetcher reads it: `HTTPS://Example.org/x` and
+/// `https://example.org/x` are one list.
+fn canonical_url(text: &str) -> String {
+    url::Url::parse(text).map_or_else(|_| text.to_owned(), |u| u.to_string())
+}
 
 /// An `https://` URL with a host, no user name or password, at most 2048
 /// bytes.

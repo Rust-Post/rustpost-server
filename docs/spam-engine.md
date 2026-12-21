@@ -285,20 +285,30 @@ on by default). Each entry of `urls.feeds` has a `name`, an `https://`
 `URL_FEED`) and `refreshMinutes` (15–1440, default 60); at most 10.
 
 - Every node downloads each enabled feed itself (a conditional GET with
-  the last list's `ETag` and `Last-Modified`), at most 64 MiB in 60 s, and
-  keeps it in memory: about 10 MB for CERT Polska's 130,000 names. After a
-  start, links are not matched until the first download ends, a few
-  seconds.
-- A failed download (an error, a timeout, too large, or a file that is
-  not a list: no entry, or fewer than half of the lines are entries)
-  keeps the last good list. The next try is one minute later, doubling,
-  at most `refreshMinutes`.
+  the last list's `ETag` and `Last-Modified`), at most 32 MiB and
+  1,000,000 entries in 60 s, and keeps it in memory: about 10 MB for
+  CERT Polska's 130,000 names. Lists are not kept across restarts: after
+  a start, links are not matched until the first download ends, a few
+  seconds. Nodes may briefly hold different versions of a list.
+- A failed download (an error status, a timeout, too large, or a file
+  that is not a list: no entry, or fewer than half of the lines are
+  entries) keeps the last good list. The next try is one minute later,
+  doubling, at most `refreshMinutes`. A list less than half the size of
+  the one held is refused once, as a failure; the next list is taken
+  whatever its size. A list held is never too old to use.
 - A line is a host name, a hosts-file line (`0.0.0.0 host`) or an
-  `http(s)://` URL; `#` and `!` start comments. A public suffix, an IP
-  address or a single label is never an entry.
+  `http(s)://` URL; `#` and `!` start comments. Only host names under a
+  suffix the Public Suffix List knows are entries: never a public suffix,
+  an unknown top-level domain, an IP address or a single label.
 - A link matches an entry equal to its host or to a parent domain of it.
-  Links to IP addresses, allowlisted domains and the server's own domains
-  never match. A feed disabled in the settings stops matching at once.
+  Links to IP addresses, allowlisted, protected and brand domains and the
+  server's own domains never match. A feed disabled in the settings stops
+  matching at once.
+- Sieve's `spamtest` sees a Junk with reason `url-feed` as definite (10),
+  like a DMARC failure. In `rspamd` mode the native analyzers do not
+  decide, so feeds junk nothing there.
+- The status of a download is only in the log (`URL feed downloaded`,
+  `URL feed download failed; keeping the last list`).
 - The scheduling rules (one request per feed, deadlines, stale answers)
   are in `url_feeds.rs`, kept by `FeedBook`, which does no I/O and is
   tested by a model test.

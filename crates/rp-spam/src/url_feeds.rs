@@ -18,7 +18,11 @@
 //!    current URL. Nothing else ever changes it, and a list is never
 //!    merged with another feed's.
 //! 2. A download that fails, times out, is too large or does not parse
-//!    never removes or changes a list: the last good one stays.
+//!    never removes or changes a list: the last good one stays. A list
+//!    less than half the size of the one held is refused once (a truncated
+//!    or substituted file): the feed fails, and the first list it gets
+//!    after that refusal is taken whatever its size. A success forgets the
+//!    refusal.
 //! 3. An answer to a request that is no longer its feed's current request
 //!    (the feed was removed, disabled, its URL changed, or the request
 //!    passed its deadline) changes nothing.
@@ -38,16 +42,19 @@
 //! 8. A link counts only against feeds that are enabled in the settings
 //!    the message is analyzed with, whatever the book last published.
 //! 9. A link matches an entry equal to its host or to a parent domain of
-//!    its host. Links to IP addresses, to domains on `urls.allowlist` and
-//!    to the server's own domains never match.
+//!    its host. Links to IP addresses, to domains on `urls.allowlist`, to
+//!    protected and brand domains and to the server's own domains never
+//!    match (the same domains `url-lists` never asks about).
 //! 10. Evidence is host names and feed names only (docs/spam-engine.md
 //!     rule 13).
 //!
 //! Rules of [`parse`]:
 //!
-//! 11. An entry is a host name with a registrable domain: a public suffix
-//!     (`com`, `github.io`), an IP address or a single label is never an
-//!     entry, so no list can catch a whole top-level domain.
+//! 11. An entry is a host name under a suffix the Public Suffix List
+//!     knows, with a registrable domain: a public suffix (`com`,
+//!     `github.io`), an unknown top-level domain (`index.html`), an IP
+//!     address or a single label is never an entry, so no list can catch
+//!     a whole top-level domain.
 //! 12. A line is one host name, a hosts-file line (`0.0.0.0 host`) or an
 //!     `http(s)://` URL; `#` and `!` start comments. A download where
 //!     fewer than half of the other lines are entries, or with no entry,
@@ -56,7 +63,7 @@
 use crate::catalog;
 use crate::engine::{BoxFuture, Failure, Hit, Input, Kind, Output, SpamAnalyzer};
 use crate::settings::{FeedAction, UrlFeed};
-use crate::url::{normalize_domain, registrable_domain};
+use crate::url::{known_suffix, normalize_domain, registrable_domain};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -70,9 +77,10 @@ pub const DEADLINE: Duration = Duration::from_secs(90);
 /// The wait after a first failure (rule 5).
 pub const RETRY_FIRST: Duration = Duration::from_secs(60);
 /// The largest download read.
-pub const MAX_BYTES: usize = 64 << 20;
-/// The most entries one list may hold.
-pub const MAX_ENTRIES: usize = 2_000_000;
+pub const MAX_BYTES: usize = 32 << 20;
+/// The most entries one list may hold: with [`crate::settings::MAX_FEEDS`],
+/// a bound on the memory all lists take.
+pub const MAX_ENTRIES: usize = 1_000_000;
 
 /// The host names of one download.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,7 +105,7 @@ impl FeedList {
     /// No entry is a single label (rule 11), so the top-level domain never
     /// matches.
     pub fn find<'a>(&'a self, host: &str) -> Option<&'a str> {
-        let mut host = host.trim_end_matches('.');
+        let mut host = host;
         loop {
             if let Some(entry) = self.hosts.get(host) {
                 return Some(entry);
@@ -117,10 +125,13 @@ impl FeedList {
     }
 }
 
-/// A host name as a list entry (rule 11): ASCII, lower case, with a
-/// registrable domain.
+/// A host name as a list entry (rule 11): ASCII, lower case, under a
+/// known suffix, with a registrable domain.
 fn entry(text: &str) -> Option<String> {
     let host = normalize_domain(text)?;
+    if !known_suffix(&host) {
+        return None;
+    }
     registrable_domain(&host)?;
     Some(host)
 }
@@ -150,6 +161,10 @@ fn parse_line(line: &str) -> Result<Option<String>, ()> {
 
 /// A download as a list (rules 11 and 12).
 pub fn parse(body: &[u8]) -> Result<FeedList, String> {
+    parse_at_most(body, MAX_ENTRIES)
+}
+
+fn parse_at_most(body: &[u8], max_entries: usize) -> Result<FeedList, String> {
     let mut hosts = HashSet::new();
     let (mut good, mut bad) = (0usize, 0usize);
     for line in body.split(|b| *b == b'\n') {
@@ -160,10 +175,9 @@ pub fn parse(body: &[u8]) -> Result<FeedList, String> {
             Ok(None) => {}
             Ok(Some(host)) => {
                 good += 1;
-                if hosts.len() < MAX_ENTRIES {
-                    hosts.insert(host.into_boxed_str());
-                } else {
-                    return Err(format!("more than {MAX_ENTRIES} entries"));
+                hosts.insert(host.into_boxed_str());
+                if hosts.len() > max_entries {
+                    return Err(format!("more than {max_entries} entries"));
                 }
             }
             Err(()) => bad += 1,
@@ -246,6 +260,9 @@ struct Feed {
     failures: u32,
     next_at: Instant,
     in_flight: Option<InFlight>,
+    /// A list that shrank by half was refused since the last success
+    /// (rule 2).
+    shrink_refused: bool,
 }
 
 impl Feed {
@@ -259,7 +276,7 @@ impl Feed {
         let doubled = RETRY_FIRST
             .checked_mul(1u32 << self.failures.saturating_sub(1).min(20))
             .unwrap_or(Duration::MAX);
-        self.next_at = now + doubled.min(self.refresh()).max(RETRY_FIRST);
+        self.next_at = now + doubled.min(self.refresh());
     }
 }
 
@@ -314,6 +331,7 @@ impl FeedBook {
                             failures: 0,
                             next_at: now,
                             in_flight: None,
+                            shrink_refused: false,
                         },
                     );
                 }
@@ -383,6 +401,23 @@ impl FeedBook {
                 last_modified,
             }) => {
                 let entries = list.len();
+                // Rule 2: a list that shrank by half, once.
+                if let Some(held) = &feed.held
+                    && entries * 2 < held.list.len()
+                    && !feed.shrink_refused
+                {
+                    let before = held.list.len();
+                    feed.shrink_refused = true;
+                    feed.fail(now);
+                    return Completed::Failed {
+                        name,
+                        error: format!(
+                            "the list shrank from {before} to {entries} entries; keeping the \
+                             last list until the next download"
+                        ),
+                    };
+                }
+                feed.shrink_refused = false;
                 feed.held = Some(Held {
                     list,
                     etag,
@@ -395,6 +430,7 @@ impl FeedBook {
             }
             // A request carries validators only while the feed holds a list.
             Ok(Fetched::NotModified) if sent.conditional => {
+                feed.shrink_refused = false;
                 feed.failures = 0;
                 feed.last_success = Some(now);
                 feed.next_at = now + feed.refresh();
@@ -480,23 +516,31 @@ impl UrlFeeds {
     pub fn check(&self, input: &Input) -> Result<Output, Failure> {
         let lists = self.shelf.get();
         // Rule 8: the feeds of these settings, not of the book's.
-        let feeds: Vec<(&UrlFeed, &FeedList)> = input
+        let enabled: Vec<&UrlFeed> = input
             .settings
             .urls
             .feeds
             .iter()
             .filter(|f| f.enabled)
+            .collect();
+        if enabled.is_empty() {
+            return Err(Failure::Skipped("no feed enabled".into()));
+        }
+        let feeds: Vec<(&UrlFeed, &FeedList)> = enabled
+            .into_iter()
             .filter_map(|f| lists.get(&f.url).map(|l| (f, &**l)))
             .collect();
         if feeds.is_empty() {
-            return Err(Failure::Skipped("no feed downloaded".into()));
+            return Err(Failure::Skipped("no feed downloaded yet".into()));
         }
         // Rule 9.
-        let skip: HashSet<String> = input
-            .settings
+        let settings = &input.settings;
+        let skip: HashSet<String> = settings
             .urls
             .allowlist
             .iter()
+            .chain(&settings.phishing.protected_domains)
+            .chain(settings.phishing.brands.iter().flat_map(|b| &b.domains))
             .chain(input.local_domains.iter())
             .filter_map(|d| normalize_domain(d).and_then(|d| registrable_domain(&d)))
             .collect();
@@ -564,6 +608,8 @@ pub trait Fetch: Send + Sync {
 
 /// How often the driver looks at the settings when nothing is due.
 pub const TICK: Duration = Duration::from_secs(15);
+/// The shortest wait between two turns of the driver.
+pub const MIN_WAIT: Duration = Duration::from_millis(250);
 
 /// Runs `book` forever: reads the settings, sends what is due, takes the
 /// answers, cancels what the book no longer waits for, and publishes the
@@ -615,7 +661,10 @@ pub async fn run(
             keep
         });
         shelf.set(lock(&book));
-        let wait = wake.map_or(TICK, |at| at.saturating_duration_since(now).min(TICK));
+        // Never a busy loop, whatever the book says is due.
+        let wait = wake
+            .map_or(TICK, |at| at.saturating_duration_since(now).min(TICK))
+            .max(MIN_WAIT);
         tokio::select! {
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Ok((id, outcome)) = joined {
@@ -644,13 +693,38 @@ pub async fn run(
     }
 }
 
+/// An error and its causes, for the log: reqwest names the cause of a
+/// failed redirect or connection only in its source.
+fn describe(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// [`Fetch`] over HTTPS.
 pub struct HttpFetch {
     client: reqwest::Client,
+    /// `https`, except in tests against a plain local server.
+    scheme: &'static str,
 }
 
 impl HttpFetch {
     pub fn new() -> Result<Self, String> {
+        Self::with_scheme("https")
+    }
+
+    /// A fetch over plain HTTP, for tests with a local server.
+    #[cfg(test)]
+    pub(crate) fn plain() -> Result<Self, String> {
+        Self::with_scheme("http")
+    }
+
+    fn with_scheme(scheme: &'static str) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .user_agent(concat!(
                 "RustPost/",
@@ -660,32 +734,34 @@ impl HttpFetch {
             .connect_timeout(Duration::from_secs(15))
             .timeout(DOWNLOAD_TIMEOUT)
             // An https:// feed never continues over plain HTTP.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
-                } else if attempt.url().scheme() != "https" {
-                    attempt.error("redirect away from https")
+                } else if attempt.url().scheme() != scheme {
+                    attempt.error(format!("redirect away from {scheme}"))
                 } else {
                     attempt.follow()
                 }
             }))
             .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { client })
+        Ok(Self { client, scheme })
     }
 
-    async fn get(client: reqwest::Client, request: Request) -> Outcome {
-        if !request.url.starts_with("https://") {
-            return Err("not an https:// URL".into());
+    async fn get(client: reqwest::Client, scheme: &'static str, request: Request) -> Outcome {
+        // The same check as the settings' (`valid_feed_url`).
+        let url = url::Url::parse(&request.url).map_err(|e| e.to_string())?;
+        if url.scheme() != scheme {
+            return Err(format!("not an {scheme}:// URL"));
         }
-        let mut builder = client.get(&request.url);
+        let mut builder = client.get(url);
         if let Some(etag) = &request.etag {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, etag);
         }
         if let Some(date) = &request.last_modified {
             builder = builder.header(reqwest::header::IF_MODIFIED_SINCE, date);
         }
-        let mut response = builder.send().await.map_err(|e| e.to_string())?;
+        let mut response = builder.send().await.map_err(|e| describe(&e))?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(Fetched::NotModified);
@@ -709,7 +785,7 @@ impl HttpFetch {
             return Err(format!("larger than {MAX_BYTES} bytes"));
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = response.chunk().await.map_err(|e| describe(&e))? {
             if body.len() + chunk.len() > MAX_BYTES {
                 return Err(format!("larger than {MAX_BYTES} bytes"));
             }
@@ -728,7 +804,7 @@ impl HttpFetch {
 
 impl Fetch for HttpFetch {
     fn fetch(&self, request: Request) -> BoxFuture<'static, Outcome> {
-        Box::pin(Self::get(self.client.clone(), request))
+        Box::pin(Self::get(self.client.clone(), self.scheme, request))
     }
 }
 
