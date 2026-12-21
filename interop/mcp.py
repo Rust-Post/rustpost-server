@@ -381,8 +381,8 @@ def test_discovery(server):
     metadata_url = f"{server.public_url}/.well-known/oauth-protected-resource/mcp"
     check(reply.status == 401 and challenge[""] == "Bearer"
           and challenge.get("resource_metadata") == metadata_url
-          and challenge.get("scope") == "mail:read" and "error" not in challenge,
-          "POST /mcp without a token is 401 and names resource_metadata and the default scope")
+          and challenge.get("scope") == " ".join(SCOPES) and "error" not in challenge,
+          "POST /mcp without a token is 401 and names resource_metadata and every scope")
     check(reply.headers.get("access-control-allow-origin") == "*"
           and "www-authenticate" in reply.headers.get("access-control-expose-headers", "").lower(),
           "the 401 can be read by a browser client of any origin")
