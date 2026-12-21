@@ -26,7 +26,11 @@ fn settings(url: &str) -> Settings {
     };
     settings.rspamd.breaker.failures = 2;
     settings.limits.analyzer_timeout_ms = 2_000;
-    settings.limits.total_timeout_ms = 300;
+    // Ends before the analyzer's limit, and leaves the check 1,350 ms: a
+    // timeout counts when the check had at least half of that, so a
+    // runner may take up to about 700 ms to start it. With 300 ms (135 ms
+    // of slack) a slow CI runner left one timeout uncounted.
+    settings.limits.total_timeout_ms = 1_500;
     settings
 }
 
@@ -81,7 +85,7 @@ fn outside_an_analysis_the_settings_alone_decide() {
 #[test]
 fn the_settled_limit_is_within_the_total() {
     let mut settings = settings("http://127.0.0.1:1");
-    assert_eq!(settled_timeout(&settings), Duration::from_millis(270));
+    assert_eq!(settled_timeout(&settings), Duration::from_millis(1_350));
     settings.limits.total_timeout_ms = 8_000;
     assert_eq!(settled_timeout(&settings), request_timeout(&settings));
 }
