@@ -30,7 +30,8 @@ What to know:
 - **Upgrading.** Back up, then `helm upgrade rustpost <the new release's
   chart> -n mail --reset-then-reuse-values` (Helm 3.14 or later). Not
   `--reuse-values`: it keeps the old chart's defaults, its image version
-  included.
+  included. If you set `image.tag` or `image.digest` yourself, change or
+  clear it too, or the server stays on that image.
 - **One replica.** Several active nodes are not supported yet. The
   Deployment uses `Recreate`, and the volumes are `ReadWriteOnce`.
 - **Client addresses.** `service.externalTrafficPolicy: Local` (the default)

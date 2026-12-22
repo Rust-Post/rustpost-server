@@ -34,6 +34,10 @@ Only a stable version moves the image tag `latest`.
    git commit -sm "Release 0.1.0-alpha.1"
    ```
 
+   Before the commit, write the version by hand in
+   `deploy/helm/rustpost/README.md` too. That file is packed in the chart from
+   the tagged commit, so a later change does not reach the release.
+
 2. Wait until CI passes on main in both repositories.
 
 3. Tag both, the web first:
@@ -66,8 +70,7 @@ the version has one, and then that release can no longer be finished. And do not
 finish an older release after a newer one, which would move `latest` back.
 
 Once both releases are out, update the documentation: the version in
-`deploy/helm/rustpost/README.md` and `README.md` here, and in
-`rustpost-site`, whose guides download the files of one version
+`README.md` here, and in `rustpost-site`, whose guides download the files of one version
 (`grep -rn '<previous version>' content src`). They link to the release's
 files, so merge that after the release exists, not before.
 

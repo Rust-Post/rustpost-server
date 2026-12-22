@@ -30,9 +30,10 @@ What works today:
   the text, links and attachments, a Bayesian classifier that learns from
   what users move into and out of Junk, a statistical model administrators
   can train, sender reputation and campaigns, and downloaded lists of
-  dangerous links (CERT Polska's to start with). Content alone never refuses
-  a message unless an administrator turns that on. Quarantine and thresholds
-  per domain are optional ([docs/spam-engine.md](docs/spam-engine.md)), and
+  dangerous links (CERT Polska's to start with). Its score alone never
+  refuses a message unless an administrator turns that on; blocked
+  attachments, below, are a separate rule. Quarantine and thresholds per
+  domain are optional ([docs/spam-engine.md](docs/spam-engine.md)), and
   so is Rspamd ([docs/rspamd.md](docs/rspamd.md))
 - Two optional local AI models, a phishing detector and a mail classifier,
   in builds with the `onnx` feature; the published image is built without it
