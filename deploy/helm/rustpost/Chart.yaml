@@ -4,8 +4,8 @@ description: RustPost, a free and open-source mail server with webmail, calendar
 type: application
 # The chart is released with the server, under the same version; appVersion is
 # the image tag it installs by default. scripts/release.py sets both.
-version: 0.1.0
-appVersion: "edge"
+version: 0.1.0-alpha.1
+appVersion: "0.1.0-alpha.1"
 home: https://www.rustpost.org
 icon: https://www.rustpost.org/icon-192.png
 sources:

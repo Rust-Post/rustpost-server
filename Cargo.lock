@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "rp-acme"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3629,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "rp-admin-api"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3666,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "rp-antispam"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rp-mailauth",
  "rp-mime",
@@ -3676,7 +3676,7 @@ dependencies = [
 
 [[package]]
 name = "rp-blob"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3695,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "rp-bus"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rp-core",
  "tokio",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "rp-calendar"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rp-antispam",
  "rp-blob",
@@ -3724,7 +3724,7 @@ dependencies = [
 
 [[package]]
 name = "rp-classify"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3736,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "rp-contacts"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "rp-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -3765,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "rp-crypto"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3802,7 +3802,7 @@ dependencies = [
 
 [[package]]
 name = "rp-dane"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "hickory-resolver",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "rp-dav"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
  "http-body-util",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "rp-http"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "rp-ical"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "chrono",
  "jiff",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "rp-identity"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "argon2 0.6.0",
  "base64 0.22.1",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "rp-imap"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3930,7 +3930,7 @@ dependencies = [
 
 [[package]]
 name = "rp-imap-wire"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "imap-codec",
@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "rp-jmap"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "rp-mail"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4004,7 +4004,7 @@ dependencies = [
 
 [[package]]
 name = "rp-mailauth"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "rp-managesieve"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "rp-mcp"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "rp-blob",
@@ -4058,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "rp-mime"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "rp-net"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4090,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "rp-queue"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4120,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "rp-sieve"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "jiff",
  "sha2 0.10.9",
@@ -4128,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "rp-smtp"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4155,14 +4155,14 @@ dependencies = [
 
 [[package]]
 name = "rp-smtp-wire"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "smtp-proto",
 ]
 
 [[package]]
 name = "rp-spam"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "rp-store"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "rp-core",
@@ -4198,7 +4198,7 @@ dependencies = [
 
 [[package]]
 name = "rp-store-postgres"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "async-trait",
  "rp-core",
@@ -4213,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "rp-vcard"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "unicode-normalization",
@@ -4381,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "rustpost"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-trait",

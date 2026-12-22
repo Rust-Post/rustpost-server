@@ -39,7 +39,7 @@ services:
       start_period: 30s
 
   rustpost:
-    image: ${RUSTPOST_IMAGE:-public.ecr.aws/u7v0p2s3/rustpost-server:edge}
+    image: ${RUSTPOST_IMAGE:-public.ecr.aws/u7v0p2s3/rustpost-server:0.1.0-alpha.1}
     restart: unless-stopped
     # Public resolvers that pass DNSSEC records along. The server validates
     # them itself, for DANE on outgoing mail and for the admin console's
