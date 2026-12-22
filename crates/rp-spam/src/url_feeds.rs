@@ -57,8 +57,9 @@
 //!     knows, with a registrable domain: a public suffix (`com`,
 //!     `github.io`), an unknown top-level domain (`index.html`), an IP
 //!     address or a single label is never an entry, so no list can catch
-//!     a whole top-level domain. A name not spelled as its host, in
-//!     any case and with or without a final dot, is not an entry: no URL
+//!     a whole top-level domain. A name not spelled as its host, label
+//!     by label (each as its A-label or in Unicode), in any case and with
+//!     or without a final dot, is not an entry: no URL
 //!     delimiter (`victim.com?x`), escape (`vict%69m.com`), full stop of
 //!     another script (`victim。com`) or character IDNA drops.
 //! 12. A line is one host name, a hosts-file line (`0.0.0.0 host...`,
@@ -142,11 +143,15 @@ impl FeedList {
 /// known suffix, with a registrable domain.
 fn entry(text: &str) -> Option<String> {
     let host = normalize_domain(text)?;
-    // Only a name spelled as its host: a URL parser reads `victim.com?x`,
-    // `vict%69m.com`, `victim。com` or one with a soft hyphen as
-    // `victim.com`. Upper case, a final dot and A-labels stay names.
+    // Only a name spelled as its host, label by label: a URL parser reads
+    // `victim.com?x`, `vict%69m.com`, `victim。com` or one with a soft
+    // hyphen as `victim.com`. Upper case, a final dot, and each label as
+    // its A-label or in Unicode (`xn--bcher-kva.bücher.de`) stay names.
     let spelled = text.trim().trim_end_matches('.').to_lowercase();
-    if spelled != host && to_unicode(&host) != spelled {
+    let (typed, ascii): (Vec<&str>, Vec<&str>) =
+        (spelled.split('.').collect(), host.split('.').collect());
+    let same = |(typed, ascii): (&&str, &&str)| typed == ascii || to_unicode(ascii) == *typed;
+    if typed.len() != ascii.len() || !typed.iter().zip(&ascii).all(same) {
         return None;
     }
     if !known_suffix(&host) {

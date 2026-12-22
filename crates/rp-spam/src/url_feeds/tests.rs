@@ -1395,6 +1395,15 @@ fn a_plain_entry_with_url_delimiters_is_not_a_host() {
         parse_line("xn--bcher-kva.de"),
         Ok(vec!["xn--bcher-kva.de".to_owned()])
     );
+    // Each label in either form.
+    assert_eq!(
+        parse_line("xn--bcher-kva.b\u{fc}cher.de"),
+        Ok(vec!["xn--bcher-kva.xn--bcher-kva.de".to_owned()])
+    );
+    assert_eq!(
+        parse_line("b\u{fc}cher.xn--bcher-kva.de"),
+        Ok(vec!["xn--bcher-kva.xn--bcher-kva.de".to_owned()])
+    );
     assert_eq!(
         parse_line("https://B\u{fc}cher.de/login?x"),
         Ok(vec!["xn--bcher-kva.de".to_owned()])
