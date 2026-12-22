@@ -1,7 +1,8 @@
 # Content filter engine
 
-Status: in progress on branch `feature/spam-engine`. The checklist that lets
-work resume across sessions is [spam-engine-progress.md](spam-engine-progress.md).
+Status: built, and part of 0.1.0-alpha.1. Its accuracy on real mail has not
+been measured yet. What was done, and the known limitations, are in
+[spam-engine-progress.md](spam-engine-progress.md).
 
 This document extends the inbound filter of `rp-antispam` (sender
 verification, DNS blocklists, allowed and blocked senders) with content

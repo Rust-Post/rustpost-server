@@ -1,4 +1,4 @@
-RustPost is starting. It is in early development: do not trust it with real mail yet.
+RustPost is starting. It is an alpha version: do not trust it with real mail yet.
 {{- $name := include "rustpost.fullname" . }}
 
 {{- if eq .Values.setup.mode "wizard" }}

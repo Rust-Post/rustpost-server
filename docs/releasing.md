@@ -65,6 +65,12 @@ published version is never replaced, and its tag never moves.
 the version has one, and then that release can no longer be finished. And do not
 finish an older release after a newer one, which would move `latest` back.
 
+Once both releases are out, update the documentation: the version in
+`deploy/helm/rustpost/README.md` and `README.md` here, and in
+`rustpost-site`, whose guides download the files of one version
+(`grep -rn '<previous version>' content src`). They link to the release's
+files, so merge that after the release exists, not before.
+
 Do not write the release on GitHub by hand: the workflow makes it, and fails if
 one is already published.
 

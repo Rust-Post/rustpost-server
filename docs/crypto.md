@@ -944,10 +944,11 @@ first `text/plain` leaf, decoded. Parameters compare case-insensitively.
   messages whose `protection.is_encrypted()`, and must not try the parts;
   signed-only mail is indexed normally. That is the whole rule; there is
   nothing to skip today.
-- **Antispam.** The filter has no content analysis today; its signals
-  (SPF, DKIM, DMARC, blocklists, header checks) apply to encrypted mail
-  unchanged. Policy: encryption neither adds score nor exempts. When
-  content signals arrive (Bayes, ClamAV), they skip encrypted bodies and
+- **Antispam.** The sender checks (SPF, DKIM, DMARC, blocklists, header
+  checks) apply to encrypted mail unchanged. Policy: encryption neither
+  adds score nor exempts. The content filter (docs/spam-engine.md) has no
+  special case for encrypted mail yet: it analyzes the outer message, and
+  cannot see the encrypted content. Still to do: skip encrypted bodies and
   record the zero-weight test `ENCRYPTED` in `X-Spam-Status`, so the trace
   shows why nothing was scanned. Attachments inside encrypted mail reach
   the user unscanned; the reading pane says nothing extra about it (every
