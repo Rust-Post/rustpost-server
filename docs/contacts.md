@@ -578,8 +578,11 @@ Each of these:
 
 The directory row lock serialises directory changes within one
 organization. **Lock order: the `directory` row is always the last lock a
-transaction takes**, after any account rows. No path takes an account lock
-after it, so it cannot deadlock with calendar or contact transactions.
+transaction takes**, after any account rows and any `blob` rows. No path takes
+an account lock after it, so it cannot deadlock with calendar or contact
+transactions. Blob rows come just before it, in the order of their
+organization and hash: accounts share them, so the account lock does not keep
+two transactions apart (`rp-store-postgres/src/blob_changes.rs`).
 
 **Why this scales.**
 
@@ -698,7 +701,7 @@ Contacts data does not count against the mail quota in v1.
 `delete_account_contacts` that runs before the existing table loop:
 
 1. `DELETE FROM address_book_share WHERE grantee_id = $1` (shares it received). Each owner gets an `address_book` change and its book's `modseq` moves. Shares it granted end: each sharee logs `address_book_share`. This is the calendar procedure, with the same lock order.
-2. Its `contact_blob` rows drop their blob references, as expunge does.
+2. Its `contact_blob` rows drop their blob references, as expunge does. The counts change after step 3, together with those of the account's mail, queue and quarantine.
 3. `recent_recipient`, `contact_blob`, `contact_member`, `contact_token`, `contact_email`, `contact_tombstone`, `address_book_share`, `contact_card` and `address_book` join the tables deleted `WHERE account_id = $1`, in that order.
 4. Its directory entry: `directory_key` and `directory_token` rows are deleted, the entry is deleted, and a `directory_tombstone` is written with the next directory `change_seq`. This takes the directory lock last.
 

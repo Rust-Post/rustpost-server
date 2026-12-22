@@ -5,6 +5,7 @@
 //! order equals sequence order and a reader can never miss an earlier
 //! transaction that commits late, which a global sequence cannot guarantee.
 
+use crate::blob_changes::BlobChanges;
 use crate::map_err;
 use rp_core::{AccountId, BlobHash, EmailId, MailboxId, OrgId, Seq, Uid, flags, normalize_address};
 use rp_store::note::NOTES_ROLE;
@@ -30,7 +31,7 @@ fn id_err(_: uuid::Error) -> StoreError {
     StoreError::Backend("malformed id in database".into())
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -58,6 +59,19 @@ pub(crate) async fn reserve(conn: &mut Conn, account: AccountId, n: i64) -> Resu
 /// change: two sessions expunging the same message cannot both see it.
 pub(crate) async fn lock_account(conn: &mut Conn, account: AccountId) -> Result<()> {
     sqlx::query("SELECT 1 FROM account WHERE id = $1 FOR UPDATE")
+        .bind(account.to_string())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .ok_or(StoreError::NotFound("account"))?;
+    Ok(())
+}
+
+/// Holds the account row against its deletion, and nothing else, until the
+/// transaction ends: for a row that names the account without a foreign key
+/// and refers to a blob (`blob_changes`, rule 5).
+pub(crate) async fn keep_account(conn: &mut Conn, account: AccountId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM account WHERE id = $1 FOR KEY SHARE")
         .bind(account.to_string())
         .fetch_optional(&mut *conn)
         .await
@@ -838,9 +852,10 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
     }
     let was_admin = is_active_server_admin(conn, account).await?;
 
-    // As on expunge, blobs are only marked: a backup may still
-    // need them, so collection waits out a grace period.
-    let blobs = sqlx::query(
+    // The blob rows come last (`blob_changes`): first every row another
+    // transaction holds while it waits for one of them.
+    let mut blobs = BlobChanges::default();
+    let emails = sqlx::query(
         "SELECT org_id, blob_hash, COUNT(*) AS n FROM email \
          WHERE account_id = $1 GROUP BY org_id, blob_hash",
     )
@@ -848,64 +863,55 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
     .fetch_all(&mut *conn)
     .await
     .map_err(map_err)?;
-    for row in &blobs {
-        let org: String = row.try_get("org_id").map_err(map_err)?;
-        let hash: String = row.try_get("blob_hash").map_err(map_err)?;
-        let n: i64 = row.try_get("n").map_err(map_err)?;
-        sqlx::query(
-            "UPDATE blob SET refs = refs - $1, gc_after = CASE \
-             WHEN refs - $1 <= 0 THEN $2 ELSE gc_after END \
-             WHERE org_id = $3 AND hash = $4",
-        )
-        .bind(n)
-        .bind(now())
-        .bind(org)
-        .bind(hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    for row in &emails {
+        blobs.release(
+            row.try_get("org_id").map_err(map_err)?,
+            row.try_get("blob_hash").map_err(map_err)?,
+            row.try_get("n").map_err(map_err)?,
+        );
     }
 
     // Uploads hold no reference count; like upload expiry, mark
-    // bytes nothing else uses for collection.
-    sqlx::query(
-        "UPDATE blob SET gc_after = $1 WHERE refs <= 0 AND gc_after IS NULL \
-         AND (org_id, hash) IN \
-         (SELECT org_id, blob_hash FROM upload WHERE account_id = $2)",
+    // bytes nothing else uses for collection. Locked in the order
+    // `delete_expired_uploads` takes them.
+    let uploads = sqlx::query(
+        "SELECT org_id, blob_hash FROM upload WHERE account_id = $1 \
+         ORDER BY account_id, blob_hash FOR UPDATE",
     )
-    .bind(now())
     .bind(account.to_string())
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(map_err)?;
+    for row in &uploads {
+        blobs.upload_gone(
+            row.try_get("org_id").map_err(map_err)?,
+            row.try_get("blob_hash").map_err(map_err)?,
+            None,
+        );
+    }
 
     // Queued outbound mail goes too: a deleted account sends
     // nothing more. Unfinished messages still hold a blob
-    // reference each; finished ones released theirs already.
+    // reference each; finished ones released theirs already. The rows
+    // are locked first, as `finish_delivery` does, so a message it finishes
+    // meanwhile is not released twice; and in the order of `purge_queue`,
+    // so whoever has a message has its recipients and events.
     let queued = sqlx::query(
-        "SELECT org_id, blob_hash, COUNT(*) AS n FROM queue_message \
-         WHERE account_id = $1 AND done_at IS NULL GROUP BY org_id, blob_hash",
+        "SELECT org_id, blob_hash, done_at IS NULL AS unfinished FROM queue_message \
+         WHERE account_id = $1 ORDER BY id FOR UPDATE",
     )
     .bind(account.to_string())
     .fetch_all(&mut *conn)
     .await
     .map_err(map_err)?;
     for row in &queued {
-        let org: String = row.try_get("org_id").map_err(map_err)?;
-        let hash: String = row.try_get("blob_hash").map_err(map_err)?;
-        let n: i64 = row.try_get("n").map_err(map_err)?;
-        sqlx::query(
-            "UPDATE blob SET refs = refs - $1, gc_after = CASE \
-             WHEN refs - $1 <= 0 THEN $2 ELSE gc_after END \
-             WHERE org_id = $3 AND hash = $4",
-        )
-        .bind(n)
-        .bind(now())
-        .bind(org)
-        .bind(hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
+        if row.try_get("unfinished").map_err(map_err)? {
+            blobs.release(
+                row.try_get("org_id").map_err(map_err)?,
+                row.try_get("blob_hash").map_err(map_err)?,
+                1,
+            );
+        }
     }
     for table in ["delivery_event", "queue_rcpt"] {
         let sql = format!(
@@ -918,42 +924,35 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
             .await
             .map_err(map_err)?;
     }
+    sqlx::query("DELETE FROM queue_message WHERE account_id = $1")
+        .bind(account.to_string())
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
 
     // Held messages of the account go with it, releasing their blob
     // references, and so do its spam preferences (docs/spam-engine.md 9).
+    // What this deletes is what it releases: a message taken out meanwhile
+    // released its own.
     let held = sqlx::query(
-        "SELECT org_id, blob_hash, COUNT(*) AS n FROM spam_quarantine \
-         WHERE account_id = $1 GROUP BY org_id, blob_hash",
+        "DELETE FROM spam_quarantine WHERE account_id = $1 RETURNING org_id, blob_hash",
     )
     .bind(account.to_string())
     .fetch_all(&mut *conn)
     .await
     .map_err(map_err)?;
     for row in &held {
-        let org: String = row.try_get("org_id").map_err(map_err)?;
-        let hash: String = row.try_get("blob_hash").map_err(map_err)?;
-        let n: i64 = row.try_get("n").map_err(map_err)?;
-        sqlx::query(
-            "UPDATE blob SET refs = refs - $1, gc_after = CASE \
-             WHEN refs - $1 <= 0 THEN $2 ELSE gc_after END \
-             WHERE org_id = $3 AND hash = $4",
-        )
-        .bind(n)
-        .bind(now())
-        .bind(org)
-        .bind(hash)
+        blobs.release(
+            row.try_get("org_id").map_err(map_err)?,
+            row.try_get("blob_hash").map_err(map_err)?,
+            1,
+        );
+    }
+    sqlx::query("DELETE FROM spam_user_pref WHERE account_id = $1")
+        .bind(account.to_string())
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    }
-    for table in ["spam_quarantine", "spam_user_pref"] {
-        let sql = format!("DELETE FROM {table} WHERE account_id = $1");
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(account.to_string())
-            .execute(&mut *conn)
-            .await
-            .map_err(map_err)?;
-    }
 
     crate::calendar::delete_account_calendars(conn, account).await?;
     // docs/crypto.md 2.5: in this order, and WKD stops answering for the
@@ -973,15 +972,16 @@ pub async fn delete_account(conn: &mut Conn, account: AccountId) -> Result<()> {
             .await
             .map_err(map_err)?;
     }
-    crate::contacts::delete_account_contacts(conn, account).await?;
+    // Applies the blob changes too, before the directory lock.
+    crate::contacts::delete_account_contacts(conn, account, blobs).await?;
 
     // Every table with a foreign key to `account` must be here,
     // and tables keyed by account without one (queue_message).
     // A table added since must also let a node from before it delete the
     // account (ON DELETE CASCADE, as email_sending and oauth_grant have):
     // that node's list does not name it.
+    // The queue's went above.
     for table in [
-        "queue_message",
         "upload",
         "mail_identity",
         "email_sending",
@@ -1632,12 +1632,21 @@ pub(crate) async fn charge_quota(
 }
 
 pub async fn deliver(conn: &mut Conn, email: NewEmail) -> Result<Delivered> {
-    deliver_to(conn, email, false).await
+    let mut blobs = BlobChanges::default();
+    let delivered = deliver_to(conn, email, false, &mut blobs).await?;
+    blobs.apply(conn, now()).await?;
+    Ok(delivered)
 }
 
-/// [`deliver`], and with `note` into the notes folder too: only
-/// `write_note` passes it (docs/virtual-folders.md 2, rule 1).
-pub(crate) async fn deliver_to(conn: &mut Conn, email: NewEmail, note: bool) -> Result<Delivered> {
+/// [`deliver`] as a part of a larger transaction, which applies `blobs` at
+/// its end. With `note`, into the notes folder too: only `write_note` passes
+/// it (docs/virtual-folders.md 2, rule 1).
+pub(crate) async fn deliver_to(
+    conn: &mut Conn,
+    email: NewEmail,
+    note: bool,
+    blobs: &mut BlobChanges,
+) -> Result<Delivered> {
     let account = email.account_id;
     let mut extra = email.extra_mailboxes.clone();
     extra.sort_unstable();
@@ -1711,18 +1720,11 @@ pub(crate) async fn deliver_to(conn: &mut Conn, email: NewEmail, note: bool) -> 
     .await
     .map_err(map_err)?;
 
-    sqlx::query(
-        "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
-         VALUES ($1, $2, $3, 1, 'raw', NULL) \
-         ON CONFLICT (org_id, hash) \
-         DO UPDATE SET refs = blob.refs + 1, gc_after = NULL",
-    )
-    .bind(email.org_id.to_string())
-    .bind(&email.blob_hash.0)
-    .bind(email.size as i64)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
+    blobs.take(
+        email.org_id.to_string(),
+        email.blob_hash.0.clone(),
+        email.size as i64,
+    );
 
     if email.imip {
         // The iMIP worker picks it up (docs/calendar.md section 6.5).
@@ -1854,6 +1856,7 @@ pub async fn expunge(
 
     let mut seq = reserve(conn, account, targets.len() as i64).await?;
     let mut expunged = Vec::with_capacity(targets.len());
+    let mut blobs = BlobChanges::default();
     for row in targets {
         sqlx::query(
             "DELETE FROM mailbox_message \
@@ -1912,19 +1915,7 @@ pub async fn expunge(
                 .execute(&mut *conn)
                 .await
                 .map_err(map_err)?;
-            // The blob is only marked: a backup may still need it,
-            // so collection waits out a grace period.
-            sqlx::query(
-                "UPDATE blob SET refs = refs - 1, gc_after = CASE \
-                 WHEN refs - 1 <= 0 THEN $1 ELSE gc_after END \
-                 WHERE org_id = $2 AND hash = $3",
-            )
-            .bind(now())
-            .bind(org)
-            .bind(&row.blob_hash.0)
-            .execute(&mut *conn)
-            .await
-            .map_err(map_err)?;
+            blobs.release(org, row.blob_hash.0.clone(), 1);
             sqlx::query("UPDATE account SET quota_used = quota_used - $1 WHERE id = $2")
                 .bind(row.size as i64)
                 .bind(account.to_string())
@@ -1938,6 +1929,7 @@ pub async fn expunge(
         expunged.push(row.uid);
         seq += 1;
     }
+    blobs.apply(conn, now()).await?;
     Ok(expunged)
 }
 
@@ -2595,7 +2587,13 @@ async fn remove_placement(
 }
 
 /// Deletes an email and gives back its blob reference and quota.
-async fn drop_email(conn: &mut Conn, account: AccountId, email: EmailId, seq: Seq) -> Result<()> {
+async fn drop_email(
+    conn: &mut Conn,
+    account: AccountId,
+    email: EmailId,
+    seq: Seq,
+    blobs: &mut BlobChanges,
+) -> Result<()> {
     let Some(row) = sqlx::query(
         "DELETE FROM email WHERE account_id = $1 AND id = $2 \
          RETURNING org_id, blob_hash, size",
@@ -2617,18 +2615,7 @@ async fn drop_email(conn: &mut Conn, account: AccountId, email: EmailId, seq: Se
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
-    // As in expunge: the blob is only marked, for backups.
-    sqlx::query(
-        "UPDATE blob SET refs = refs - 1, gc_after = CASE \
-         WHEN refs - 1 <= 0 THEN $1 ELSE gc_after END \
-         WHERE org_id = $2 AND hash = $3",
-    )
-    .bind(now())
-    .bind(org)
-    .bind(hash)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
+    blobs.release(org, hash, 1);
     sqlx::query("UPDATE account SET quota_used = quota_used - $1 WHERE id = $2")
         .bind(size)
         .bind(account.to_string())
@@ -2645,6 +2632,7 @@ async fn release_email(
     account: AccountId,
     email: EmailId,
     seq: Seq,
+    blobs: &mut BlobChanges,
 ) -> Result<()> {
     let remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mailbox_message WHERE account_id = $1 AND email_id = $2",
@@ -2655,7 +2643,7 @@ async fn release_email(
     .await
     .map_err(map_err)?;
     if remaining == 0 {
-        drop_email(conn, account, email, seq).await
+        drop_email(conn, account, email, seq, blobs).await
     } else {
         log_change(conn, account, seq, "email", email, "u").await
     }
@@ -2667,6 +2655,7 @@ async fn clone_email(
     account: AccountId,
     source: EmailId,
     id: EmailId,
+    blobs: &mut BlobChanges,
 ) -> Result<()> {
     let row =
         sqlx::query("SELECT org_id, blob_hash, size FROM email WHERE account_id = $1 AND id = $2")
@@ -2705,12 +2694,7 @@ async fn clone_email(
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
-    sqlx::query("UPDATE blob SET refs = refs + 1 WHERE org_id = $1 AND hash = $2")
-        .bind(org)
-        .bind(hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
+    blobs.take(org, hash, size);
     log_change(conn, account, id, "email", id, "c").await
 }
 
@@ -2741,6 +2725,7 @@ pub async fn copy_messages(
         return Err(refused(Refusal::NoMailbox));
     }
     let mut pairs = Vec::with_capacity(uids.len());
+    let mut blobs = BlobChanges::default();
     for uid in uids {
         let Some(row) = message_by_uid(conn, account, from, uid).await? else {
             continue;
@@ -2749,7 +2734,7 @@ pub async fn copy_messages(
         // into the same place has to be an email of its own.
         let email = if uid_in(conn, account, to, row.email_id).await?.is_some() {
             let id = next_seq(conn, account).await?;
-            clone_email(conn, account, row.email_id, id).await?;
+            clone_email(conn, account, row.email_id, id, &mut blobs).await?;
             id
         } else {
             row.email_id
@@ -2765,6 +2750,7 @@ pub async fn copy_messages(
     if !pairs.is_empty() {
         log_mailboxes(conn, account, vec![to]).await?;
     }
+    blobs.apply(conn, now()).await?;
     Ok(pairs)
 }
 
@@ -2896,6 +2882,20 @@ pub async fn destroy_emails(
     account: AccountId,
     emails: Vec<EmailId>,
 ) -> Result<Vec<EmailId>> {
+    let mut blobs = BlobChanges::default();
+    let destroyed = destroy_emails_with(conn, account, emails, &mut blobs).await?;
+    blobs.apply(conn, now()).await?;
+    Ok(destroyed)
+}
+
+/// [`destroy_emails`] as a part of a larger transaction, which applies
+/// `blobs` at its end.
+pub(crate) async fn destroy_emails_with(
+    conn: &mut Conn,
+    account: AccountId,
+    emails: Vec<EmailId>,
+    blobs: &mut BlobChanges,
+) -> Result<Vec<EmailId>> {
     lock_account(conn, account).await?;
     let mut destroyed = Vec::with_capacity(emails.len());
     let mut touched = Vec::new();
@@ -2917,7 +2917,7 @@ pub async fn destroy_emails(
             .await?;
             touched.push(placement.mailbox_id);
         }
-        drop_email(conn, account, id, seq).await?;
+        drop_email(conn, account, id, seq, blobs).await?;
         destroyed.push(id);
     }
     log_mailboxes(conn, account, touched).await?;
@@ -3405,9 +3405,10 @@ pub async fn destroy_mailbox(
         .execute(&mut *conn)
         .await
         .map_err(map_err)?;
+    let mut blobs = BlobChanges::default();
     for email in held {
         let seq = next_seq(conn, account).await?;
-        release_email(conn, account, email, seq).await?;
+        release_email(conn, account, email, seq, &mut blobs).await?;
     }
     // The name stays subscribed without its mailbox (see migration 0017).
     if keep_subscription && current.subscribed {
@@ -3426,7 +3427,8 @@ pub async fn destroy_mailbox(
             .map_err(map_err)?;
     }
     let seq = next_seq(conn, account).await?;
-    log_change(conn, account, seq, "mailbox", id, "d").await
+    log_change(conn, account, seq, "mailbox", id, "d").await?;
+    blobs.apply(conn, now()).await
 }
 
 pub async fn changes_since(
@@ -3493,6 +3495,19 @@ async fn trace(conn: &mut Conn, event: &rp_store::DeliveryEvent) -> Result<()> {
 }
 
 pub async fn enqueue(conn: &mut Conn, message: rp_store::NewQueuedMessage) -> Result<()> {
+    let mut blobs = BlobChanges::default();
+    enqueue_with(conn, message, &mut blobs).await?;
+    blobs.apply(conn, now()).await
+}
+
+/// [`enqueue`] as a part of a larger transaction, which applies `blobs` at
+/// its end.
+pub(crate) async fn enqueue_with(
+    conn: &mut Conn,
+    message: rp_store::NewQueuedMessage,
+    blobs: &mut BlobChanges,
+) -> Result<()> {
+    keep_account(conn, message.account_id).await?;
     sqlx::query(
         "INSERT INTO queue_message (id, org_id, account_id, blob_hash, size, \
          mail_from, created_at, expires_at, done_at) \
@@ -3532,18 +3547,11 @@ pub async fn enqueue(conn: &mut Conn, message: rp_store::NewQueuedMessage) -> Re
         };
         trace(conn, &event).await?;
     }
-    sqlx::query(
-        "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
-         VALUES ($1, $2, $3, 1, 'raw', NULL) \
-         ON CONFLICT (org_id, hash) \
-         DO UPDATE SET refs = blob.refs + 1, gc_after = NULL",
-    )
-    .bind(message.org_id.to_string())
-    .bind(&message.blob_hash.0)
-    .bind(message.size as i64)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?;
+    blobs.take(
+        message.org_id.to_string(),
+        message.blob_hash.0.clone(),
+        message.size as i64,
+    );
     Ok(())
 }
 
@@ -3759,6 +3767,13 @@ pub async fn delivery_events(
 pub async fn purge_queue(conn: &mut Conn, before: i64) -> Result<u64> {
     const FINISHED: &str =
         "SELECT id FROM queue_message WHERE done_at IS NOT NULL AND done_at < $1";
+    // The messages first, in the order `delete_account` takes them.
+    let sql = format!("{FINISHED} ORDER BY id FOR UPDATE");
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(before)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
     for table in ["delivery_event", "queue_rcpt"] {
         let statement = format!("DELETE FROM {table} WHERE message_id IN ({FINISHED})");
         sqlx::query(sqlx::AssertSqlSafe(statement))
@@ -4076,30 +4091,39 @@ pub async fn reference_upload(
 }
 
 pub async fn delete_expired_uploads(conn: &mut Conn, now: i64) -> Result<u64> {
-    let expired = sqlx::query(
-        "SELECT org_id, blob_hash, size FROM upload WHERE expires_at <= $1 \
-         AND (email_id IS NULL OR NOT EXISTS (SELECT 1 FROM email e \
-         WHERE e.account_id = upload.account_id AND e.id = upload.email_id))",
-    )
-    .bind(now)
-    .fetch_all(&mut *conn)
-    .await
-    .map_err(map_err)?;
     // An upload is kept while the email built from it exists.
-    let removed = sqlx::query(
-        "DELETE FROM upload WHERE expires_at <= $1 \
+    const EXPIRED: &str = "expires_at <= $1 \
          AND (email_id IS NULL OR NOT EXISTS (SELECT 1 FROM email e \
-         WHERE e.account_id = upload.account_id AND e.id = upload.email_id))",
-    )
-    .bind(now)
-    .execute(&mut *conn)
-    .await
-    .map_err(map_err)?
-    .rows_affected();
-    for row in expired {
-        let org: String = row.try_get("org_id").map_err(map_err)?;
-        let hash: String = row.try_get("blob_hash").map_err(map_err)?;
-        let size: i64 = row.try_get("size").map_err(map_err)?;
+         WHERE e.account_id = upload.account_id AND e.id = upload.email_id))";
+    // Locked in the order `delete_account` takes them, and only then
+    // deleted, by a statement that sees what others did to them until now:
+    // renewed them, or built an email from them.
+    let sql = format!(
+        "SELECT account_id, blob_hash FROM upload WHERE {EXPIRED} \
+         ORDER BY account_id, blob_hash FOR UPDATE"
+    );
+    let (accounts, hashes): (Vec<String>, Vec<String>) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)?
+        .into_iter()
+        .unzip();
+    let sql = format!(
+        "DELETE FROM upload WHERE (account_id, blob_hash) IN \
+         (SELECT * FROM UNNEST($2::TEXT[], $3::TEXT[])) AND {EXPIRED} \
+         RETURNING org_id, blob_hash, size"
+    );
+    let removed: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(now)
+        .bind(accounts)
+        .bind(hashes)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_err)?;
+    let count = removed.len() as u64;
+    let mut blobs = BlobChanges::default();
+    for (org, hash, size) in removed {
         // Bytes another upload still names stay. Otherwise they
         // wait for collection like those of an expunged email,
         // unless an email has the very same bytes.
@@ -4112,25 +4136,12 @@ pub async fn delete_expired_uploads(conn: &mut Conn, now: i64) -> Result<u64> {
         .fetch_optional(&mut *conn)
         .await
         .map_err(map_err)?;
-        if other.is_some() {
-            continue;
+        if other.is_none() {
+            blobs.upload_gone(org, hash, Some(size));
         }
-        sqlx::query(
-            "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
-             VALUES ($1, $2, $3, 0, 'raw', $4) \
-             ON CONFLICT (org_id, hash) DO UPDATE SET gc_after = CASE \
-             WHEN blob.refs <= 0 THEN COALESCE(blob.gc_after, $4) \
-             ELSE blob.gc_after END",
-        )
-        .bind(&org)
-        .bind(&hash)
-        .bind(size)
-        .bind(now)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
     }
-    Ok(removed)
+    blobs.apply(conn, now).await?;
+    Ok(count)
 }
 
 pub async fn create_submission(

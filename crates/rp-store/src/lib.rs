@@ -1103,7 +1103,7 @@ pub trait Store: Send + Sync + 'static {
 
     /// Adds a message to the outbound queue with every recipient pending,
     /// takes a reference on its blob and traces a `queued` event per
-    /// recipient, all in one transaction.
+    /// recipient, all in one transaction. `NotFound` if the account is gone.
     async fn enqueue(&self, message: NewQueuedMessage) -> Result<()>;
     /// Leases up to `limit` due recipients to `lease_owner` until
     /// `lease_until`. A recipient is due when it is pending and its next

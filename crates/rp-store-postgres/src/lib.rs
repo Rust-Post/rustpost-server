@@ -18,6 +18,9 @@ mod antispam_ops;
 mod attachments;
 #[cfg(test)]
 mod attachments_tests;
+mod blob_changes;
+#[cfg(test)]
+mod blob_changes_tests;
 mod blob_refs;
 mod calendar;
 mod contacts;

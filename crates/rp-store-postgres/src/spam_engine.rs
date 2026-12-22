@@ -1,7 +1,7 @@
 //! The SQL behind [`rp_store::SpamEngineStore`] (docs/spam-engine.md 9):
 //! settings, policies, quarantine, disagreements and jobs.
 
-use crate::{PostgresStore, map_err};
+use crate::{PostgresStore, map_err, ops};
 use async_trait::async_trait;
 use rp_core::{AccountId, BlobHash};
 use rp_store::spam::{JOB_CANCELLED, JOB_QUEUED, JOB_RUNNING};
@@ -244,6 +244,7 @@ impl SpamEngineStore for PostgresStore {
 
     async fn add_quarantine(&self, entry: QuarantineRecord) -> Result<()> {
         write!(self, |c| async move {
+            ops::keep_account(c, entry.account).await?;
             sqlx::query(
                 "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
                  VALUES ($1, $2, $3, 1, 'raw', NULL) ON CONFLICT (org_id, hash) \
