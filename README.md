@@ -7,8 +7,6 @@ install and can grow from a single server to a cluster.
 RustPost is free software under the AGPL. There is no paid edition, no user
 limit and no license key.
 
-"RustPost" is a working name and may change.
-
 ## Status
 
 **It works, but it still needs testing and may have bugs.** There are no
