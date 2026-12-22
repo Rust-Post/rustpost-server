@@ -93,6 +93,10 @@ impl SpamParts {
             )),
             Err(error) => tracing::warn!(%error, "no DNS resolver: URL DNS lists are off"),
         }
+        // Downloaded lists of dangerous hosts (urls.feeds): the loop below
+        // downloads them, the analyzer reads what it published.
+        let feed_shelf = Arc::new(rp_spam::url_feeds::Shelf::default());
+        analyzers.push(rp_spam::url_feeds(feed_shelf.clone()));
         analyzers.push(Arc::new(rp_spam::reputation::ReputationAnalyzer::new(
             reputation.clone(),
         )));
@@ -244,6 +248,27 @@ impl SpamParts {
         loops.push(Loop::new("model reload", move || {
             reload_loop(reload.clone())
         }));
+        match rp_spam::url_feeds::HttpFetch::new() {
+            Ok(fetch) => {
+                let fetch: Arc<dyn rp_spam::url_feeds::Fetch> = Arc::new(fetch);
+                let book = Arc::new(std::sync::Mutex::new(rp_spam::url_feeds::FeedBook::new()));
+                let engine = engine.clone();
+                loops.push(Loop::new("url feeds", move || {
+                    let (book, fetch, shelf, engine) = (
+                        book.clone(),
+                        fetch.clone(),
+                        feed_shelf.clone(),
+                        engine.clone(),
+                    );
+                    async move {
+                        rp_spam::url_feeds::run(book, fetch, shelf, move || engine.settings().0)
+                            .await;
+                        Ok(())
+                    }
+                }));
+            }
+            Err(error) => tracing::warn!(%error, "no HTTP client: URL feeds are off"),
+        }
         Ok(Self {
             runtime,
             classify,

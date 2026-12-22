@@ -220,6 +220,9 @@ pub enum Reason {
     Score,
     /// The administrator's list of blocked senders.
     Blocked,
+    /// The content filter found a link on a downloaded list of dangerous
+    /// hosts (`rp_spam::url_feeds`). Never the inbound filter's own reason.
+    UrlFeed,
 }
 
 impl Reason {
@@ -231,6 +234,7 @@ impl Reason {
             Reason::Dnsbl => "dnsbl",
             Reason::Score => "score",
             Reason::Blocked => "blocked",
+            Reason::UrlFeed => "url-feed",
         }
     }
 }
@@ -413,6 +417,8 @@ pub(crate) mod tests {
         assert_eq!(value(verdict(Action::Accept, None, 1.3)), 2);
         assert_eq!(value(verdict(Action::Accept, None, 4.9)), 4);
         assert_eq!(value(verdict(Action::Junk, Some(Reason::Score), 5.0)), 6);
+        // A link on a downloaded list is as definite as a DMARC failure.
+        assert_eq!(value(verdict(Action::Junk, Some(Reason::UrlFeed), 4.5)), 10);
         assert_eq!(value(verdict(Action::Junk, Some(Reason::Score), 7.6)), 8);
         assert_eq!(value(verdict(Action::Junk, Some(Reason::Score), 50.0)), 9);
         assert_eq!(

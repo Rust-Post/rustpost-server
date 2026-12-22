@@ -273,6 +273,59 @@ What keeps the heuristics quiet on ordinary mail (`heuristics.rs`):
   older question never replaces a newer one, even after the newer one
   was evicted.
 
+### url-feeds (Cpu)
+
+`URL_FEED_JUNK` 4.5 (and junk at least, section 6), `URL_FEED` 4.0; both
+in the `url-list` group with `URL_BLOCKLISTED` and `URL_DNSBL`.
+
+Lists of dangerous host names that are published as files, not as DNS
+zones, such as CERT Polska's (`https://hole.cert.pl/domains/v2/domains.txt`,
+on by default). Each entry of `urls.feeds` has a `name`, an `https://`
+`url`, `enabled`, an `action` (`junk`: `URL_FEED_JUNK`; `score`:
+`URL_FEED`) and `refreshMinutes` (15–1440, default 60); at most 10.
+
+- Every node downloads each enabled feed itself (a conditional GET with
+  the last list's `ETag` and `Last-Modified`), at most 32 MiB and
+  1,000,000 entries in 60 s, and keeps it in memory: about 10 MB for
+  CERT Polska's 130,000 names. Lists are not kept across restarts: after
+  a start, links are not matched until the first download ends, a few
+  seconds. Nodes may briefly hold different versions of a list.
+  A download follows at most five redirects, all on the feed's own
+  scheme, host and port. Logged errors never carry the feed's URL, which
+  may hold an access token; the log names the feed.
+- A failed download (an error status, a timeout, too large, or a file
+  that is not a list: no entry, or fewer than half of the lines are
+  entries) keeps the last good list. The next try is one minute later,
+  doubling, at most `refreshMinutes`. A list less than half the size of
+  the one held is refused, as a failure, until a second download brings
+  the same list; it is then taken and logged as a warning. A list held is
+  never too old to use.
+- A line is a host name, a hosts-file line (`0.0.0.0 host...`, every
+  name) or an `http(s)://` URL; `#` and `!` start comment lines, and `#`
+  anywhere ends a line. A name must be spelled as its host, in any
+  script and case: one a URL parser or IDNA would turn into another name
+  (`victim.com?x`, `vict%69m.com`, `victim。com`) is not an entry. Only
+  host names under a
+  suffix the Public Suffix List knows are entries: never a public suffix,
+  an unknown top-level domain, an IP address or a single label.
+- A link matches an entry equal to its host or to a parent domain of it.
+  Links to IP addresses, allowlisted domains and the server's own domains
+  never match. An entry that is itself a protected or brand registrable
+  domain (`google.com`) never matches; a host under one
+  (`evil-tenant.sharepoint.com`) does. A feed disabled in the settings
+  stops matching at once.
+- Like every content analyzer, it sees the first `limits.maxUrls` links
+  only.
+- Sieve's `spamtest` sees a Junk with reason `url-feed` as definite (10),
+  like a DMARC failure. When Rspamd decides the content score (`rspamd`
+  mode, `shadow` with Rspamd primary, or `hybrid` falling back to it),
+  feeds junk nothing.
+- The status of a download is only in the log (`URL feed downloaded`,
+  `URL feed download failed; keeping the last list`).
+- The scheduling rules (one request per feed, deadlines, stale answers)
+  are in `url_feeds.rs`, kept by `FeedBook`, which does no I/O and is
+  tested by a model test.
+
 ### bayes (Io, Phase 3)
 
 `BAYES_SPAM` 4.0 and `BAYES_HAM` −2.0, scaled by confidence.
@@ -623,6 +676,12 @@ signal per Rspamd symbol not suppressed. See section 7.
 4. `total ≥ policy.quarantineThreshold` (if set): quarantine.
 5. `total ≥ policy.junkThreshold`: junk.
 6. Otherwise inbox.
+
+A counted `URL_FEED_JUNK` signal (a link on a downloaded list whose action
+is `junk`, see "url-feeds" in section 5) makes junk the least the
+recipient gets, with reason `url-feed`, as an auth policy's junk does in
+step 2: content that asks for more (quarantine, or reject with
+`contentReject`) still gets it. A signal only observed does not count.
 
 Policy is the global settings, overridden by the recipient domain's policy
 (`spam_domain_policy`), adjusted by the user's preference

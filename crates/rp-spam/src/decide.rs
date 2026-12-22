@@ -11,8 +11,12 @@
 //!    Junk.
 //! 4. A user's preference only moves that user's thresholds within what
 //!    the domain allows, and never produces a refusal.
+//! 5. A counted `URL_FEED_JUNK` signal (a link on a downloaded list whose
+//!    action is Junk, crate::url_feeds) means Junk at least, with reason
+//!    `url-feed`, whatever the thresholds. An observed-only signal does
+//!    not; one that lost to its correlation group still does.
 
-use crate::score::ContentScore;
+use crate::score::{ContentScore, Suppressed};
 use crate::settings::Settings;
 use rp_antispam::{Action, Reason, Verdict};
 use serde::{Deserialize, Serialize};
@@ -211,6 +215,17 @@ pub struct Decision {
     pub policy: Policy,
 }
 
+/// The reason of a Junk decision made by a downloaded list (rule 5).
+pub const URL_FEED_REASON: &str = "url-feed";
+
+/// Rule 5: a `URL_FEED_JUNK` signal that is not only observed.
+fn feed_junk(content: &ContentScore) -> bool {
+    content
+        .signals
+        .iter()
+        .any(|s| s.rule == "URL_FEED_JUNK" && s.suppressed != Some(Suppressed::Observe))
+}
+
 pub fn decide(auth: &Verdict, content: Option<&ContentScore>, policy: &Policy) -> Decision {
     let content_score = content.map_or(0.0, |c| c.score);
     let decision = |disposition, reason, total| Decision {
@@ -240,6 +255,8 @@ pub fn decide(auth: &Verdict, content: Option<&ContentScore>, policy: &Policy) -
     }
     let floor = match (auth.action, auth.reason) {
         (Action::Junk, Some(reason)) if reason != Reason::Score => Some(reason.as_str()),
+        // Rule 5.
+        _ if content.is_some_and(feed_junk) => Some(URL_FEED_REASON),
         _ => None,
     };
     let quarantine = policy.quarantine_threshold.filter(|q| total >= *q);

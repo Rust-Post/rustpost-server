@@ -1698,6 +1698,10 @@ fn engine_verdict(
     };
     verdict.reason = match (verdict.action, auth.reason) {
         (Action::Accept, _) => None,
+        // The content filter's own definite reason (rp_spam decide rule 5).
+        (Action::Junk, _) if decision.reason == rp_spam::decide::URL_FEED_REASON => {
+            Some(Reason::UrlFeed)
+        }
         (_, Some(reason)) if reason != Reason::Score && auth.action == verdict.action => {
             Some(reason)
         }
@@ -1923,6 +1927,43 @@ mod tests {
     use rp_blob::FsBlobStore;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpStream;
+
+    #[test]
+    fn a_downloaded_list_junk_reaches_sieve_as_definite() {
+        // rp_spam decide rule 5: Junk below the threshold, reason url-feed.
+        let auth = rp_antispam::decide(
+            &rp_antispam::Scoring::default(),
+            rp_antispam::Facts {
+                auth: rp_antispam::AuthResults::temp_error(),
+                listings: Vec::new(),
+                rule: None,
+                helo: rp_antispam::Helo::Resolves,
+                has_date: true,
+                has_message_id: true,
+                has_from: true,
+            },
+        );
+        let settings = rp_spam::Settings::default();
+        let decision = rp_spam::Decision {
+            disposition: rp_spam::Disposition::Junk,
+            reason: rp_spam::decide::URL_FEED_REASON,
+            auth_score: 0.0,
+            content_score: 4.5,
+            total: 4.5,
+            policy: rp_spam::decide::policy(5.0, 12.0, &settings, None, None),
+        };
+        let verdict = engine_verdict(&auth, &decision);
+        assert_eq!(verdict.action, Action::Junk);
+        assert_eq!(verdict.reason, Some(Reason::UrlFeed));
+        assert_eq!(verdict.spamtest(5.0, 12.0).0, 10);
+        // Any other content Junk stays a score.
+        let score = rp_spam::Decision {
+            reason: "score",
+            total: 6.0,
+            ..decision
+        };
+        assert_eq!(engine_verdict(&auth, &score).reason, Some(Reason::Score));
+    }
 
     struct Server {
         _dir: tempfile::TempDir,

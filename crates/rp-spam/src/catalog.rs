@@ -85,8 +85,8 @@ pub struct RuleDef {
 }
 
 /// The analyzers, in the order the console lists them.
-pub const ANALYZERS: [&str; 9] = [
-    HEURISTICS, URLS, URL_LISTS, BAYES, ML, CAMPAIGN, REPUTATION, RSPAMD, LLM,
+pub const ANALYZERS: [&str; 10] = [
+    HEURISTICS, URLS, URL_LISTS, URL_FEEDS, BAYES, ML, CAMPAIGN, REPUTATION, RSPAMD, LLM,
 ];
 
 pub const HEURISTICS: &str = "heuristics";
@@ -94,6 +94,8 @@ pub const URLS: &str = "urls";
 /// The DNS lists of link domains (`urls.dnsbl`): the only part of the URL
 /// checks that waits on the network, so it is an analyzer of its own.
 pub const URL_LISTS: &str = "url-lists";
+/// The downloaded lists of dangerous hosts (`urls.feeds`, crate::url_feeds).
+pub const URL_FEEDS: &str = "url-feeds";
 pub const BAYES: &str = "bayes";
 pub const ML: &str = "ml";
 pub const CAMPAIGN: &str = "campaign";
@@ -515,6 +517,22 @@ pub static RULES: &[RuleDef] = &[
         4.0,
         Some("url-list"),
         "a link goes to a domain or address on a URL blocklist",
+    ),
+    rule(
+        "URL_FEED_JUNK",
+        URL_FEEDS,
+        C::Url,
+        4.5,
+        Some("url-list"),
+        "a link goes to a host on a downloaded list of dangerous sites; Junk at least",
+    ),
+    rule(
+        "URL_FEED",
+        URL_FEEDS,
+        C::Url,
+        4.0,
+        Some("url-list"),
+        "a link goes to a host on a downloaded list of suspicious sites",
     ),
     rule(
         "URL_ALLOWLISTED",

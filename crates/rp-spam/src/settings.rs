@@ -199,10 +199,53 @@ pub struct UrlList {
     pub ips: bool,
 }
 
+/// What a link on a downloaded list does to a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedAction {
+    /// Junk at least, whatever the score (`URL_FEED_JUNK`).
+    #[default]
+    Junk,
+    /// Only the rule's weight (`URL_FEED`).
+    Score,
+}
+
+/// A list of dangerous host names the server downloads over HTTPS and
+/// matches links against (crate::url_feeds).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UrlFeed {
+    /// Shown in traces and logs.
+    pub name: String,
+    /// `https://` only: an entry injected on the way would send someone's
+    /// mail to Junk.
+    pub url: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: FeedAction,
+    /// How often it is downloaded again.
+    #[serde(default = "default_refresh_minutes")]
+    pub refresh_minutes: u32,
+}
+
+fn default_refresh_minutes() -> u32 {
+    60
+}
+
+/// The feed every installation starts with: CERT Polska's list of
+/// phishing and scam domains, curated by a national CERT.
+pub const CERT_POLSKA_FEED: &str = "https://hole.cert.pl/domains/v2/domains.txt";
+
+/// The most feeds the settings may name.
+pub const MAX_FEEDS: usize = 10;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Urls {
     pub dnsbl: Vec<UrlList>,
+    /// Downloaded lists of dangerous host names.
+    pub feeds: Vec<UrlFeed>,
     /// Registrable domains whose links always count against a message.
     pub blocklist: Vec<String>,
     /// Registrable domains whose links never count against it.
@@ -218,6 +261,13 @@ impl Default for Urls {
     fn default() -> Self {
         Self {
             dnsbl: Vec::new(),
+            feeds: vec![UrlFeed {
+                name: "CERT Polska".into(),
+                url: CERT_POLSKA_FEED.into(),
+                enabled: true,
+                action: FeedAction::Junk,
+                refresh_minutes: default_refresh_minutes(),
+            }],
             blocklist: Vec::new(),
             allowlist: Vec::new(),
             shorteners: crate::lexicon::SHORTENERS
@@ -738,6 +788,24 @@ impl Settings {
         if self.urls.dnsbl.len() > 20 {
             bad("urls.dnsbl".into(), "list.too_long");
         }
+        if self.urls.feeds.len() > MAX_FEEDS {
+            bad("urls.feeds".into(), "list.too_long");
+        }
+        let mut feed_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (i, feed) in self.urls.feeds.iter().enumerate() {
+            let name = feed.name.trim();
+            if name.is_empty() || name.chars().count() > 64 {
+                bad(format!("urls.feeds[{i}].name"), "value.invalid");
+            }
+            if !valid_feed_url(&feed.url) {
+                bad(format!("urls.feeds[{i}].url"), "feed.url_invalid");
+            } else if !feed_urls.insert(canonical_url(&feed.url)) {
+                bad(format!("urls.feeds[{i}].url"), "feed.duplicate");
+            }
+            if !(15..=1440).contains(&feed.refresh_minutes) {
+                bad(format!("urls.feeds[{i}].refreshMinutes"), "value.range");
+            }
+        }
         if self.urls.max_lookups > 200 {
             bad("urls.maxLookups".into(), "value.range");
         }
@@ -877,6 +945,24 @@ impl Settings {
 
 /// What the API shows instead of a saved password.
 pub const REDACTED: &str = "********";
+
+/// A URL as the fetcher reads it: `HTTPS://Example.org/x` and
+/// `https://example.org/x` are one list.
+fn canonical_url(text: &str) -> String {
+    url::Url::parse(text).map_or_else(|_| text.to_owned(), |u| u.to_string())
+}
+
+/// An `https://` URL with a host, no user name or password, at most 2048
+/// bytes.
+fn valid_feed_url(text: &str) -> bool {
+    text.len() <= 2048
+        && url::Url::parse(text).is_ok_and(|u| {
+            u.scheme() == "https"
+                && u.host_str().is_some_and(|h| !h.is_empty())
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+}
 
 fn valid_http_url(text: &str) -> bool {
     url::Url::parse(text).is_ok_and(|u| {

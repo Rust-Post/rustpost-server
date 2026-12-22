@@ -39,6 +39,7 @@ mod test_support;
 pub mod tokenize;
 pub mod unicode;
 pub mod url;
+pub mod url_feeds;
 pub mod url_lists;
 
 pub use catalog::{Category, RULES, RuleDef};
@@ -55,6 +56,7 @@ pub use message::MessageView;
 pub use metrics::Metrics;
 pub use score::{ContentScore, Plan, Side, Signal};
 pub use settings::{Mode, Settings};
+pub use url_feeds::url_feeds;
 pub use url_lists::url_lists;
 
 /// The analyzers that need nothing but the message: no database, no
