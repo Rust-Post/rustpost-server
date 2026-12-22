@@ -3765,31 +3765,30 @@ pub async fn delivery_events(
 }
 
 pub async fn purge_queue(conn: &mut Conn, before: i64) -> Result<u64> {
-    const FINISHED: &str =
-        "SELECT id FROM queue_message WHERE done_at IS NOT NULL AND done_at < $1";
-    // The messages first, in the order `delete_account` takes them.
-    let sql = format!("{FINISHED} ORDER BY id FOR UPDATE");
-    sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(before)
-        .execute(&mut *conn)
-        .await
-        .map_err(map_err)?;
-    for table in ["delivery_event", "queue_rcpt"] {
-        let statement = format!("DELETE FROM {table} WHERE message_id IN ({FINISHED})");
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(before)
-            .execute(&mut *conn)
-            .await
-            .map_err(map_err)?;
-    }
-    Ok(
-        sqlx::query("DELETE FROM queue_message WHERE done_at IS NOT NULL AND done_at < $1")
-            .bind(before)
+    // The messages first, in the order `delete_account` takes them; then
+    // those and no others, so nothing is waited for with a row in hand.
+    let finished: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM queue_message WHERE done_at IS NOT NULL AND done_at < $1 \
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(before)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_err)?;
+    let mut purged = 0;
+    for sql in [
+        "DELETE FROM delivery_event WHERE message_id = ANY($1)",
+        "DELETE FROM queue_rcpt WHERE message_id = ANY($1)",
+        "DELETE FROM queue_message WHERE id = ANY($1)",
+    ] {
+        purged = sqlx::query(sql)
+            .bind(&finished)
             .execute(&mut *conn)
             .await
             .map_err(map_err)?
-            .rows_affected(),
-    )
+            .rows_affected();
+    }
+    Ok(purged)
 }
 
 const DKIM_COLUMNS: &str =

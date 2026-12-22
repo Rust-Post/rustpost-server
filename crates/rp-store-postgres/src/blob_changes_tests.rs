@@ -756,17 +756,17 @@ async fn a_finished_message_releases_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reference_for_an_account_waits_for_its_row() {
     let w = world().await;
-    let account = "SELECT 1 FROM account WHERE login = 'ana@example.org'";
+    let ana_row = "SELECT 1 FROM account WHERE login = 'ana@example.org'";
     let (store, message) = (w.store.clone(), w.queued("m", LOW));
     w.blocked(
-        account,
+        ana_row,
         &blob(LOW),
         async move { store.enqueue(message).await },
     )
     .await
     .unwrap();
     let (store, held) = (w.store.clone(), w.held("q", LOW));
-    w.blocked(account, &blob(LOW), async move {
+    w.blocked(ana_row, &blob(LOW), async move {
         store.spam().add_quarantine(held).await
     })
     .await
@@ -886,6 +886,31 @@ async fn finished_messages_are_taken_in_order() {
             .await;
         }
     }
+}
+
+/// A message that finishes while the purge runs is left to the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_purge_takes_only_what_it_locked() {
+    let w = world().await;
+    finish_one(&w).await;
+    w.store.enqueue(w.queued("late", LOW)).await.unwrap();
+    let mut gate = w.store.pool.begin().await.unwrap();
+    let pid = backend(&mut gate).await;
+    sqlx::query("SELECT 1 FROM queue_rcpt WHERE message_id = 'm' FOR UPDATE")
+        .fetch_all(&mut *gate)
+        .await
+        .unwrap();
+    let store = w.store.clone();
+    let purge = tokio::spawn(async move { store.purge_queue(NOW + 100).await });
+    w.wait_until_blocked_by(pid).await;
+    sqlx::query("UPDATE queue_message SET done_at = $1 WHERE id = 'late'")
+        .bind(NOW)
+        .execute(&w.store.pool)
+        .await
+        .unwrap();
+    gate.rollback().await.unwrap();
+    assert_eq!(purge.await.unwrap().unwrap(), 1);
+    assert_eq!(w.store.purge_queue(NOW + 100).await.unwrap(), 1);
 }
 
 /// The directory row comes after the blobs (docs/contacts.md 2.8).
