@@ -1,7 +1,8 @@
 # Local models: phishing score and mail categories
 
-Status: lane F of the content filter ([spam-engine.md](spam-engine.md)),
-branch `feature/spam-classify`.
+Status: built, as part of the content filter ([spam-engine.md](spam-engine.md)).
+The published image is built without model support, so it cannot run these
+models; section 6 says how to build one that can.
 
 Two optional transformer models run on the server's CPU, in the server
 process:

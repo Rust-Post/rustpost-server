@@ -1,8 +1,8 @@
 # Content filter engine: implementation checklist
 
-Design: [spam-engine.md](spam-engine.md). Branch `feature/spam-engine`
-(server, worktree `wt/server-spam-engine`) and `feature/spam-engine` (web,
-`wt/web-spam-engine`). Migrations 0030-0033 are reserved for this work
+Design: [spam-engine.md](spam-engine.md). Merged, and part of
+0.1.0-alpha.1. It was built on the branches `feature/spam-engine` of the
+server and the web repositories. Migrations 0030-0033 are reserved for this work
 (0023-0025 belong to ACME).
 
 Lanes run as separate branches merged into `feature/spam-engine`:
@@ -38,7 +38,7 @@ D Rspamd, E logistic regression, F local models, W web console.
   rows, at-least-once learners, learning switch, domain/account deletion,
   retried messages counted once, keyed corpus with expiry, CLI learners,
   supervised loops, unique node names, web field-level merge and others
-- [ ] Push and open PRs (server and web) — waiting for the user
+- [x] Merged: rustpost-server #37 and #56 (downloaded link lists), rustpost-web #31 and #46
 
 ## Phase 2: native content analysis (lane A)
 - [x] Heuristics analyzer: structure, HTML visibility, Unicode, language (EN/ES), headers, attachments

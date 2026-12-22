@@ -8,11 +8,12 @@ image) or your own. Tested on k3s with its ServiceLB.
 The full guide, with k3s, cert-manager and DNS, is at
 <https://www.rustpost.org/en/docs/kubernetes/>.
 
-RustPost is in early development: do not trust it with real mail yet.
+RustPost is an alpha version: do not trust it with real mail yet.
 
 ```sh
-git clone https://github.com/Rust-Post/rustpost-server.git
-helm install rustpost rustpost-server/deploy/helm/rustpost \
+version=0.1.0-alpha.1
+chart=https://github.com/Rust-Post/rustpost-server/releases/download/v$version/rustpost-helm-$version.tgz
+helm install rustpost "$chart" \
   --namespace mail --create-namespace \
   --set hostname=mail.example.org \
   --set tls.secretName=mail-tls          # optional: a kubernetes.io/tls Secret
@@ -26,6 +27,11 @@ port, and answer the setup wizard. Or set `setup.mode=cli` and the
 
 What to know:
 
+- **Upgrading.** Back up, then `helm upgrade rustpost <the new release's
+  chart> -n mail --reset-then-reuse-values` (Helm 3.14 or later). Not
+  `--reuse-values`: it keeps the old chart's defaults, its image version
+  included. If you set `image.tag` or `image.digest` yourself, change or
+  clear it too, or the server stays on that image.
 - **One replica.** Several active nodes are not supported yet. The
   Deployment uses `Recreate`, and the volumes are `ReadWriteOnce`.
 - **Client addresses.** `service.externalTrafficPolicy: Local` (the default)
