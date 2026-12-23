@@ -136,7 +136,7 @@ pub trait SpamEngineStore: Send + Sync + 'static {
     ) -> Result<()>;
 
     /// Stores the entry and counts a reference to its blob, which the
-    /// caller has stored already.
+    /// caller has stored already. `NotFound` if the account is gone.
     async fn add_quarantine(&self, entry: QuarantineRecord) -> Result<()>;
     async fn quarantine(&self, query: QuarantineQuery) -> Result<Vec<QuarantineRecord>>;
     async fn quarantine_entry(&self, id: &str) -> Result<Option<QuarantineRecord>>;

@@ -8,6 +8,7 @@
 //! `directory` row of the organization, always as their last lock
 //! (docs/contacts.md 2.8).
 
+use crate::blob_changes::BlobChanges;
 use crate::ops::{account_from, log_change, reserve};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
@@ -203,8 +204,14 @@ async fn org_of(conn: &mut Conn, account: AccountId) -> ContactResult<String> {
 // --- blob references -----------------------------------------------------
 
 /// Drops the blob references of a card's placeholders (as on expunge: a
-/// blob nothing uses is marked for collection).
-async fn release_blobs(conn: &mut Conn, owner: AccountId, cards: &[CardId]) -> ContactResult<()> {
+/// blob nothing uses is marked for collection). The transaction applies
+/// `blobs` at its end.
+async fn release_blobs(
+    conn: &mut Conn,
+    owner: AccountId,
+    cards: &[CardId],
+    blobs: &mut BlobChanges,
+) -> ContactResult<()> {
     if cards.is_empty() {
         return Ok(());
     }
@@ -218,21 +225,11 @@ async fn release_blobs(conn: &mut Conn, owner: AccountId, cards: &[CardId]) -> C
     .await
     .map_err(e)?;
     for row in &rows {
-        let org: String = row.try_get("org_id").map_err(e)?;
-        let hash: String = row.try_get("blob_hash").map_err(e)?;
-        let n: i64 = row.try_get("n").map_err(e)?;
-        sqlx::query(
-            "UPDATE blob SET refs = refs - $1, gc_after = CASE \
-             WHEN refs - $1 <= 0 THEN $2 ELSE gc_after END \
-             WHERE org_id = $3 AND hash = $4",
-        )
-        .bind(n)
-        .bind(now())
-        .bind(org)
-        .bind(hash)
-        .execute(&mut *conn)
-        .await
-        .map_err(e)?;
+        blobs.release(
+            row.try_get("org_id").map_err(e)?,
+            row.try_get("blob_hash").map_err(e)?,
+            row.try_get("n").map_err(e)?,
+        );
     }
     sqlx::query("DELETE FROM contact_blob WHERE account_id = $1 AND card_id = ANY($2)")
         .bind(owner.to_string())
@@ -248,20 +245,11 @@ async fn take_blobs(
     owner: AccountId,
     org: &str,
     card: CardId,
-    blobs: &[NewCardBlob],
+    held: &[NewCardBlob],
+    blobs: &mut BlobChanges,
 ) -> ContactResult<()> {
-    for (n, blob) in blobs.iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO blob (org_id, hash, size, refs, codec, gc_after) \
-             VALUES ($1, $2, $3, 1, 'raw', NULL) \
-             ON CONFLICT (org_id, hash) DO UPDATE SET refs = blob.refs + 1, gc_after = NULL",
-        )
-        .bind(org)
-        .bind(&blob.hash.0)
-        .bind(blob.size as i64)
-        .execute(&mut *conn)
-        .await
-        .map_err(e)?;
+    for (n, blob) in held.iter().enumerate() {
+        blobs.take(org.to_owned(), blob.hash.0.clone(), blob.size as i64);
         sqlx::query(
             "INSERT INTO contact_blob (account_id, card_id, n, org_id, blob_hash) \
              VALUES ($1, $2, $3, $4, $5)",
@@ -524,10 +512,13 @@ pub(crate) async fn account_of_address(
 /// Contact rows of an account that is being deleted (docs/contacts.md
 /// 2.12): shares it received and granted end, its blob references go, its
 /// rows go, and its directory entry leaves a tombstone. Call it before the
-/// account's own tables are emptied; it takes the directory lock last.
+/// account's own tables are emptied. It applies `blobs`, with the changes
+/// the account's deletion collected before, and takes the directory lock
+/// last.
 pub(crate) async fn delete_account_contacts(
     conn: &mut Conn,
     account: AccountId,
+    mut blobs: BlobChanges,
 ) -> rp_store::Result<()> {
     async {
         let received = sqlx::query(
@@ -570,7 +561,7 @@ pub(crate) async fn delete_account_contacts(
                 .fetch_all(&mut *conn)
                 .await
                 .map_err(e)?;
-        release_blobs(conn, account, &cards).await?;
+        release_blobs(conn, account, &cards, &mut blobs).await?;
         for table in [
             "recent_recipient",
             "contact_blob",
@@ -589,6 +580,7 @@ pub(crate) async fn delete_account_contacts(
                 .await
                 .map_err(e)?;
         }
+        blobs.apply(conn, now()).await?;
         let entry: Option<(String, i64)> =
             sqlx::query_as("SELECT org_id, id FROM directory_entry WHERE account_id = $1")
                 .bind(account.to_string())
@@ -883,7 +875,8 @@ async fn destroy_book(
         let seq = reserve(conn, owner, 1).await?;
         log_change(conn, owner, seq, KIND_CONTACT_CARD, *card, "d").await?;
     }
-    release_blobs(conn, owner, &cards).await?;
+    let mut blobs = BlobChanges::default();
+    release_blobs(conn, owner, &cards, &mut blobs).await?;
     drop_index(conn, owner, &cards).await?;
     for table in ["contact_card", "contact_tombstone", "address_book_share"] {
         let sql = format!("DELETE FROM {table} WHERE account_id = $1 AND address_book_id = $2");
@@ -907,6 +900,7 @@ async fn destroy_book(
             log_change(conn, account, seq, KIND_ADDRESS_BOOK_SHARE, 0, "u").await?;
         }
     }
+    blobs.apply(conn, now()).await?;
     Ok(())
 }
 
@@ -1632,6 +1626,7 @@ async fn put_card(
         }));
     }
     let primary = card.emails.first().cloned();
+    let mut blobs = BlobChanges::default();
     let (id, created) = match &existing {
         None => {
             if count_cards(conn, owner, card.book_id).await? >= MAX_CARDS {
@@ -1691,7 +1686,7 @@ async fn put_card(
             .execute(&mut *conn)
             .await
             .map_err(e)?;
-            release_blobs(conn, owner, &[existing.id]).await?;
+            release_blobs(conn, owner, &[existing.id], &mut blobs).await?;
             drop_index(conn, owner, &[existing.id]).await?;
             (existing.id, false)
         }
@@ -1699,7 +1694,7 @@ async fn put_card(
     write_index(conn, owner, id, &card).await?;
     if !card.blobs.is_empty() {
         let org = org_of(conn, owner).await?;
-        take_blobs(conn, owner, &org, id, &card.blobs).await?;
+        take_blobs(conn, owner, &org, id, &card.blobs, &mut blobs).await?;
     }
     untombstone(conn, owner, card.book_id, &card.resource_name).await?;
     touch_book(conn, owner, card.book_id, seq).await?;
@@ -1712,6 +1707,7 @@ async fn put_card(
         if created { "c" } else { "u" },
     )
     .await?;
+    blobs.apply(conn, now()).await?;
     Ok(CardPutOutcome {
         meta: meta_by_id(conn, owner, id).await?,
         created,
@@ -1731,7 +1727,8 @@ async fn delete_card(
         .await?
         .ok_or(not_found("card"))?;
     check_expect(expect, Some(&existing))?;
-    release_blobs(conn, owner, &[existing.id]).await?;
+    let mut blobs = BlobChanges::default();
+    release_blobs(conn, owner, &[existing.id], &mut blobs).await?;
     drop_index(conn, owner, &[existing.id]).await?;
     sqlx::query("DELETE FROM contact_card WHERE account_id = $1 AND id = $2")
         .bind(owner.to_string())
@@ -1742,6 +1739,7 @@ async fn delete_card(
     tombstone(conn, owner, book, &name, seq, now).await?;
     touch_book(conn, owner, book, seq).await?;
     log_change(conn, owner, seq, KIND_CONTACT_CARD, existing.id, "d").await?;
+    blobs.apply(conn, crate::ops::now()).await?;
     Ok(existing)
 }
 

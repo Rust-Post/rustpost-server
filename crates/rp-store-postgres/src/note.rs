@@ -3,6 +3,7 @@
 //! transaction that takes the account's lock first and only then a grant's
 //! row, the order every other path that holds both uses.
 
+use crate::blob_changes::BlobChanges;
 use crate::ops::{self, Subscriptions, mailbox_from};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
@@ -141,7 +142,8 @@ pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWri
 
     let folder = folder_or_make(conn, account, &note.folder_name).await?;
 
-    // Rule 4.
+    // Rule 4. The note that goes and the one that comes change blob rows.
+    let mut blobs = BlobChanges::default();
     let mut replaced = None;
     if let Some(key) = &note.key {
         // Fixed fragments only.
@@ -159,7 +161,7 @@ pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWri
             let old: EmailId = holder.try_get("email_id").map_err(map_err)?;
             let only: Option<bool> = holder.try_get("only_in_folder").map_err(map_err)?;
             if only == Some(true) {
-                ops::destroy_emails(conn, account, vec![old]).await?;
+                ops::destroy_emails_with(conn, account, vec![old], &mut blobs).await?;
                 replaced = Some(old);
             } else {
                 sqlx::query(
@@ -194,7 +196,7 @@ pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWri
         // After the note it replaces is gone (docs/quota.md 3).
         quota: rp_store::QuotaCheck::Enforce,
     };
-    let delivered = ops::deliver_to(conn, email, true).await?;
+    let delivered = ops::deliver_to(conn, email, true, &mut blobs).await?;
     sqlx::query(
         "INSERT INTO note (account_id, email_id, kind, client_id, client_name, grant_id, \
          note_key, about, sources, created_at) \
@@ -213,6 +215,7 @@ pub(crate) async fn write_note(conn: &mut Conn, note: NewNote) -> Result<NoteWri
     .execute(&mut *conn)
     .await
     .map_err(map_err)?;
+    blobs.apply(conn, ops::now()).await?;
     Ok(NoteWritten::Written {
         email_id: delivered.email_id,
         mailbox_id: folder.id,
@@ -317,7 +320,8 @@ async fn take_out_notes(conn: &mut Conn, account: AccountId, client: &str) -> Re
             _ => filed.push(id),
         }
     }
-    let mut taken = ops::destroy_emails(conn, account, only).await?;
+    let mut blobs = BlobChanges::default();
+    let mut taken = ops::destroy_emails_with(conn, account, only, &mut blobs).await?;
     for id in filed {
         let change = EmailChange {
             remove_mailboxes: vec![folder.id],
@@ -326,6 +330,7 @@ async fn take_out_notes(conn: &mut Conn, account: AccountId, client: &str) -> Re
         ops::update_email(conn, account, id, change).await?;
         taken.push(id);
     }
+    blobs.apply(conn, ops::now()).await?;
     taken.sort_unstable();
     Ok(taken)
 }

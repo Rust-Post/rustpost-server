@@ -7,6 +7,7 @@
 //! all checked under that lock. The partial unique index and the
 //! `ON CONFLICT … WHERE` claims back the same rules on their own.
 
+use crate::blob_changes::BlobChanges;
 use crate::ops::{self, log_change, reserve};
 use crate::{PostgresStore, map_err};
 use async_trait::async_trait;
@@ -736,9 +737,11 @@ async fn claim_reply(
 async fn deliver_planned(conn: &mut Conn, d: NewDelivery) -> SieveResult<DeliveryWritten> {
     let account = d.account_id;
     lock_account(conn, account).await?;
+    // The parts can have different bytes: all their blob rows at the end.
+    let mut blobs = BlobChanges::default();
     let mut delivered = Vec::with_capacity(d.emails.len());
     for email in d.emails {
-        delivered.push(ops::deliver(conn, email).await?);
+        delivered.push(ops::deliver_to(conn, email, false, &mut blobs).await?);
     }
     let day = d.now.div_euclid(86_400);
     let mut redirect_queued = true;
@@ -753,11 +756,11 @@ async fn deliver_planned(conn: &mut Conn, d: NewDelivery) -> SieveResult<Deliver
         )
         .await?
         {
-            ops::enqueue(conn, message).await?;
+            ops::enqueue_with(conn, message, &mut blobs).await?;
         } else {
             redirect_queued = false;
             if let Some(email) = d.redirect_fallback {
-                delivered.push(ops::deliver(conn, email).await?);
+                delivered.push(ops::deliver_to(conn, email, false, &mut blobs).await?);
             }
         }
     }
@@ -780,14 +783,14 @@ async fn deliver_planned(conn: &mut Conn, d: NewDelivery) -> SieveResult<Deliver
                 .map_err(e)?;
                 ReplyWritten::Limit
             } else {
-                ops::enqueue(conn, message).await?;
+                ops::enqueue_with(conn, message, &mut blobs).await?;
                 trim_reply_records(conn, account).await?;
                 ReplyWritten::Queued
             }
         }
     };
     for notice in d.notices {
-        ops::enqueue(conn, notice).await?;
+        ops::enqueue_with(conn, notice, &mut blobs).await?;
     }
     let mut error_count = None;
     if let Some(error) = d.script_error {
@@ -809,6 +812,7 @@ async fn deliver_planned(conn: &mut Conn, d: NewDelivery) -> SieveResult<Deliver
             error_count = Some(n.max(0) as u64);
         }
     }
+    blobs.apply(conn, ops::now()).await?;
     Ok(DeliveryWritten {
         delivered,
         redirect_queued,
