@@ -280,9 +280,10 @@ only on the request and the hosted domains:
   because it holds a person's name.
 
 No password is included; the device asks for it while installing. The
-`PayloadUUID`s are derived from the server name and the address, so a
-profile downloaded again replaces the installed one, within what Apple
-allows for signed profiles (below) **(unverified: whether `UseSSL` with a
+`PayloadUUID`s and `PayloadIdentifier`s are derived from the server name and
+the address, so a profile downloaded again replaces the installed one, within
+what Apple allows for signed profiles (below), and the profiles of two
+accounts are installed side by side **(unverified: whether `UseSSL` with a
 STARTTLS-only port works, and whether the `/dav/` principal URL is
 followed)**.
 
