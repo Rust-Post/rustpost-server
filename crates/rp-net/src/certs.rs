@@ -27,6 +27,7 @@
 //! holds when the server starts) is taken as it is: refusing to start with
 //! an expired certificate would serve nothing at all, which is worse.
 
+use crate::cms;
 use anyhow::Context;
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
@@ -94,6 +95,17 @@ pub struct Served {
     /// Unix seconds; 0 when the certificate could not be read for them.
     pub not_before: i64,
     pub not_after: i64,
+    /// How a CMS signature names the certificate; `None` when it could not
+    /// be read.
+    pub(crate) signer: Option<Signer>,
+}
+
+/// The issuer and serial number of the server certificate, DER.
+#[derive(Debug)]
+pub(crate) struct Signer {
+    pub issuer: Vec<u8>,
+    pub serial: Vec<u8>,
+    pub self_signed: bool,
 }
 
 /// What the server certificate says about itself.
@@ -101,6 +113,7 @@ struct Leaf {
     names: Vec<String>,
     not_before: i64,
     not_after: i64,
+    signer: Option<Signer>,
 }
 
 fn read_leaf(der: &[u8]) -> Result<Leaf, CertError> {
@@ -109,6 +122,11 @@ fn read_leaf(der: &[u8]) -> Result<Leaf, CertError> {
         names: facts.names,
         not_before: facts.not_before,
         not_after: facts.not_after,
+        signer: Some(Signer {
+            issuer: facts.issuer_der,
+            serial: facts.serial_der,
+            self_signed: facts.self_signed,
+        }),
     })
 }
 
@@ -151,6 +169,7 @@ impl Served {
             names: Vec::new(),
             not_before: 0,
             not_after: 0,
+            signer: None,
         });
         Ok(Self {
             generation,
@@ -159,6 +178,7 @@ impl Served {
             names: leaf.names,
             not_before: leaf.not_before,
             not_after: leaf.not_after,
+            signer: leaf.signer,
         })
     }
 
@@ -207,6 +227,7 @@ impl Served {
             names: leaf.names,
             not_before: leaf.not_before,
             not_after: leaf.not_after,
+            signer: leaf.signer,
         })
     }
 }
@@ -361,6 +382,18 @@ impl CertStore {
     /// The served certificate's DNS names, lowercase.
     pub fn names(&self) -> Vec<String> {
         self.current().names.clone()
+    }
+
+    /// Whether [`CertStore::sign_cms`] would sign now.
+    pub fn can_sign_cms(&self) -> bool {
+        cms::can_sign(&self.current(), (self.clock)())
+    }
+
+    /// `content` in a CMS `SignedData` (DER) signed with the served
+    /// certificate; `None` when it is self-signed or not valid now, or its
+    /// key is of another kind than P-256, P-384 and RSA.
+    pub fn sign_cms(&self, content: &[u8]) -> Result<Option<Vec<u8>>, CertError> {
+        cms::sign(&self.current(), content, (self.clock)())
     }
 
     /// A server configuration that reads its certificate through this

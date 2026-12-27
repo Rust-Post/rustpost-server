@@ -46,6 +46,20 @@ fn test_password() -> &'static str {
 }
 
 async fn env_with(autoconfig: Option<Autoconfig>, per_minute: u32) -> Env {
+    let names = ["mail.rustpost.org".to_owned(), "*.example.test".to_owned()];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let certificates = rp_net::CertStore::self_signed(&names, now, 30).unwrap();
+    env_serving(autoconfig, per_minute, certificates).await
+}
+
+async fn env_serving(
+    autoconfig: Option<Autoconfig>,
+    per_minute: u32,
+    certificates: rp_net::CertStore,
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(rp_store_postgres::testing::store().await);
     let mail = Mail::new(store, Arc::new(FsBlobStore::new(dir.path().join("b"))));
@@ -63,14 +77,7 @@ async fn env_with(autoconfig: Option<Autoconfig>, per_minute: u32) -> Env {
     let mut config = Config::new();
     config.allow_insecure_http = true;
     config.hostname = "mail.rustpost.org".into();
-    let names = ["mail.rustpost.org".to_owned(), "*.example.test".to_owned()];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    config.certificates = Some(std::sync::Arc::new(
-        rp_net::CertStore::self_signed(&names, now, 30).unwrap(),
-    ));
+    config.certificates = Some(Arc::new(certificates));
     config.autoconfig = autoconfig;
     config.autoconfig_per_minute = per_minute;
     let router = router(mail, &config).unwrap();
@@ -675,7 +682,11 @@ async fn apple_profile_by_link() {
     let head = env.call("HEAD", path, host, "198.51.100.7", "").await;
     assert_eq!(head.status, StatusCode::OK);
     assert_eq!(head.body, "");
-    assert_eq!(head.header("content-length"), reply.body.len().to_string());
+    // Its size is not known without signing: not 0, which axum would say.
+    assert_eq!(head.header("content-length"), "");
+    assert_eq!(reply.header("content-length"), reply.body.len().to_string());
+    // The test's certificate is self-signed: the profile is not signed.
+    assert_eq!(me["appleProfileSigned"], false);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -724,6 +735,52 @@ async fn no_apple_link_when_off() {
     let me = sign_in(&env).await;
     assert_eq!(me["username"], "jorge@rustpost.org");
     assert!(me.get("appleProfileUrl").is_none());
+    assert!(me.get("appleProfileSigned").is_none());
+}
+
+/// With a certificate from an authority, the profile comes inside a CMS
+/// signature (whose validity rp-net's tests check with openssl).
+#[tokio::test(flavor = "multi_thread")]
+async fn apple_profile_is_signed() {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    ca.distinguished_name
+        .push(rcgen::DnType::CommonName, "Test CA");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["mail.rustpost.org".to_owned()])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    let certificates = rp_net::CertStore::new(
+        0,
+        vec![cert.der().clone()],
+        rustls_pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )
+    .unwrap();
+    let env = env_serving(Some(announced()), 1000, certificates).await;
+    let me = sign_in(&env).await;
+    assert_eq!(me["appleProfileSigned"], true);
+    let url = me["appleProfileUrl"].as_str().unwrap();
+    let request = HttpRequest::builder()
+        .uri(url.strip_prefix("https://mail.rustpost.org").unwrap())
+        .header("host", "mail.rustpost.org")
+        .body(Body::empty())
+        .unwrap();
+    let response = env.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/x-apple-aspen-config"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    // A DER SEQUENCE that holds id-signedData, the profile and the certificate.
+    assert_eq!(body[0], 0x30);
+    let holds = |part: &[u8]| body.windows(part.len()).any(|window| window == part);
+    assert!(holds(b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"));
+    assert!(holds(b"<string>jorge@rustpost.org</string>"));
+    assert!(holds(cert.der()));
 }
 
 /// The `Me` document a sign-in answers.

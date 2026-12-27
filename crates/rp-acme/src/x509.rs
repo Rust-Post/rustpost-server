@@ -133,6 +133,13 @@ pub struct CertFacts {
     pub not_after: i64,
     /// The RFC 8737 `acmeIdentifier` extension: (critical, digest).
     pub acme_identifier: Option<(bool, Vec<u8>)>,
+    /// The issuer's name and the serial number, both DER: how a CMS
+    /// signature names its signer (RFC 5652 10.2.4).
+    pub issuer_der: Vec<u8>,
+    pub serial_der: Vec<u8>,
+    /// The issuer's name is the certificate's own subject. The signature is
+    /// not checked.
+    pub self_signed: bool,
 }
 
 const OID_ACME_IDENTIFIER: &str = "1.3.6.1.5.5.7.1.31";
@@ -170,6 +177,15 @@ pub fn certificate_facts(der: &[u8]) -> Result<CertFacts, X509Error> {
         not_before: unix(tbs.validity().not_before),
         not_after: unix(tbs.validity().not_after),
         acme_identifier,
+        issuer_der: tbs
+            .issuer()
+            .to_der()
+            .map_err(|e| error("encoding the issuer", e))?,
+        serial_der: tbs
+            .serial_number()
+            .to_der()
+            .map_err(|e| error("encoding the serial number", e))?,
+        self_signed: tbs.issuer() == tbs.subject(),
     })
 }
 
