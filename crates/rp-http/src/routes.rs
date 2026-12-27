@@ -174,6 +174,10 @@ struct Me {
     /// QR code. Absent when autoconfiguration is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     apple_profile_url: Option<String>,
+    /// That profile is signed now, so a device that trusts the server's
+    /// certificate shows it as verified. Absent with the link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apple_profile_signed: Option<bool>,
 }
 
 impl Me {
@@ -183,17 +187,18 @@ impl Me {
             .grants(account.id)
             .await
             .map_err(Problem::server_error)?;
+        let autoconfig = app.inner.autoconfig.as_ref();
+        let (apple_profile_url, apple_profile_signed) = autoconfig
+            .and_then(|settings| settings.announced_profile(&account.login, &account.display_name))
+            .unzip();
         Ok(Self {
             account_id: account.id.to_string(),
             username: account.login.clone(),
             display_name: account.display_name.clone(),
             admin: !grants.is_empty(),
             mcp: app.inner.mcp.is_some(),
-            apple_profile_url: app
-                .inner
-                .autoconfig
-                .as_ref()
-                .and_then(|settings| settings.apple_url(&account.login, &account.display_name)),
+            apple_profile_url,
+            apple_profile_signed,
         })
     }
 }
@@ -320,8 +325,8 @@ async fn me(State(app): State<App>, authed: Authed) -> Result<Json<Me>, Problem>
 }
 
 /// The signed-in user's Apple configuration profile (docs/autoconfig.md 5).
-async fn apple_profile(State(app): State<App>, authed: Authed) -> Response {
-    crate::autoconfig::apple_profile(&app, &authed.account).await
+async fn apple_profile(State(app): State<App>, authed: Authed, method: Method) -> Response {
+    crate::autoconfig::apple_profile(&app, &authed.account, method == Method::HEAD).await
 }
 
 async fn session(State(app): State<App>, authed: Authed) -> Json<Value> {

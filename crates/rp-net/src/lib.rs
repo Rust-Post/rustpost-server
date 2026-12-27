@@ -5,6 +5,7 @@
 
 mod acme;
 mod certs;
+mod cms;
 #[cfg(test)]
 mod tests;
 

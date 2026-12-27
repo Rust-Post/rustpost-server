@@ -125,6 +125,28 @@ impl Settings {
         format!("https://{}/dav/", self.https_authority(&self.hostname))
     }
 
+    /// Whether the Apple profile is signed now (docs/autoconfig.md 5).
+    pub fn signs_profiles(&self) -> bool {
+        self.certificates
+            .as_ref()
+            .is_some_and(|certificates| certificates.can_sign_cms())
+    }
+
+    /// The profile signed with the served certificate, or as it is when
+    /// that certificate cannot sign it.
+    fn signed_profile(&self, profile: String) -> Vec<u8> {
+        let signed = self
+            .certificates
+            .as_ref()
+            .map_or(Ok(None), |store| store.sign_cms(profile.as_bytes()));
+        signed_or_plain(signed, profile)
+    }
+
+    /// What `Me` says of the profile: its link, and whether it is signed.
+    pub fn announced_profile(&self, login: &str, name: &str) -> Option<(String, bool)> {
+        Some((self.apple_url(login, name)?, self.signs_profiles()))
+    }
+
     /// The address of the Apple profile for a login, which works without a
     /// session. `None` when the login is not an email address.
     pub fn apple_url(&self, login: &str, name: &str) -> Option<String> {
@@ -170,6 +192,17 @@ impl Settings {
             self.https_authority(&host)
         )
     }
+}
+
+/// An unsigned profile installs too, so a signature that fails does not
+/// stop the download.
+fn signed_or_plain(signed: Result<Option<Vec<u8>>, rp_net::CertError>, profile: String) -> Vec<u8> {
+    signed
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "signing an Apple profile failed; it is sent unsigned");
+            None
+        })
+        .unwrap_or_else(|| profile.into_bytes())
 }
 
 /// Whether a certificate name (exact or `*.` wildcard of one label)
@@ -527,7 +560,7 @@ fn plist_dict(out: &mut String, indent: &str, entries: &[(&str, Plist<'_>)]) {
     out.push_str(&format!("{indent}</dict>\n"));
 }
 
-/// An unsigned configuration profile (Apple's Device Management
+/// A configuration profile, not signed yet (Apple's Device Management
 /// reference: TopLevel, Mail, CalDAV, CardDAV) with the account's IMAP,
 /// SMTP, CalDAV and CardDAV settings. It holds no password: the device asks
 /// for it while installing.
@@ -663,14 +696,14 @@ pub(crate) fn render_mobileconfig(settings: &Settings, address: &str, name: &str
 }
 
 /// `GET /api/autoconfig/apple.mobileconfig`: the signed-in user's profile.
-pub(crate) async fn apple_profile(app: &App, account: &rp_mail::Account) -> Response {
+pub(crate) async fn apple_profile(app: &App, account: &rp_mail::Account, head: bool) -> Response {
     let Some(settings) = app.inner.autoconfig.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(address) = valid_address(&account.login) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    profile_answer(settings, &address, &account.display_name, false)
+    profile_answer(settings, &address, &account.display_name, head)
 }
 
 /// `GET /mail/apple.mobileconfig?emailaddress=<address>&name=<name>`: the
@@ -699,9 +732,18 @@ async fn apple_public(app: &App, settings: &Settings, request: Request) -> Respo
 }
 
 fn profile_answer(settings: &Settings, address: &str, name: &str, head: bool) -> Response {
-    let body = render_mobileconfig(settings, address, &profile_name(name));
-    let length = body.len();
-    let body = if head { String::new() } else { body };
+    // HEAD signs nothing and has no Content-Length: an ECDSA signature's
+    // size varies from one answer to the next. As a stream the empty body
+    // has no known size, or axum would announce 0.
+    let body = if head {
+        Body::from_stream(Body::empty().into_data_stream())
+    } else {
+        Body::from(settings.signed_profile(render_mobileconfig(
+            settings,
+            address,
+            &profile_name(name),
+        )))
+    };
     let file = format!("{}.mobileconfig", domain_part(address));
     let disposition = crate::routes::disposition(&file);
     let mut response = (StatusCode::OK, body).into_response();
@@ -710,7 +752,6 @@ fn profile_answer(settings: &Settings, address: &str, name: &str, head: bool) ->
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/x-apple-aspen-config"),
     );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
@@ -1443,6 +1484,15 @@ mod tests {
         ] {
             assert_eq!(classify(path), None, "{path}");
         }
+    }
+
+    #[test]
+    fn a_failed_signature_leaves_the_profile_plain() {
+        let plain = || "profile".to_owned();
+        assert_eq!(signed_or_plain(Ok(Some(vec![1])), plain()), [1]);
+        assert_eq!(signed_or_plain(Ok(None), plain()), b"profile");
+        let failed = Err(rp_net::CertError("no".into()));
+        assert_eq!(signed_or_plain(failed, plain()), b"profile");
     }
 
     #[test]

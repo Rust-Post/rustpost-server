@@ -249,7 +249,7 @@ using RFC 6764 discovery is **(unverified)**.
 Apple Mail, Calendar and Contacts use none of the protocols above. A
 signed-in webmail user can download `GET /api/autoconfig/apple.mobileconfig`
 (session cookie, like the rest of `/api/`; `401` without one, `404` when
-autoconfiguration is off): an **unsigned** profile,
+autoconfiguration is off): a profile,
 `application/x-apple-aspen-config`, `Content-Disposition: attachment;
 filename="<domain>.mobileconfig"`, `no-store`. Keys are from Apple's Device
 Management reference (TopLevel, Mail, CalDAV, CardDAV):
@@ -281,10 +281,45 @@ only on the request and the hosted domains:
 
 No password is included; the device asks for it while installing. The
 `PayloadUUID`s are derived from the server name and the address, so a
-profile downloaded again replaces the installed one. Being unsigned, iOS
-and macOS show it as "Unverified" **(unverified: whether `UseSSL` with a
+profile downloaded again replaces the installed one, within what Apple
+allows for signed profiles (below) **(unverified: whether `UseSSL` with a
 STARTTLS-only port works, and whether the `/dav/` principal URL is
 followed)**.
+
+### Signature
+
+The profile is signed with the certificate the HTTPS and mail listeners
+serve, so that the device can show who it comes from: a CMS `SignedData`
+(RFC 5652) that holds the profile and the served chain, made by
+`crates/rp-net/src/cms.rs`. There is nothing to configure, and a renewed
+certificate signs from the moment it is served. The key kinds are ECDSA
+P-256 and P-384 and RSA.
+
+The profile is sent **unsigned**, and installs all the same, when:
+
+- the certificate is self-signed, since no device trusts it;
+- the certificate has expired or is not valid yet;
+- the key is of another kind, or signing fails (a warning is logged).
+
+`Me` says which of the two it is as `appleProfileSigned`. With a
+certificate from a private authority the profile is signed, but a device
+shows it as verified only if it trusts that authority.
+
+**Installing again.** Apple's Device Management documentation says that a
+device rejects the replacement of a signed profile unless the replacement is
+signed with the same identity. Every renewal makes a new certificate, so a
+profile downloaded after one may be refused until the user removes the
+installed one, which also removes its accounts from the device; the mail
+stays on the server. Installed profiles keep working through renewals: only
+installing again is affected.
+
+**(unverified)** on a real device: whether "the same identity" means the
+certificate, its key or its issuer; that iOS and macOS show a profile signed
+with a Let's Encrypt certificate as "Verified", and what they show for an
+installed profile once the certificate that signed it has expired.
+
+A `HEAD` answer has no `Content-Length`: the size of an ECDSA signature
+varies.
 
 ## 6. Hosts and transport
 
@@ -305,6 +340,12 @@ RustPost serves no plain HTTP on port 80, so the old unauthenticated
 - No authentication: none of the three protocols uses it for this step,
   and the answers hold nothing secret. The same goes for the Apple profile
   by link (section 5).
+- The Apple profile by link lets anyone have the TLS key sign a profile, at
+  about the CPU cost of a TLS handshake and within the limit below. The key signs only
+  CMS signed attributes, in which the profile appears as a digest behind a
+  fixed prefix, so the signature cannot stand for a TLS one. What gets signed
+  always names this server's hosts; only the address (of a hosted domain) and
+  the display name come from the link.
 - Limited per client network like WKD (`/64` for IPv6), 120 requests per
   minute; over it, `429` with `Retry-After: 60`.
 - Request bodies over 16 KiB: `413`. Only POST v1 reads a body.
