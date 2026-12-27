@@ -45,12 +45,17 @@ token: the server keeps the session and the browser holds an HttpOnly cookie
 ```json
 // Me
 { "accountId": "0193...", "username": "ana@example.org", "displayName": "Ana", "admin": false,
-  "mcp": false }
+  "mcp": false,
+  "appleProfileUrl": "https://mail.example.org/mail/apple.mobileconfig?emailaddress=ana%40example%2Eorg&name=Ana" }
 ```
 
 `admin` is true when the account holds an admin role (`server_admin` or
 `domain_admin`); the webmail then links to the console at `/admin/`. `mcp`
 is true when AI access is enabled on the server (see "Connected apps").
+`appleProfileUrl` is where an iPhone, iPad or Mac downloads the account's
+configuration profile without signing in ([autoconfig.md](autoconfig.md),
+section 5); the webmail shows it as a QR code and a button. It is absent when
+autoconfiguration is off or the username is not an email address.
 
 ## JMAP
 

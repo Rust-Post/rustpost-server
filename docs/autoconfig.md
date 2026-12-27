@@ -262,6 +262,23 @@ Management reference (TopLevel, Mail, CalDAV, CardDAV):
   address, and `https://<hostname>/dav/` as the principal URL, from which
   the device discovers the principal (RFC 6764).
 
+The same profile is served **without a session** at
+`GET /mail/apple.mobileconfig?emailaddress=<address>&name=<name>` (also
+`HEAD`), so that a phone can fetch it after scanning the QR code that the
+webmail shows in Settings. `Me` carries the full link as `appleProfileUrl`
+([web-api.md](web-api.md)), on `hostname` and `https_port`. The answer depends
+only on the request and the hosted domains:
+
+- It holds the announced servers, which the protocols above already give to
+  anyone, and the address and name the link itself carries. It never reads
+  the account, so an address without an account gets a profile too, and the
+  link has no token and does not expire.
+- `400` when the address is missing or malformed, `404` when the server does
+  not host its domain. `name` is optional: control characters are dropped and
+  it is cut to 64 characters.
+- It counts towards the request limit of section 7. Its query is not logged,
+  because it holds a person's name.
+
 No password is included; the device asks for it while installing. The
 `PayloadUUID`s are derived from the server name and the address, so a
 profile downloaded again replaces the installed one. Being unsigned, iOS
@@ -286,14 +303,15 @@ RustPost serves no plain HTTP on port 80, so the old unauthenticated
 ## 7. Security
 
 - No authentication: none of the three protocols uses it for this step,
-  and the answers hold nothing secret.
+  and the answers hold nothing secret. The same goes for the Apple profile
+  by link (section 5).
 - Limited per client network like WKD (`/64` for IPv6), 120 requests per
   minute; over it, `429` with `Retry-After: 60`.
 - Request bodies over 16 KiB: `413`. Only POST v1 reads a body.
-- Every value written into XML is escaped; the only request value echoed
-  is the email address, and only after it passed validation (ASCII,
-  `local@domain`, at most 254 octets, no XML or header specials). JSON is
-  written by `serde_json`.
+- Every value written into XML is escaped; the request values echoed are
+  the email address, only after it passed validation (ASCII, `local@domain`,
+  at most 254 octets, no XML or header specials), and the `name` of the Apple
+  profile, cleaned as section 5 says. JSON is written by `serde_json`.
 - Answers that contain an address are `Cache-Control: no-store`.
 - No CORS headers: browsers have no use for these endpoints.
 

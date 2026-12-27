@@ -648,3 +648,102 @@ async fn apple_profile_needs_a_session() {
     assert!(!body.contains("caldav") && !body.contains("carddav"));
     assert!(!body.contains("Password</key>\n      <string>"));
 }
+
+/// The link of the webmail's QR code: `Me` announces it, and it answers a
+/// phone that has no session with the signed-in user's profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn apple_profile_by_link() {
+    let env = env().await;
+    let host = "mail.rustpost.org";
+    let me = sign_in(&env).await;
+    let url = me["appleProfileUrl"].as_str().unwrap();
+    let path = url.strip_prefix("https://mail.rustpost.org").unwrap();
+    assert_eq!(
+        path,
+        "/mail/apple.mobileconfig?emailaddress=jorge%40rustpost%2Eorg&name=Jorge"
+    );
+    let reply = env.get(path, host).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.header("content-type"),
+        "application/x-apple-aspen-config"
+    );
+    assert_eq!(reply.header("cache-control"), "no-store");
+    for value in ["jorge@rustpost.org", "Jorge", "com.apple.mail.managed"] {
+        assert!(reply.body.contains(&format!("<string>{value}</string>")));
+    }
+    let head = env.call("HEAD", path, host, "198.51.100.7", "").await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.body, "");
+    assert_eq!(head.header("content-length"), reply.body.len().to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apple_profile_by_link_tells_nothing_about_accounts() {
+    let env = env().await;
+    let host = "mail.rustpost.org";
+    let path = "/mail/apple.mobileconfig";
+    // No account has this address; without a name the profile has an empty one.
+    let nobody = env
+        .get(&format!("{path}?emailaddress=nobody@rustpost.org"), host)
+        .await;
+    assert_eq!(nobody.status, StatusCode::OK);
+    // An account's own name is not filled in.
+    let jorge = env
+        .get(&format!("{path}?emailaddress=jorge@rustpost.org"), host)
+        .await;
+    assert_eq!(jorge.status, StatusCode::OK);
+    assert!(!jorge.body.contains("Jorge"));
+    // The name is cleaned and escaped.
+    let hostile = env
+        .get(
+            &format!("{path}?emailaddress=a@rustpost.org&name=%00A%0A%3C/string%3E%26"),
+            host,
+        )
+        .await;
+    assert!(
+        hostile
+            .body
+            .contains("<string>A&lt;/string&gt;&amp;</string>")
+    );
+    for (query, status) in [
+        ("", StatusCode::BAD_REQUEST),
+        ("?emailaddress=%3Cx%3E", StatusCode::BAD_REQUEST),
+        ("?emailaddress=ana@gmail.com", StatusCode::NOT_FOUND),
+    ] {
+        let reply = env.get(&format!("{path}{query}"), host).await;
+        assert_eq!(reply.status, status, "{query}");
+    }
+    let post = env.call("POST", path, host, "198.51.100.7", "").await;
+    assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_apple_link_when_off() {
+    let env = env_with(None, 1000).await;
+    let me = sign_in(&env).await;
+    assert_eq!(me["username"], "jorge@rustpost.org");
+    assert!(me.get("appleProfileUrl").is_none());
+}
+
+/// The `Me` document a sign-in answers.
+async fn sign_in(env: &Env) -> serde_json::Value {
+    let mut login = HttpRequest::builder()
+        .method("POST")
+        .uri("/api/auth/login")
+        .header("host", "mail.rustpost.org")
+        .header("content-type", "application/json")
+        .header("x-rustpost-request", "1")
+        .body(Body::from(
+            serde_json::json!({"username": "jorge@rustpost.org", "password": test_password()})
+                .to_string(),
+        ))
+        .unwrap();
+    login
+        .extensions_mut()
+        .insert(Peer("198.51.100.7:40000".parse().unwrap()));
+    let response = env.router.clone().oneshot(login).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}

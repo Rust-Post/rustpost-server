@@ -169,6 +169,11 @@ struct Me {
     /// MCP is enabled, so the webmail shows "Connected apps" (docs/mcp.md
     /// 6.1).
     mcp: bool,
+    /// Where a phone gets this account's Apple configuration profile
+    /// without signing in (docs/autoconfig.md 5); the webmail shows it as a
+    /// QR code. Absent when autoconfiguration is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apple_profile_url: Option<String>,
 }
 
 impl Me {
@@ -184,6 +189,11 @@ impl Me {
             display_name: account.display_name.clone(),
             admin: !grants.is_empty(),
             mcp: app.inner.mcp.is_some(),
+            apple_profile_url: app
+                .inner
+                .autoconfig
+                .as_ref()
+                .and_then(|settings| settings.apple_url(&account.login, &account.display_name)),
         })
     }
 }
