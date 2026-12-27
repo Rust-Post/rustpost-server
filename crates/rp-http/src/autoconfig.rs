@@ -1,11 +1,13 @@
 //! Mail client autoconfiguration (docs/autoconfig.md): Microsoft
-//! Autodiscover v1 (POX XML) and v2 (JSON), and Mozilla autoconfig.
+//! Autodiscover v1 (POX XML) and v2 (JSON), Mozilla autoconfig, and the
+//! Apple configuration profile.
 //!
 //! The paths are matched without regard to case, so they are found by a
 //! middleware in front of the router rather than by routes. Nothing here
 //! needs a session; requests are limited per client network like WKD. The
-//! only request value ever echoed is an email address that passed
-//! [`valid_address`], and it is escaped anyway.
+//! only request values ever echoed are an email address that passed
+//! [`valid_address`] and, in the Apple profile, the name to send mail as,
+//! cleaned by [`profile_name`]; both are escaped anyway.
 
 use crate::{App, Peer, limit, wkd};
 use axum::body::{Body, to_bytes};
@@ -13,7 +15,7 @@ use axum::extract::{Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rp_dav::xml;
 use rp_mail::RateLimiter;
 use serde_json::json;
@@ -38,6 +40,13 @@ const OUTLOOK_RESPONSE: &str =
     "schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a";
 const MOBILESYNC_RESPONSE: &str =
     "schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006";
+
+/// The Apple profile without a session, for a phone that scanned the
+/// webmail's QR code (docs/autoconfig.md 5).
+const APPLE_PATH: &str = "/mail/apple.mobileconfig";
+/// Longest name taken into the profile and its link, in characters: the
+/// link has to fit a QR code that a phone reads easily.
+const MAX_PROFILE_NAME: usize = 64;
 
 const V2_PREFIX: &str = "/autodiscover/autodiscover.json/v1.0/";
 
@@ -114,6 +123,23 @@ impl Settings {
 
     fn dav_url(&self) -> String {
         format!("https://{}/dav/", self.https_authority(&self.hostname))
+    }
+
+    /// The address of the Apple profile for a login, which works without a
+    /// session. `None` when the login is not an email address.
+    pub fn apple_url(&self, login: &str, name: &str) -> Option<String> {
+        let address = valid_address(login)?;
+        let mut url = format!(
+            "https://{}{APPLE_PATH}?emailaddress={}",
+            self.https_authority(&self.hostname),
+            utf8_percent_encode(&address, NON_ALPHANUMERIC)
+        );
+        let name = profile_name(name);
+        if !name.is_empty() {
+            url.push_str("&name=");
+            url.extend(utf8_percent_encode(&name, NON_ALPHANUMERIC));
+        }
+        Some(url)
     }
 
     /// Autodiscover v2's `Url` for a domain (docs/autoconfig.md 3).
@@ -200,6 +226,17 @@ pub(crate) fn valid_address(raw: &str) -> Option<String> {
     }
     let domain = valid_domain(domain)?;
     Some(format!("{}@{domain}", local.to_ascii_lowercase()))
+}
+
+/// A display name fit for the profile: one line, no characters XML 1.0
+/// forbids, at most [`MAX_PROFILE_NAME`] characters.
+fn profile_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+        .take(MAX_PROFILE_NAME)
+        .collect();
+    cleaned.trim().to_owned()
 }
 
 fn domain_part(address: &str) -> &str {
@@ -496,8 +533,15 @@ fn plist_dict(out: &mut String, indent: &str, entries: &[(&str, Plist<'_>)]) {
 /// for it while installing.
 pub(crate) fn render_mobileconfig(settings: &Settings, address: &str, name: &str) -> String {
     let host = settings.hostname.as_str();
-    let prefix = format!("{}.autoconfig", reverse_host(host));
     let account_key = address.to_ascii_lowercase();
+    let top_uuid = profile_uuid(host, &account_key, "profile");
+    // One identifier per account: a device replaces the installed profile
+    // that has the same one, which must not be another mailbox's.
+    let prefix = format!(
+        "{}.autoconfig.{}",
+        reverse_host(host),
+        top_uuid.to_ascii_lowercase()
+    );
     let dav_path = settings.dav_url();
     let mut payloads = String::new();
     let mut mail_entries = None;
@@ -592,7 +636,6 @@ pub(crate) fn render_mobileconfig(settings: &Settings, address: &str, name: &str
     let description = format!(
         "Settings for {address} on {host}. Your password is asked for during installation."
     );
-    let top_uuid = uuid("profile");
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -633,8 +676,39 @@ pub(crate) async fn apple_profile(app: &App, account: &rp_mail::Account) -> Resp
     let Some(address) = valid_address(&account.login) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let body = render_mobileconfig(settings, &address, &account.display_name);
-    let file = format!("{}.mobileconfig", domain_part(&address));
+    profile_answer(settings, &address, &account.display_name, false)
+}
+
+/// `GET /mail/apple.mobileconfig?emailaddress=<address>&name=<name>`: the
+/// same profile without a session. Like the other answers here it depends
+/// only on the request and the hosted domains, so it neither tells whether
+/// the account exists nor holds anything the server knows about it.
+async fn apple_public(app: &App, settings: &Settings, request: Request) -> Response {
+    let head = request.method() == Method::HEAD;
+    if request.method() != Method::GET && !head {
+        return method_not_allowed("GET, HEAD");
+    }
+    let uri = request.uri();
+    let Some(address) = query_param(uri, "emailaddress")
+        .as_deref()
+        .and_then(valid_address)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match hosted(app, domain_part(&address)).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(()) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+    let name = query_param(uri, "name").unwrap_or_default();
+    profile_answer(settings, &address, &name, head)
+}
+
+fn profile_answer(settings: &Settings, address: &str, name: &str, head: bool) -> Response {
+    let body = render_mobileconfig(settings, address, &profile_name(name));
+    let length = body.len();
+    let body = if head { String::new() } else { body };
+    let file = format!("{}.mobileconfig", domain_part(address));
     let disposition = crate::routes::disposition(&file);
     let mut response = (StatusCode::OK, body).into_response();
     let headers = response.headers_mut();
@@ -642,6 +716,7 @@ pub(crate) async fn apple_profile(app: &App, account: &rp_mail::Account) -> Resp
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/x-apple-aspen-config"),
     );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
@@ -657,6 +732,7 @@ pub(crate) enum Route {
     /// Autodiscover v2; the address when it came in the path.
     Json(Option<String>),
     Mozilla,
+    Apple,
 }
 
 /// Which endpoint a path names, if any, without regard to case.
@@ -674,6 +750,7 @@ pub(crate) fn classify(path: &str) -> Option<Route> {
         "/mail/config-v1.1.xml"
         | "/.well-known/autoconfig/mail/config-v1.1.xml"
         | "/.well-known/client-autoconfig.xml" => Some(Route::Mozilla),
+        APPLE_PATH => Some(Route::Apple),
         _ => {
             // ASCII lowercasing keeps byte offsets, so the original case
             // of the address is sliced from `path`.
@@ -719,6 +796,7 @@ pub(crate) async fn dispatch(State(app): State<App>, request: Request, next: Nex
         Route::Pox => pox(&app, settings, request).await,
         Route::Json(email) => json_v2(&app, settings, request, email).await,
         Route::Mozilla => mozilla(&app, settings, request).await,
+        Route::Apple => apple_public(&app, settings, request).await,
     }
 }
 
@@ -1395,9 +1473,26 @@ mod tests {
             })
         };
         assert_eq!(value(top, "PayloadType").as_deref(), Some("Configuration"));
-        assert_eq!(
-            value(top, "PayloadIdentifier").as_deref(),
-            Some("org.rustpost.mail.autoconfig")
+        // The identifiers name the account, so that a second mailbox on the
+        // device does not replace the first; downloading again gives the same.
+        let identifiers = |profile: &str| -> Vec<String> {
+            profile
+                .split("<key>PayloadIdentifier</key>")
+                .skip(1)
+                .map(|rest| rest.split(['<', '>']).nth(2).unwrap().to_owned())
+                .collect()
+        };
+        let own = identifiers(&profile);
+        assert_eq!(own.len(), 4);
+        let id = value(top, "PayloadIdentifier").unwrap();
+        assert!(id.starts_with("org.rustpost.mail.autoconfig."), "{id}");
+        assert!(own.iter().all(|other| other.starts_with(&id)));
+        let of = |address| identifiers(&render_mobileconfig(&settings(), address, "Jorge"));
+        assert_eq!(of("Jorge@rustpost.org"), own);
+        assert!(
+            of("ana@rustpost.org")
+                .iter()
+                .all(|other| !own.contains(other))
         );
         let array = top.children.iter().find(|c| c.name == "array").unwrap();
         let payloads: Vec<_> = array.children.iter().collect();
