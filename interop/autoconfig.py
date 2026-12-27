@@ -337,6 +337,10 @@ def test_apple_profile(server):
                                      cookie=cookie)[1])
     check(again["PayloadUUID"] == profile["PayloadUUID"],
           "downloading again gives the same UUIDs, so it replaces the installed profile")
+    other = plistlib.loads(e2e.https(
+        server, "GET", f"/mail/apple.mobileconfig?emailaddress=other@{DOMAIN}")[1])
+    check(other["PayloadIdentifier"] != profile["PayloadIdentifier"],
+          "another account's profile has its own identifier, so both can be installed")
     me = json.loads(e2e.https(server, "GET", "/api/auth/me", cookie=cookie)[1])
     link = urllib.parse.urlsplit(me["appleProfileUrl"])
     check(link.netloc == f"{MAIL_HOST}:{server.http_port}", "the profile link is on the mail host")

@@ -280,8 +280,9 @@ only on the request and the hosted domains:
   because it holds a person's name.
 
 No password is included; the device asks for it while installing. The
-`PayloadUUID`s are derived from the server name and the address, so a
-profile downloaded again replaces the installed one. Being unsigned, iOS
+`PayloadUUID`s and `PayloadIdentifier`s are derived from the server name and
+the address, so a profile downloaded again replaces the installed one, and
+the profiles of two accounts are installed side by side. Being unsigned, iOS
 and macOS show it as "Unverified" **(unverified: whether `UseSSL` with a
 STARTTLS-only port works, and whether the `/dav/` principal URL is
 followed)**.

@@ -533,8 +533,15 @@ fn plist_dict(out: &mut String, indent: &str, entries: &[(&str, Plist<'_>)]) {
 /// for it while installing.
 pub(crate) fn render_mobileconfig(settings: &Settings, address: &str, name: &str) -> String {
     let host = settings.hostname.as_str();
-    let prefix = format!("{}.autoconfig", reverse_host(host));
     let account_key = address.to_ascii_lowercase();
+    let top_uuid = profile_uuid(host, &account_key, "profile");
+    // One identifier per account: a device replaces the installed profile
+    // that has the same one, which must not be another mailbox's.
+    let prefix = format!(
+        "{}.autoconfig.{}",
+        reverse_host(host),
+        top_uuid.to_ascii_lowercase()
+    );
     let dav_path = settings.dav_url();
     let mut payloads = String::new();
     let mut mail_entries = None;
@@ -629,7 +636,6 @@ pub(crate) fn render_mobileconfig(settings: &Settings, address: &str, name: &str
     let description = format!(
         "Settings for {address} on {host}. Your password is asked for during installation."
     );
-    let top_uuid = uuid("profile");
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
@@ -1467,9 +1473,26 @@ mod tests {
             })
         };
         assert_eq!(value(top, "PayloadType").as_deref(), Some("Configuration"));
-        assert_eq!(
-            value(top, "PayloadIdentifier").as_deref(),
-            Some("org.rustpost.mail.autoconfig")
+        // The identifiers name the account, so that a second mailbox on the
+        // device does not replace the first; downloading again gives the same.
+        let identifiers = |profile: &str| -> Vec<String> {
+            profile
+                .split("<key>PayloadIdentifier</key>")
+                .skip(1)
+                .map(|rest| rest.split(['<', '>']).nth(2).unwrap().to_owned())
+                .collect()
+        };
+        let own = identifiers(&profile);
+        assert_eq!(own.len(), 4);
+        let id = value(top, "PayloadIdentifier").unwrap();
+        assert!(id.starts_with("org.rustpost.mail.autoconfig."), "{id}");
+        assert!(own.iter().all(|other| other.starts_with(&id)));
+        let of = |address| identifiers(&render_mobileconfig(&settings(), address, "Jorge"));
+        assert_eq!(of("Jorge@rustpost.org"), own);
+        assert!(
+            of("ana@rustpost.org")
+                .iter()
+                .all(|other| !own.contains(other))
         );
         let array = top.children.iter().find(|c| c.name == "array").unwrap();
         let payloads: Vec<_> = array.children.iter().collect();
