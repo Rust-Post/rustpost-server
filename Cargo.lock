@@ -4416,6 +4416,7 @@ dependencies = [
  "rp-spam",
  "rp-store",
  "rp-store-postgres",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",

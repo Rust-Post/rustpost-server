@@ -110,6 +110,23 @@ pub async fn store_and_url() -> (PostgresStore, String) {
 }
 
 impl PostgresStore {
+    /// Makes every later query fail, as when the database goes away.
+    pub async fn disconnect(&self) {
+        self.pool.close().await;
+    }
+
+    /// Makes the newest migration look not applied, as after installing a
+    /// newer version that has not started yet.
+    pub async fn forget_newest_migration(&self) {
+        sqlx::query(
+            "DELETE FROM _sqlx_migrations \
+             WHERE version = (SELECT max(version) FROM _sqlx_migrations)",
+        )
+        .execute(&self.pool)
+        .await
+        .expect("the store is migrated");
+    }
+
     /// Opens the same schema again, as a restarted node would. The copy
     /// does not own the schema: it goes when the original store does.
     pub async fn reopen(&self) -> rp_store::Result<PostgresStore> {

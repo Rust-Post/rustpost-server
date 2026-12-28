@@ -934,6 +934,49 @@ impl Config {
         Ok(config)
     }
 
+    /// What `serve` requires of a configuration beyond what parsing does.
+    /// `serve` calls this before it opens anything, and `rustpost doctor`
+    /// reports it: a new requirement belongs here.
+    pub fn check_serve(&self) -> anyhow::Result<()> {
+        let tls = self.tls_served();
+        self.mcp()?;
+        self.tracking.retention()?;
+        self.antispam.defaults(&self.hostname)?;
+        self.antispam.filter(&self.hostname)?;
+        self.antispam.nameservers()?;
+        let zone = &self.calendar.default_time_zone;
+        if self.calendar.enabled && rp_ical::tz::iana(zone).is_none() {
+            bail!("[calendar] default_time_zone: {zone} is not a time zone this server knows");
+        }
+        if (self.submission.listen.is_some() || self.submission.tls_listen.is_some()) && !tls {
+            bail!("[submission] needs a [tls] section: logins only happen over TLS");
+        }
+        if self.imap.tls_listen.is_some() && !tls {
+            bail!("imap.tls_listen needs a [tls] section");
+        }
+        if let Some(http) = &self.http
+            && !tls
+            && !http.allow_insecure_http
+        {
+            bail!("[http] needs a [tls] section (or allow_insecure_http for development)");
+        }
+        if self.classify.listen.is_some() && !self.antispam.content_filter {
+            bail!("[classify] listen needs the content filter on this node");
+        }
+        // Deliveries and the ACME controller look names up with them.
+        if self.outbound.queue_worker || self.tls_managed {
+            self.outbound.dns_settings()?;
+        }
+        if self.outbound.queue_worker {
+            for relay in &self.outbound.smarthosts {
+                if relay.username.is_some() != relay.password.is_some() {
+                    bail!("smarthost {} needs both username and password", relay.host);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,

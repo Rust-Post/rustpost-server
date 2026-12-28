@@ -176,18 +176,30 @@ pub struct Probe {
 /// a configuration.
 pub async fn check(backend: &Backend) -> Result<Probe> {
     let started = Instant::now();
-    let store: Arc<dyn BlobStore> = match backend {
-        Backend::Fs(fs) => Arc::new(FsBlobStore::new(&fs.path)),
-        Backend::S3(s3) => Arc::new(S3BlobStore::open_for_probe(s3, &config::process_env)?),
+    let (store, scratch): (Arc<dyn BlobStore>, _) = match backend {
+        // In a directory of its own: probes at the same time would remove
+        // each other's.
+        Backend::Fs(fs) => {
+            let scratch = fs.path.join(format!(".probe-{}", uuid::Uuid::now_v7()));
+            (Arc::new(FsBlobStore::new(&scratch)), Some(scratch))
+        }
+        Backend::S3(s3) => (
+            Arc::new(S3BlobStore::open_for_probe(s3, &config::process_env)?),
+            None,
+        ),
     };
-    tokio::time::timeout(CHECK_TIMEOUT, probe(store.as_ref()))
-        .await
-        .map_err(|_| {
-            BlobError::Backend(format!(
-                "no answer within {} seconds",
-                CHECK_TIMEOUT.as_secs()
-            ))
-        })??;
+    let result = tokio::time::timeout(CHECK_TIMEOUT, probe(store.as_ref())).await;
+    if let Some(scratch) = scratch {
+        // Only what the probe made is in there. What a disk that failed it
+        // does not let go of stays, under a name that says what it is.
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(scratch)).await;
+    }
+    result.map_err(|_| {
+        BlobError::Backend(format!(
+            "no answer within {} seconds",
+            CHECK_TIMEOUT.as_secs()
+        ))
+    })??;
     Ok(Probe {
         backend: backend.name(),
         location: backend.location(),
@@ -231,6 +243,27 @@ async fn probe(store: &dyn BlobStore) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn checks_at_once_do_not_disturb_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Backend::Fs(FsConfig {
+            path: dir.path().join("blobs"),
+        }));
+        for _ in 0..25 {
+            let checks: Vec<_> = (0..8)
+                .map(|_| {
+                    let backend = backend.clone();
+                    tokio::spawn(async move { check(&backend).await })
+                })
+                .collect();
+            for check in checks {
+                check.await.unwrap().unwrap();
+            }
+        }
+        let left = std::fs::read_dir(dir.path().join("blobs")).unwrap().count();
+        assert_eq!(left, 0);
+    }
 
     #[tokio::test]
     async fn default_writer_buffers_into_put() {

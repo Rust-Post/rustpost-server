@@ -4,6 +4,7 @@ mod acme;
 mod blobs;
 mod config;
 mod directory;
+mod doctor;
 mod models;
 mod setup;
 mod spam;
@@ -423,6 +424,10 @@ enum Top {
         #[arg(long)]
         check: bool,
     },
+    /// Look the installation over: configuration, database, certificate,
+    /// storage, ports, port 25 out and DNS, with what to do about each
+    /// problem. Exits with 1 when something is broken (docs/doctor.md)
+    Doctor(doctor::DoctorArgs),
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
@@ -905,6 +910,7 @@ async fn inbound_filter(
 }
 
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
+    config.check_serve()?;
     let trace_retention = config.tracking.retention()?;
     // Before anything is opened: a mistake in [mcp] stops the start.
     let mcp = config.mcp()?;
@@ -1305,6 +1311,19 @@ async fn main() -> anyhow::Result<()> {
             init_logs("setup");
             return setup::cli::run(&cli.config, *args).await;
         }
+        // Before the configuration is loaded: a file that does not load is
+        // one of its findings. Its log goes to stderr, apart from the
+        // report.
+        Top::Doctor(args) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "off".into()))
+                .with_writer(std::io::stderr)
+                .init();
+            let healthy = doctor::run(&cli.config, &args).await?;
+            std::io::Write::flush(&mut std::io::stdout())?;
+            // Not a return: that would wait for a check stuck in a read.
+            std::process::exit(doctor::exit_status(healthy));
+        }
         // No configuration needed: it only writes files.
         Top::Models(ModelsCommand::Fetch {
             id,
@@ -1318,7 +1337,9 @@ async fn main() -> anyhow::Result<()> {
     init_logs(&config.hostname);
 
     match command {
-        Top::Serve(_) | Top::Setup(_) | Top::Models(_) => unreachable!("handled above"),
+        Top::Serve(_) | Top::Setup(_) | Top::Models(_) | Top::Doctor(_) => {
+            unreachable!("handled above")
+        }
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;
