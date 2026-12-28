@@ -4,8 +4,9 @@
 use crate::{PostgresStore, map_err};
 use rp_store::{Result, StoreError};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{ConnectOptions, Connection, Row};
+use sqlx::{ConnectOptions, Connection, PgConnection, PgPool, Row};
 use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Where the database's schema stands against this binary's migrations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,8 +33,9 @@ impl SchemaState {
 pub struct Inspection {
     /// The PostgreSQL version, such as `17.2`.
     pub server_version: String,
-    /// The database's clock, Unix seconds.
-    pub now: i64,
+    /// How many seconds this host's clock is ahead of the database's,
+    /// negative when behind. The time the question took does not count.
+    pub clock_ahead: i64,
     pub schema: SchemaState,
 }
 
@@ -44,10 +46,15 @@ impl PostgresStore {
     /// [`SchemaState::is_current`].
     pub async fn inspect(url: &str) -> Result<(Self, Inspection)> {
         let options: PgConnectOptions = url.parse().map_err(map_err)?;
-        let options = options.options([("default_transaction_read_only", "on")]);
+        Self::inspect_with(options.options([(READ_ONLY, "on")])).await
+    }
+
+    async fn inspect_with(options: PgConnectOptions) -> Result<(Self, Inspection)> {
         // One plain connection first: the pool would retry a refused
         // connection and then only say that it timed out.
         let mut connection = options.connect().await.map_err(map_err)?;
+        require_read_only(&mut connection).await.map_err(map_err)?;
+        let before = unix_now();
         let row = sqlx::query(
             "SELECT current_setting('server_version'), \
              floor(extract(epoch FROM clock_timestamp()))::bigint, \
@@ -56,6 +63,7 @@ impl PostgresStore {
         .fetch_one(&mut connection)
         .await
         .map_err(map_err)?;
+        let clock_ahead = ahead(before, row.try_get(1).map_err(map_err)?, unix_now());
         let migrated: bool = row.try_get(2).map_err(map_err)?;
         let applied = if migrated {
             sqlx::query("SELECT version, success, checksum FROM _sqlx_migrations")
@@ -71,16 +79,14 @@ impl PostgresStore {
         };
         let inspection = Inspection {
             server_version: row.try_get(0).map_err(map_err)?,
-            now: row.try_get(1).map_err(map_err)?,
+            clock_ahead,
             schema: compare(applied),
         };
         connection
             .close()
             .await
             .map_err(|error| StoreError::Backend(error.to_string()))?;
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect_lazy_with(options);
+        let pool = pool(options);
         Ok((
             Self {
                 pool,
@@ -89,6 +95,48 @@ impl PostgresStore {
             },
             inspection,
         ))
+    }
+}
+
+const READ_ONLY: &str = "default_transaction_read_only";
+
+/// The pool of an inspected store. Every connection has to say that it is
+/// read-only: a pooler may drop the setting it was opened with.
+fn pool(options: PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|connection, _| Box::pin(require_read_only(connection)))
+        .connect_lazy_with(options)
+}
+
+async fn require_read_only(connection: &mut PgConnection) -> sqlx::Result<()> {
+    let on: String = sqlx::query_scalar("SELECT current_setting($1)")
+        .bind(READ_ONLY)
+        .fetch_one(connection)
+        .await?;
+    if on == "on" {
+        Ok(())
+    } else {
+        Err(sqlx::Error::Protocol(format!(
+            "the startup parameter {READ_ONLY} was dropped on the way"
+        )))
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+/// The least difference that explains a database that said `database` at
+/// some moment between `before` and `after`.
+fn ahead(before: i64, database: i64, after: i64) -> i64 {
+    if database < before {
+        before - database
+    } else {
+        (after - database).min(0)
     }
 }
 
@@ -122,10 +170,32 @@ mod tests {
         let (inspected, found) = PostgresStore::inspect(&url).await.unwrap();
         assert!(found.schema.is_current(), "{:?}", found.schema);
         assert!(found.schema.known > 30);
+        assert!(found.clock_ahead.abs() < 60);
         assert!(inspected.domain_exists("example.org").await.unwrap());
         let refused = inspected.create_domain("example.net").await.unwrap_err();
         assert!(refused.to_string().contains("read-only"), "{refused}");
         assert!(!store.domain_exists("example.net").await.unwrap());
+    }
+
+    /// A pooler that drops the setting: nothing may be read or written.
+    #[tokio::test]
+    async fn a_connection_that_is_not_read_only_is_refused() {
+        let (_store, url) = testing::store_and_url().await;
+        let options: PgConnectOptions = url.parse().unwrap();
+        let refused = PostgresStore::inspect_with(options.clone()).await;
+        let error = refused.err().unwrap().to_string();
+        assert!(error.contains("startup parameter"), "{error}");
+        assert!(pool(options.clone()).acquire().await.is_err());
+        let read_only = options.options([(READ_ONLY, "on")]);
+        assert!(pool(read_only).acquire().await.is_ok());
+    }
+
+    #[test]
+    fn the_time_a_question_takes_is_no_clock_difference() {
+        assert_eq!(ahead(100, 100, 100), 0);
+        assert_eq!(ahead(100, 103, 120), 0);
+        assert_eq!(ahead(100, 90, 120), 10);
+        assert_eq!(ahead(100, 130, 120), -10);
     }
 
     #[tokio::test]

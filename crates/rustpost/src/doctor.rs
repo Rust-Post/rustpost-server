@@ -95,10 +95,10 @@ pub struct Finding {
 impl Finding {
     fn new(check: &str, status: Status, summary: impl Into<String>, fix: Option<String>) -> Self {
         Self {
-            check: check.to_owned(),
+            check: shown(check),
             status,
-            summary: printable(&summary.into()),
-            fix: fix.map(|fix| printable(&fix)),
+            summary: shown(&summary.into()),
+            fix: fix.map(|fix| shown(&fix)),
         }
     }
     fn ok(check: &str, summary: impl Into<String>) -> Self {
@@ -114,6 +114,23 @@ impl Finding {
         Self::new(check, Status::Unknown, summary, None)
     }
 }
+
+/// Rule 5, for everything a finding says: no control characters, and no
+/// `user:password@host`, which a configuration may hold where only a host
+/// belongs.
+fn shown(text: &str) -> String {
+    let secret = |word: &str| {
+        word.rsplit_once('@')
+            .is_some_and(|(before, _)| before.replace("mailto:", "").contains(':'))
+    };
+    printable(text)
+        .split(' ')
+        .map(|word| if secret(word) { LEFT_OUT } else { word })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const LEFT_OUT: &str = "<left out>";
 
 /// Rule 5: DNS answers and greetings are other people's text, and a
 /// terminal obeys control characters.
@@ -177,13 +194,18 @@ impl Report {
 
 /// Runs the checks and prints the report. `Ok(false)` when some check
 /// failed.
-pub async fn run(path: &Path, args: &DoctorArgs) -> anyhow::Result<bool> {
+pub async fn run(
+    path: &Path,
+    args: &DoctorArgs,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<bool> {
     let report = examine(path, args).await;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     } else {
-        print!("{}", report.text());
+        write!(out, "{}", report.text())?;
     }
+    out.flush()?;
     Ok(report.healthy())
 }
 
@@ -348,7 +370,6 @@ fn misconfigured(check: &str, error: &anyhow::Error) -> Finding {
 /// everything between the first and the last quote when an `@` is there,
 /// and any other word with one.
 fn without_credentials(text: &str) -> String {
-    const LEFT_OUT: &str = "<left out>";
     let mut text = text.to_owned();
     for quote in ['"', '`'] {
         if let (Some(from), Some(to)) = (text.find(quote), text.rfind(quote))
@@ -422,7 +443,7 @@ async fn database_checks(
     .await;
     let (store, mut findings) = match opened {
         Ok(Ok((store, inspection))) => {
-            let findings = judge_database(&inspection, unix_now());
+            let findings = judge_database(&inspection);
             let current = inspection.schema.is_current();
             (current.then(|| Arc::new(store)), findings)
         }
@@ -491,7 +512,7 @@ fn judge_unopened(why: &str) -> Finding {
         return Finding::unknown(
             NAME,
             format!(
-                "a connection pooler refuses doctor's read-only connection ({why}); try with a \
+                "a connection pooler does not pass on doctor's read-only setting ({why}); try with a \
                  [store] url that goes to PostgreSQL directly"
             ),
         );
@@ -514,7 +535,7 @@ fn judge_unopened(why: &str) -> Finding {
     )
 }
 
-fn judge_database(inspection: &Inspection, now: i64) -> Vec<Finding> {
+fn judge_database(inspection: &Inspection) -> Vec<Finding> {
     let version = &inspection.server_version;
     let SchemaState {
         known,
@@ -549,7 +570,7 @@ fn judge_database(inspection: &Inspection, now: i64) -> Vec<Finding> {
             format!("PostgreSQL {version}, schema up to date"),
         )
     }];
-    let off = now - inspection.now;
+    let off = inspection.clock_ahead;
     if off.abs() > 5 {
         findings.push(Finding::warn(
             "clock",
@@ -726,6 +747,9 @@ struct Sending {
     /// That name is not the hostname, whose addresses may then be others
     /// than mail leaves from.
     ehlo_differs: bool,
+    /// Whether DNS failed to give all the addresses that a domain's records
+    /// were compared with.
+    address_unread: bool,
 }
 
 impl Sending {
@@ -745,6 +769,7 @@ impl Sending {
             relayed,
             ehlo: ehlo.unwrap_or(&config.hostname).clone(),
             ehlo_differs: ehlo.is_some_and(|ehlo| !same_name(ehlo, &config.hostname)),
+            address_unread: false,
         }
     }
 }
@@ -799,12 +824,45 @@ async fn ehlo_records(resolver: Arc<dyn DnsResolver>, ehlo: String) -> Vec<DnsRe
         return vec![record("A", name, "", "host", v4.and(v6))];
     }
     let mut records = Vec::new();
+    // The PTR of an address that is not known cannot be looked at.
+    for (kind, answer) in [("A", v4), ("AAAA", v6)] {
+        if answer.is_err() {
+            records.push(record(kind, name.clone(), "", "host", answer));
+        }
+    }
     for address in addresses {
         let reverse = rp_admin_api::reverse_name(address);
         let answer = look(&reverse, RecordKind::Ptr).await;
         records.push(record("PTR", reverse, &ehlo, "ptr", answer));
     }
     records
+}
+
+/// The domains to look up, or none and the finding that says why.
+fn listed_domains(
+    listed: Result<rp_store::Result<Vec<String>>, String>,
+    findings: &mut Vec<Finding>,
+) -> Vec<String> {
+    let names = match listed {
+        Ok(Ok(names)) => names,
+        Ok(Err(error)) => {
+            let why = format!("cannot list the domains: {error}");
+            findings.push(Finding::unknown("dns", why));
+            return Vec::new();
+        }
+        Err(why) => {
+            findings.push(Finding::unknown("dns", why));
+            return Vec::new();
+        }
+    };
+    if names.is_empty() {
+        findings.push(Finding::warn(
+            "dns",
+            "the server has no mail domain",
+            "add one in the admin console or with `rustpost domain add`",
+        ));
+    }
+    names
 }
 
 async fn dns(
@@ -814,29 +872,16 @@ async fn dns(
     only: Option<String>,
     resolver: Arc<dyn DnsResolver>,
 ) -> Vec<Finding> {
+    let mut findings = Vec::new();
     let names = match only {
         Some(domain) => vec![domain],
         None => {
             let store = store.clone();
-            match limited(CHECK_LIMIT, async move { domains(&store).await }).await {
-                Ok(Ok(names)) => names,
-                Ok(Err(error)) => {
-                    return vec![Finding::unknown(
-                        "dns",
-                        format!("cannot list the domains: {error}"),
-                    )];
-                }
-                Err(why) => return vec![Finding::unknown("dns", why)],
-            }
+            let listed = limited(CHECK_LIMIT, async move { domains(&store).await }).await;
+            // The server's own name is looked up all the same.
+            listed_domains(listed, &mut findings)
         }
     };
-    if names.is_empty() {
-        return vec![Finding::warn(
-            "dns",
-            "the server has no mail domain",
-            "add one in the admin console or with `rustpost domain add`",
-        )];
-    }
     let keys = store.clone();
     let mail = rp_mail::Mail::new(store.clone(), Arc::new(setup::NoBlobs));
     let mut admin = rp_admin_api::Admin::new(mail.clone(), &config.hostname)
@@ -847,14 +892,18 @@ async fn dns(
             .with_tls_mode(rp_admin_api::TlsMode::Managed)
             .with_tls_store(store.clone());
     }
-    let mut findings = Vec::new();
     if config.crypto.enabled {
         let c = config.clone();
         let opened = limited(CHECK_LIMIT, async move {
-            crate::open_crypto(&c, &mail, store, None).await
+            // `configuration` tells that already.
+            if c.crypto.settings(&c.hostname).is_err() {
+                return Ok(None);
+            }
+            crate::open_crypto(&c, &mail, store, None).await.map(Some)
         });
         match opened.await {
-            Ok(Ok(crypto)) => admin = admin.with_crypto(crypto),
+            Ok(Ok(Some(crypto))) => admin = admin.with_crypto(crypto),
+            Ok(Ok(None)) => {}
             Ok(Err(error)) => findings.push(misconfigured("crypto", &error)),
             Err(why) => findings.push(Finding::unknown("crypto", why)),
         }
@@ -880,15 +929,22 @@ async fn dns(
             (domain, check)
         })
         .collect();
-    let mut server = None;
+    let about_server = {
+        let admin = admin.clone();
+        tokio::spawn(limited(CHECK_LIMIT, async move {
+            admin.server_dns_check().await
+        }))
+    };
     for (domain, check) in checks {
         let name = format!("dns {domain}");
         match check.await.unwrap_or_else(|_| Err(STOPPED.into())) {
             Ok(Ok(Dns::Checked(Some(checked)))) => {
-                let sending = Sending::of(config, Some(&domain));
+                let mut sending = Sending::of(config, Some(&domain));
+                sending.address_unread = checked
+                    .server
+                    .iter()
+                    .any(|checked| checked.record.purpose == "host" && checked.status == "error");
                 findings.extend(judge_dns(&name, &checked.records, &sending));
-                // The same for every domain.
-                server.get_or_insert(checked.server);
             }
             Ok(Ok(Dns::NoKeys)) => findings.push(Finding::warn(
                 &name,
@@ -907,11 +963,14 @@ async fn dns(
         }
     }
     let sending = Sending::of(config, None);
-    if let Some(mut server) = server {
-        // Other servers look at the address mail leaves from.
-        server.retain(|checked| !(sending.ehlo_differs && checked.record.purpose == "ptr"));
-        let name = format!("dns {}", config.hostname);
-        findings.extend(judge_dns(&name, &server, &sending));
+    let name = format!("dns {}", config.hostname);
+    match about_server.await.unwrap_or_else(|_| Err(STOPPED.into())) {
+        Ok(mut server) => {
+            // Other servers look at the address mail leaves from.
+            server.retain(|checked| !(sending.ehlo_differs && checked.record.purpose == "ptr"));
+            findings.extend(judge_dns(&name, &server, &sending));
+        }
+        Err(why) => findings.push(Finding::unknown(&name, why)),
     }
     if sending.ehlo_differs {
         let name = format!("dns {}", sending.ehlo);
@@ -972,7 +1031,17 @@ fn judge_dns(name: &str, records: &[DnsRecordCheck], sending: &Sending) -> Vec<F
             ("ok", _) => Status::Ok,
             ("error", _) => Status::Unknown,
             // They are about the host that sends, which is the relay.
-            _ if sending.relayed && matches!(record.purpose, "spf" | "ptr") => Status::Warn,
+            // Several SPF records are wrong whoever sends.
+            _ if sending.relayed
+                && matches!(record.purpose, "spf" | "ptr")
+                && checked.detail != Some("spf.multiple") =>
+            {
+                Status::Warn
+            }
+            // Nobody looks up the name a relay is greeted with.
+            _ if sending.relayed && greets_relay(checked, sending) => Status::Warn,
+            // Rule 3: it was compared with addresses that are not known.
+            _ if sending.address_unread && compares_addresses(checked) => Status::Unknown,
             // Rule 3: the check does not follow every term.
             _ if record.purpose == "spf" && spf_unclear(checked, sending) => Status::Warn,
             ("missing" | "mismatch", true) => Status::Fail,
@@ -1004,6 +1073,27 @@ fn judge_dns(name: &str, records: &[DnsRecordCheck], sending: &Sending) -> Vec<F
     findings
 }
 
+/// Whether this is the address of an `[outbound] hostname` of its own.
+fn greets_relay(checked: &DnsRecordCheck, sending: &Sending) -> bool {
+    checked.record.purpose == "host"
+        && sending.ehlo_differs
+        && same_name(&checked.record.name, &sending.ehlo)
+}
+
+/// Whether the verdict is that none of the server's addresses is in the
+/// record, which names addresses.
+fn compares_addresses(checked: &DnsRecordCheck) -> bool {
+    let mut words = checked.found.iter().flat_map(|found| found.split(' '));
+    match checked.detail {
+        Some("spf.not_authorized") => words.any(|term| {
+            let term = term.trim_start_matches('+').to_ascii_lowercase();
+            term.starts_with("ip4:") || term.starts_with("ip6:")
+        }),
+        Some("wkd.other_host") => words.any(|word| word.parse::<IpAddr>().is_ok()),
+        _ => false,
+    }
+}
+
 /// Whether an SPF record that seems not to name this server may still do:
 /// through a term the check does not look up, or by the address of another
 /// EHLO name.
@@ -1026,13 +1116,13 @@ fn spf_unclear(checked: &DnsRecordCheck, sending: &Sending) -> bool {
 fn dns_fix(checked: &DnsRecordCheck, sending: &Sending) -> String {
     let record = &checked.record;
     match (record.purpose, checked.detail) {
+        ("spf", Some("spf.multiple")) => {
+            "merge the records into one: with several, SPF fails for every sender".into()
+        }
         ("spf", _) if sending.relayed => {
             "mail of this domain leaves through a smarthost: the record must authorize that \
              relay, as its provider says"
                 .into()
-        }
-        ("spf", Some("spf.multiple")) => {
-            "merge the records into one: with several, SPF fails for every sender".into()
         }
         ("spf", Some("spf.unverified_include")) => format!(
             "nothing, if one of its includes authorizes this server; else add a:{} before the \
@@ -1063,7 +1153,16 @@ fn dns_fix(checked: &DnsRecordCheck, sending: &Sending) -> String {
             record.name,
             record.value.replace("p=quarantine", "p=none")
         ),
+        ("dmarc", Some("dmarc.invalid")) => format!(
+            "correct the record; a valid one is \"{}\"",
+            record.value.replace("p=quarantine", "p=none")
+        ),
         ("dmarc", Some("dmarc.multiple")) => "leave only one of the records".into(),
+        ("mx", Some("mx.not_first")) => {
+            "nothing, if the other server should get the domain's mail first; else give this \
+             server's MX record the lowest number"
+                .into()
+        }
         ("mx", Some(_)) => format!(
             "if this server should receive the domain's mail, publish: {} (nothing to do for \
              mail that comes through a gateway)",
@@ -1076,11 +1175,19 @@ fn dns_fix(checked: &DnsRecordCheck, sending: &Sending) -> String {
             "ask the provider of the address to set its reverse DNS to {}",
             sending.ehlo
         ),
+        ("host", _) if sending.relayed && greets_relay(checked, sending) => {
+            "nothing while a smarthost sends all mail; it matters if this host sends itself".into()
+        }
         ("host", _) => format!("publish an A or AAAA record for {}", record.name),
         ("wkd", Some("wkd.no_certificate")) => format!(
             "get a certificate that also names {}",
             record.name.trim_end_matches('.')
         ),
+        ("dnssec", Some("dnssec.bogus")) => {
+            "the zone is signed, but its signatures do not verify: correct them, or its DS record \
+             at the registrar"
+                .into()
+        }
         (_, Some("dane.insecure")) | ("dnssec", _) => {
             "sign the zone with DNSSEC, publish its DS record at the registrar and use a \
              resolver that passes DNSSEC records along (docs/dane.md)"
@@ -1161,27 +1268,40 @@ fn judge_disk(free: u64, total: u64) -> Finding {
     }
 }
 
-/// Memory, on Linux only.
+/// Memory, on Linux only: elsewhere there is no `/proc`.
 fn memory() -> Vec<Finding> {
-    let read = |path: &str| std::fs::read_to_string(path).ok();
-    memory_limit(
-        read("/proc/meminfo").as_deref(),
-        read("/sys/fs/cgroup/memory.max").as_deref(),
-    )
-    .map(judge_memory)
-    .into_iter()
-    .collect()
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let read = |path: &str| {
+        std::fs::read_to_string(path).map_err(|error| format!("reading {path}: {error}"))
+    };
+    let limit = memory_limit(
+        read("/proc/meminfo"),
+        read("/sys/fs/cgroup/memory.max").ok(),
+    );
+    vec![match limit {
+        Ok(bytes) => judge_memory(bytes),
+        Err(why) => Finding::unknown("memory", why),
+    }]
 }
 
-/// The smaller of the machine's memory and the container's limit.
-fn memory_limit(meminfo: Option<&str>, cgroup: Option<&str>) -> Option<u64> {
+/// The smaller of the machine's memory and the container's limit, or why
+/// neither is known. Many hosts have no container limit to read.
+fn memory_limit(meminfo: Result<String, String>, cgroup: Option<String>) -> Result<u64, String> {
     let machine = meminfo.and_then(|text| {
-        let line = text.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
-        let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-        kib.checked_mul(1024)
+        text.lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))
+            .and_then(|rest| rest.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+            .and_then(|kib| kib.checked_mul(1024))
+            .ok_or_else(|| "/proc/meminfo has no MemTotal".to_owned())
     });
-    let container = cgroup.and_then(|text| text.trim().parse().ok());
-    [machine, container].into_iter().flatten().min()
+    let container: Option<u64> = cgroup.and_then(|text| text.trim().parse().ok());
+    match (machine, container) {
+        (Ok(machine), Some(container)) => Ok(machine.min(container)),
+        (Err(_), Some(container)) => Ok(container),
+        (machine, None) => machine,
+    }
 }
 
 fn judge_memory(bytes: u64) -> Finding {
@@ -1587,6 +1707,9 @@ async fn dnssec(config: &Config) -> Finding {
             );
         }
     };
+    if Sending::of(config, None).relayed {
+        return Finding::ok(NAME, "not needed: a smarthost sends all mail");
+    }
     let why = match resolver.validation().await {
         Ok(true) => return Finding::ok(NAME, "validates: DANE protects outgoing mail"),
         Ok(false) => return Finding::ok(NAME, "validation is off: DANE does not apply"),

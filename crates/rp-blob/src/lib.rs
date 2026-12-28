@@ -157,6 +157,8 @@ pub const PROBE_ORG: OrgId = OrgId(uuid::Uuid::nil());
 
 /// How long [`check`] waits for the whole round trip.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much longer [`check`] waits for its files to go.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// What [`check`] found.
 #[derive(Clone, Debug)]
@@ -188,11 +190,23 @@ pub async fn check(backend: &Backend) -> Result<Probe> {
             None,
         ),
     };
-    let result = tokio::time::timeout(CHECK_TIMEOUT, probe(store.as_ref())).await;
+    let result = tokio::time::timeout(CHECK_TIMEOUT, async {
+        probe(store.as_ref()).await?;
+        // The probe's directories are synced up to its own; a message's are
+        // up to the root, which the server must be able to open.
+        if let Backend::Fs(fs) = backend {
+            fs::sync_root(fs.path.clone()).await?;
+        }
+        Ok::<_, BlobError>(())
+    })
+    .await;
     if let Some(scratch) = scratch {
         // Only what the probe made is in there. What a disk that failed it
         // does not let go of stays, under a name that says what it is.
-        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(scratch)).await;
+        within(CLEANUP_TIMEOUT, move || {
+            let _ = std::fs::remove_dir_all(scratch);
+        })
+        .await;
     }
     result.map_err(|_| {
         BlobError::Backend(format!(
@@ -205,6 +219,12 @@ pub async fn check(backend: &Backend) -> Result<Probe> {
         location: backend.location(),
         elapsed: started.elapsed(),
     })
+}
+
+/// Runs `work` on a thread and waits for it no longer than `limit`: it goes
+/// on alone after that.
+async fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+    let _ = tokio::time::timeout(limit, tokio::task::spawn_blocking(work)).await;
 }
 
 async fn probe(store: &dyn BlobStore) -> Result<()> {
@@ -243,6 +263,87 @@ async fn probe(store: &dyn BlobStore) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that says it did what it did not.
+    struct Liar {
+        blobs: std::sync::Mutex<Option<Arc<Vec<u8>>>>,
+        lie: &'static str,
+    }
+
+    #[async_trait]
+    impl BlobStore for Liar {
+        async fn put(&self, _: OrgId, data: Arc<Vec<u8>>) -> Result<BlobHash> {
+            let hash = hash_of(if self.lie == "hash" { b"other" } else { &data });
+            *self.blobs.lock().unwrap() = Some(data);
+            Ok(hash)
+        }
+
+        async fn get(&self, _: OrgId, hash: &BlobHash) -> Result<Vec<u8>> {
+            match &*self.blobs.lock().unwrap() {
+                Some(_) if self.lie == "content" => Ok(b"other".to_vec()),
+                Some(data) => Ok(data.to_vec()),
+                None => Err(BlobError::NotFound(hash.clone())),
+            }
+        }
+
+        async fn delete(&self, _: OrgId, _: &BlobHash) -> Result<()> {
+            if self.lie != "kept" {
+                *self.blobs.lock().unwrap() = None;
+            }
+            if self.lie == "delete" {
+                return Err(BlobError::Backend("denied".into()));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_believes_nothing() {
+        for (lie, passes) in [
+            ("", true),
+            ("hash", false),
+            ("content", false),
+            ("delete", false),
+            ("kept", false),
+        ] {
+            let blobs = std::sync::Mutex::new(None);
+            let result = probe(&Liar { blobs, lie }).await;
+            assert_eq!(result.is_ok(), passes, "{lie}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_stuck_cleanup_is_left_behind() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        runtime.block_on(within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(20));
+        }));
+        runtime.shutdown_background();
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_root_that_cannot_be_synced_fails_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blobs");
+        let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+        std::fs::create_dir(&path).unwrap();
+        // Entries can be made in it, but it cannot be opened.
+        mode(0o300).unwrap();
+        // Root opens it all the same.
+        let opens = std::fs::File::open(&path).is_ok();
+        let backend = Backend::Fs(FsConfig { path: path.clone() });
+        let checked = check(&backend).await;
+        mode(0o700).unwrap();
+        assert_eq!(checked.is_ok(), opens);
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn checks_at_once_do_not_disturb_each_other() {

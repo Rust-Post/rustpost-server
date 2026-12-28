@@ -178,6 +178,46 @@ pub struct CryptoConfig {
     pub keyserver: Option<String>,
 }
 
+impl CryptoConfig {
+    /// The settings of the crypto domain, as far as the file and the PEM
+    /// files it names tell them; nothing is looked up.
+    pub fn settings(&self, hostname: &str) -> anyhow::Result<rp_crypto::Config> {
+        let mut crypto = rp_crypto::Config::new(hostname);
+        crypto.allow_private_fetch = self.allow_private_fetch;
+        crypto.fetch_port = self.fetch_port;
+        if let Some(keyserver) = &self.keyserver {
+            crypto.keyserver = keyserver.clone();
+        }
+        for path in &self.fetch_roots {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("[crypto] fetch_roots: reading {}", path.display()))?;
+            let roots = rp_crypto::x509::pem_chain(&pem).map_err(|error| {
+                anyhow::anyhow!("[crypto] fetch_roots {}: {error}", path.display())
+            })?;
+            for root in roots {
+                let root = rustls_pki_types::CertificateDer::from(root);
+                rustls::RootCertStore::empty()
+                    .add(root.clone())
+                    .with_context(|| format!("[crypto] fetch_roots {}", path.display()))?;
+                crypto.fetch_roots.push(root);
+            }
+        }
+        if !self.nameservers.is_empty() {
+            let servers = self
+                .nameservers
+                .iter()
+                .map(|server| {
+                    server
+                        .parse::<std::net::SocketAddr>()
+                        .with_context(|| format!("[crypto] nameservers: {server} is not ip:port"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            crypto.nameservers = Some(servers);
+        }
+        Ok(crypto)
+    }
+}
+
 impl Default for CryptoConfig {
     fn default() -> Self {
         Self {
@@ -936,7 +976,9 @@ impl Config {
 
     /// What `serve` requires of a configuration beyond what parsing does.
     /// `serve` calls this before it opens anything, and `rustpost doctor`
-    /// reports it: a new requirement belongs here.
+    /// reports it: a new requirement belongs here. Whatever `serve` makes
+    /// of the file and the files it names is made here too, and dropped:
+    /// reading a file does not tell whether its content can be used.
     pub fn check_serve(&self) -> anyhow::Result<()> {
         let tls = self.tls_served();
         self.mcp()?;
@@ -963,11 +1005,19 @@ impl Config {
         if self.classify.listen.is_some() && !self.antispam.content_filter {
             bail!("[classify] listen needs the content filter on this node");
         }
+        if self.crypto.enabled {
+            self.crypto.settings(&self.hostname)?;
+        }
         // Deliveries and the ACME controller look names up with them.
         if self.outbound.queue_worker || self.tls_managed {
             self.outbound.dns_settings()?;
         }
+        if self.tls_managed {
+            crate::acme::authorities(self.tls_acme_roots.as_deref())?;
+        }
         if self.outbound.queue_worker {
+            rp_queue::HickoryResolver::new(&self.outbound.dns_settings()?)
+                .context("[outbound] DNS settings")?;
             for relay in &self.outbound.smarthosts {
                 if relay.username.is_some() != relay.password.is_some() {
                     bail!("smarthost {} needs both username and password", relay.host);

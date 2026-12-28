@@ -33,6 +33,14 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
+/// What writing the first message of an organization needs of the root.
+pub(crate) async fn sync_root(root: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || sync_dir(&root))
+        .await
+        .map_err(|error| BlobError::Backend(error.to_string()))?
+        .map_err(|error| BlobError::Backend(format!("syncing the directory: {error}")))
+}
+
 /// Temp file, fsync, rename, then fsync the directories the entry depends on.
 fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;

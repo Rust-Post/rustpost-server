@@ -173,10 +173,10 @@ async fn pending_migrations_are_told_and_not_applied() {
     // what is said about it.
     let inspection = |schema| Inspection {
         server_version: "17.2".into(),
-        now: 1000,
+        clock_ahead: 0,
         schema,
     };
-    let status = |schema| judge_database(&inspection(schema), 1000)[0].status;
+    let status = |schema| judge_database(&inspection(schema))[0].status;
     let state = SchemaState::default;
     assert_eq!(status(state()), Status::Ok);
     assert_eq!(
@@ -200,12 +200,12 @@ async fn pending_migrations_are_told_and_not_applied() {
         }),
         Status::Fail
     );
-    for (now, findings) in [(1005, 1), (1006, 2), (994, 2)] {
-        assert_eq!(
-            judge_database(&inspection(state()), now).len(),
-            findings,
-            "{now}"
-        );
+    for (clock_ahead, findings) in [(5, 1), (6, 2), (-6, 2)] {
+        let inspection = Inspection {
+            clock_ahead,
+            ..inspection(state())
+        };
+        assert_eq!(judge_database(&inspection).len(), findings, "{clock_ahead}");
     }
 }
 
@@ -432,10 +432,163 @@ fn spf_and_ptr_are_about_the_host_that_sends() {
     assert_eq!(status(spf(), &of(&relay(""), None)), Status::Warn);
     assert_eq!(status(ptr(), &of(&relay(""), None)), Status::Warn);
     assert!(dns_fix(&spf(), &of(&relay(""), None)).contains("authorize that relay"));
+    // Two records are wrong whoever sends.
+    let two = || check("spf", "mismatch", Some("spf.multiple"), "v=spf1 -all");
+    assert_eq!(status(two(), &of(&relay(""), None)), Status::Fail);
+    assert!(dns_fix(&two(), &of(&relay(""), None)).starts_with("merge the records"));
     let one = relay("\"Example.org\"");
     assert!(of(&one, Some("example.org")).relayed);
     assert!(!of(&one, Some("example.net")).relayed);
     assert!(!of(&one, None).relayed);
+}
+
+/// Domains that cannot be listed are not "no domain", and stop nothing else.
+#[tokio::test]
+async fn the_server_is_looked_up_when_the_domains_cannot_be_listed() {
+    let (_store, url) = testing::store_and_url().await;
+    let (inspected, _) = PostgresStore::inspect(&url).await.unwrap();
+    inspected.disconnect().await;
+    // `configuration` tells what is wrong with this, not a second finding.
+    let config = config("[crypto]\nnameservers = [\"x\"]\n");
+    assert!(config.crypto.enabled);
+    let resolver = Arc::new(FakeDns::default());
+    let found = dns(&config, Arc::new(inspected), None, None, resolver).await;
+    assert_eq!(statuses(&found, "dns"), [Status::Unknown]);
+    assert_eq!(statuses(&found, "crypto"), []);
+    assert!(statuses(&found, "dns mail.example.org").contains(&Status::Fail));
+}
+
+/// DNS that does not answer about the addresses of one name.
+struct Silent(FakeDns, &'static str, &'static [RecordKind]);
+
+#[async_trait::async_trait]
+impl DnsResolver for Silent {
+    async fn lookup(&self, name: &str, kind: RecordKind) -> Result<Vec<String>, DnsError> {
+        if name == self.1 && self.2.iter().any(|k| k.as_str() == kind.as_str()) {
+            return Err(DnsError::Timeout);
+        }
+        self.0.lookup(name, kind).await
+    }
+}
+
+/// A record cannot be told wrong by comparing it with an unknown address.
+#[tokio::test]
+async fn records_with_addresses_are_unknown_without_the_servers_own() {
+    let (store, url) = testing::store_and_url().await;
+    let store = Arc::new(store);
+    let mail = rp_mail::Mail::new(store.clone(), Arc::new(setup::NoBlobs));
+    store.create_domain("good.example").await.unwrap();
+    mail.dkim_dns_records("good.example").await.unwrap();
+    let config = config("[crypto]\nenabled = false\n");
+    let both: &[RecordKind] = &[RecordKind::A, RecordKind::Aaaa];
+    for (record, silent, expected) in [
+        ("v=spf1 ip4:192.0.2.1 -all", both, Status::Unknown),
+        ("v=spf1 ip6:2001:db8::1 -all", &both[1..], Status::Unknown),
+        ("v=spf1 -all", both, Status::Fail),
+        ("v=spf1 ip4:192.0.2.9 -all", &[], Status::Fail),
+    ] {
+        let known = FakeDns::default()
+            .with("good.example.", RecordKind::Txt, record)
+            .with("mail.example.org.", RecordKind::A, "192.0.2.1");
+        let resolver = Arc::new(Silent(known, "mail.example.org.", silent));
+        let (inspected, _) = PostgresStore::inspect(&url).await.unwrap();
+        let found = dns(&config, Arc::new(inspected), None, None, resolver).await;
+        let spf = found.iter().find(|f| f.summary.contains("(spf)")).unwrap();
+        assert_eq!(spf.status, expected, "{record}: {spf:?}");
+    }
+    let unread = Sending {
+        address_unread: true,
+        ..Sending::default()
+    };
+    let wkd = |found: &str| {
+        let wkd = check("wkd", "mismatch", Some("wkd.other_host"), found);
+        judge_dns("dns x", &[wkd], &unread)[0].status
+    };
+    assert_eq!(wkd("192.0.2.1"), Status::Unknown);
+    assert_ne!(wkd("other.example."), Status::Unknown);
+}
+
+#[tokio::test]
+async fn the_ehlo_name_is_judged_by_who_reads_it() {
+    let more = "[outbound]\nhostname = \"out.example.org\"\n";
+    let relay = "[[outbound.smarthost]]\nhost = \"r\"\nport = 465\ntls = \"implicit\"\n";
+    let nothing = ehlo_records(Arc::new(FakeDns::default()), "out.example.org".into()).await;
+    let judged = |more: &str| {
+        let sending = Sending::of(&config(more), None);
+        judge_dns("dns out.example.org", &nothing, &sending).remove(0)
+    };
+    assert_eq!(judged(more).status, Status::Fail);
+    let relayed = judged(&format!("{more}{relay}"));
+    assert_eq!(relayed.status, Status::Warn);
+    assert!(relayed.fix.unwrap().starts_with("nothing while"));
+    // The hostname's own address is where mail arrives, relay or not.
+    let sending = Sending::of(&config(&format!("{more}{relay}")), None);
+    let mut own = check("host", "missing", None, "");
+    own.record.name = "mail.example.org.".into();
+    assert_eq!(judge_dns("dns x", &[own], &sending)[0].status, Status::Fail);
+    // An address family that cannot be looked up is not left out.
+    let known = || {
+        FakeDns::default()
+            .with("out.example.org.", RecordKind::A, "192.0.2.1")
+            .with(
+                "1.2.0.192.in-addr.arpa.",
+                RecordKind::Ptr,
+                "out.example.org.",
+            )
+    };
+    let silent = Silent(known(), "out.example.org.", &[RecordKind::Aaaa]);
+    let records = ehlo_records(Arc::new(silent), "out.example.org".into()).await;
+    let statuses: Vec<_> = records.iter().map(|r| (r.record.kind, r.status)).collect();
+    assert_eq!(statuses, [("AAAA", "error"), ("PTR", "ok")]);
+    // Nor hidden by the other's empty answer.
+    let silent = Silent(FakeDns::default(), "out.example.org.", &[RecordKind::A]);
+    let records = ehlo_records(Arc::new(silent), "out.example.org".into()).await;
+    assert_eq!(records[0].status, "error");
+}
+
+#[test]
+fn advice_that_breaks_nothing() {
+    let mut dmarc = check(
+        "dmarc",
+        "mismatch",
+        Some("dmarc.invalid"),
+        "v=DMARC1; p=nonee",
+    );
+    dmarc.record.value = "v=DMARC1; p=quarantine; rua=mailto:x@example.org".into();
+    let fix = dns_fix(&dmarc, &Sending::default());
+    assert!(
+        fix.contains("p=none") && !fix.contains("p=quarantine"),
+        "{fix}"
+    );
+    let bogus = check("dnssec", "mismatch", Some("dnssec.bogus"), "");
+    assert!(dns_fix(&bogus, &Sending::default()).contains("do not verify"));
+    let second = check("mx", "warning", Some("mx.not_first"), "5 other.example.");
+    assert!(dns_fix(&second, &Sending::default()).starts_with("nothing, if"));
+}
+
+/// Rule 3: a check that stops or hangs is in the report.
+#[tokio::test]
+async fn a_check_that_gives_no_result_is_reported() {
+    let short = Duration::from_millis(50);
+    let checks = vec![
+        start("panics", CHECK_LIMIT, async { panic!("on purpose") }),
+        start("hangs", short, async {
+            // Not for ever: the test's runtime waits for the thread.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Vec::new()
+        }),
+        (
+            "stops".to_owned(),
+            tokio::spawn(async { panic!("on purpose") }),
+        ),
+    ];
+    let found = collect(checks).await;
+    let told: Vec<_> = found.iter().map(|f| (f.check.as_str(), f.status)).collect();
+    let unknown = Status::Unknown;
+    assert_eq!(
+        told,
+        [("panics", unknown), ("hangs", unknown), ("stops", unknown)]
+    );
 }
 
 #[tokio::test]
@@ -451,6 +604,13 @@ async fn every_domain_and_the_server_are_looked_up() {
     };
     let none = look(None, FakeDns::default()).await;
     assert_eq!(statuses(&none, "dns"), [Status::Warn]);
+    // The server's own name is looked up without any domain, and with one
+    // that has no keys yet.
+    assert!(statuses(&none, "dns mail.example.org").contains(&Status::Fail));
+    store.create_domain("early.example").await.unwrap();
+    let early = look(None, FakeDns::default()).await;
+    assert_eq!(statuses(&early, "dns early.example"), [Status::Warn]);
+    assert!(statuses(&early, "dns mail.example.org").contains(&Status::Fail));
 
     let store = Arc::new(store);
     let mail = rp_mail::Mail::new(store.clone(), Arc::new(setup::NoBlobs));
@@ -571,6 +731,87 @@ async fn blob_store_trouble() {
     assert_eq!(blobs(&at(&file)).await[0].status, Status::Fail);
 }
 
+/// Base64 in the lines of 64 characters that PEM wants.
+fn wrapped(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .as_bytes()
+        .chunks(64)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    lines.join("\n")
+}
+
+/// What a file names is used, not only read (each of these stopped `serve`
+/// while doctor found nothing wrong).
+#[test]
+fn files_that_cannot_be_used_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    // The PEM of something that is no certificate.
+    std::fs::write(
+        &file,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let path = file.display();
+    let error = |more: &str| match config(more).check_serve() {
+        Ok(()) => panic!("accepted: {more}"),
+        Err(error) => format!("{error:#}"),
+    };
+    let missing = "[tls]\nmanaged = true\nacme_roots = \"/nowhere.pem\"\n";
+    assert!(error(missing).contains("acme_roots"));
+    let roots = format!("[tls]\nmanaged = true\nacme_roots = \"{path}\"\n");
+    assert!(error(&roots).contains("roots"));
+    let anchor = format!("[outbound]\ndnssec_trust_anchor = \"{path}\"\n");
+    assert!(error(&anchor).contains("[outbound] DNS settings"));
+    let fetch = format!("[crypto]\nfetch_roots = [\"{path}\"]\n");
+    assert!(error(&fetch).contains("fetch_roots"));
+    // An X.509 version 2 certificate: well formed, but no root for rustls.
+    let made = rcgen::generate_simple_self_signed(vec!["ca.example".into()]).unwrap();
+    let mut der = made.cert.der().to_vec();
+    let version = [0xa0, 3, 2, 1, 2];
+    let at = der.windows(5).position(|bytes| bytes == version).unwrap();
+    der[at + 4] = 1;
+    let text = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, der);
+    let text = wrapped(&text);
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{text}\n-----END CERTIFICATE-----\n");
+    std::fs::write(&file, pem).unwrap();
+    assert!(rp_crypto::x509::pem_chain(&std::fs::read(&file).unwrap()).is_ok());
+    assert!(error(&fetch).contains("fetch_roots"));
+    // Not used, so no reason to stop.
+    let idle = anchor + "queue_worker = false\n";
+    assert!(config(&idle).check_serve().is_ok());
+    let off = "[crypto]\nenabled = false\nnameservers = [\"x\"]\n";
+    assert!(config(off).check_serve().is_ok());
+    // The ACME controller asks them on a node that does not deliver, too.
+    let managed = "[outbound]\nqueue_worker = false\nnameservers = [\"x\"]\n\
+                   [tls]\nmanaged = true\n";
+    assert!(error(managed).contains("nameservers"));
+}
+
+#[test]
+fn every_crypto_setting_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("root.pem");
+    let made = rcgen::generate_simple_self_signed(vec!["ca.example".into()]).unwrap();
+    std::fs::write(&file, made.cert.pem()).unwrap();
+    let config = config(&format!(
+        "[crypto]\nkeyserver = \"https://keys.example\"\nallow_private_fetch = true\n\
+         fetch_port = 4443\nnameservers = [\"192.0.2.1:53\"]\nfetch_roots = [\"{}\"]\n",
+        file.display()
+    ));
+    let made = config.crypto.settings("mail.example.org").unwrap();
+    assert_eq!(made.authserv_id, "mail.example.org");
+    assert_eq!(made.keyserver, "https://keys.example");
+    assert!(made.allow_private_fetch);
+    assert_eq!(made.fetch_port, Some(4443));
+    assert_eq!(
+        made.nameservers,
+        Some(vec!["192.0.2.1:53".parse().unwrap()])
+    );
+    assert_eq!(made.fetch_roots.len(), 1);
+}
+
 #[test]
 fn what_serve_refuses() {
     let relay = |user: &str| {
@@ -587,6 +828,8 @@ fn what_serve_refuses() {
         "[tracking]\nretention_days = 0\n",
         "[outbound]\nnameservers = [\"x\"]\n",
         "[antispam]\nnameservers = [\"x\"]\n",
+        "[crypto]\nnameservers = [\"x\"]\n",
+        "[crypto]\nfetch_roots = [\"/nowhere.pem\"]\n",
         "[calendar]\ndefault_time_zone = \"Mars/X\"\n",
         "[mcp]\nenabled = true\npublic_url = \"ftp://x\"\n",
         "[antispam]\ncontent_filter = false\n[classify]\nlisten = \"127.0.0.1:1\"\n",
@@ -623,6 +866,50 @@ async fn credentials_in_urls_are_left_out() {
         let text = report.text();
         assert!(!report.healthy(), "{text}");
         assert!(!text.contains("er22"), "{text}");
+    }
+}
+
+/// Whatever says it: the name of a check, its text or its advice.
+#[tokio::test]
+async fn no_finding_shows_credentials() {
+    let finding = Finding::fail(
+        "smarthost smtp://u:hunter22@relay.example",
+        "u:hunter22@relay.example: failed",
+        "see u:hunter22@relay.example",
+    );
+    let text = serde_json::to_string(&finding).unwrap();
+    assert!(!text.contains("hunter22"), "{text}");
+    let dmarc = "v=DMARC1; p=none; rua=mailto:a@example.org,mailto:b@example.org";
+    assert_eq!(shown(dmarc), dmarc);
+    let nobody = closed_port().await;
+    let relay = config(&format!(
+        "[outbound]\nnameservers = [\"{nobody}\"]\n[[outbound.smarthost]]\n\
+         host = \"smtp://u:hunter22@relay.example\"\nport = 1\ntls = \"implicit\"\n"
+    ));
+    let found = collect(outbound(&relay, &[])).await;
+    assert_eq!(found.len(), 1);
+    let text = serde_json::to_string(&found).unwrap();
+    assert!(!text.contains("hunter22"), "{text}");
+}
+
+/// A closed output is an error to return, not a panic.
+#[tokio::test]
+async fn a_report_that_cannot_be_written_is_an_error() {
+    struct Closed;
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustpost.toml");
+    for json in [false, true] {
+        let args = DoctorArgs { json, ..args() };
+        assert!(run(&path, &args, &mut Closed).await.is_err());
+        assert!(!run(&path, &args, &mut Vec::new()).await.unwrap());
     }
 }
 
@@ -760,6 +1047,17 @@ async fn a_node_that_does_not_deliver_needs_no_dnssec() {
         "[outbound]\nqueue_worker = false\ndnssec = \"validate\"\nnameservers = [\"{nobody}\"]\n"
     ));
     assert_eq!(dnssec(&idle).await.status, Status::Ok);
+    // Nor one whose relay takes all mail; one for some domains is no help.
+    let relayed = |senders: &str| {
+        config(&format!(
+            "[outbound]\ndnssec = \"validate\"\nnameservers = [\"{nobody}\"]\n\
+             [[outbound.smarthost]]\nhost = \"h\"\nport = 1\ntls = \"implicit\"\n\
+             sender_domains = [{senders}]\n"
+        ))
+    };
+    assert_eq!(dnssec(&relayed("")).await.status, Status::Ok);
+    let some = dnssec(&relayed("\"example.org\"")).await;
+    assert_eq!(some.status, Status::Unknown);
 }
 
 #[tokio::test]
@@ -888,10 +1186,22 @@ fn disk_and_memory() {
     assert_eq!(judge_disk(1023 * MIB, 10 * GIB).status, Status::Warn);
     assert_eq!(judge_disk(40 * GIB, 1000 * GIB).status, Status::Warn);
     assert_eq!(judge_disk(60 * GIB, 1000 * GIB).status, Status::Ok);
-    let meminfo = Some("MemTotal:        1964000 kB\nMemFree: 1 kB\n");
-    assert_eq!(memory_limit(meminfo, Some("max\n")), Some(1_964_000 * 1024));
-    assert_eq!(memory_limit(meminfo, Some("268435456\n")), Some(256 * MIB));
-    assert_eq!(memory_limit(None, None), None);
+    let machine = || Ok("MemTotal:        1964000 kB\nMemFree: 1 kB\n".to_owned());
+    let limit = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        memory_limit(machine(), limit("max\n")),
+        Ok(1_964_000 * 1024)
+    );
+    assert_eq!(memory_limit(machine(), None), Ok(1_964_000 * 1024));
+    assert_eq!(memory_limit(machine(), limit("268435456\n")), Ok(256 * MIB));
+    let unread = || Err("denied".to_owned());
+    assert_eq!(memory_limit(unread(), limit("268435456\n")), Ok(256 * MIB));
+    assert_eq!(
+        memory_limit(unread(), limit("max\n")),
+        Err("denied".to_owned())
+    );
+    assert!(memory_limit(Ok("nothing".into()), None).is_err());
+    assert_eq!(memory().len(), usize::from(cfg!(target_os = "linux")));
     assert_eq!(judge_memory(256 * MIB).status, Status::Warn);
     assert_eq!(judge_memory(490 * MIB).status, Status::Ok);
 }
