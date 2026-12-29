@@ -27,7 +27,7 @@ standard error.
 
 | Check | Fails when | Warns when |
 |---|---|---|
-| `configuration` | the file is missing, does not load, or setup is not finished (nothing else is checked then); or the server refuses to start with it, or with a file it names | |
+| `configuration` | the file is missing, does not load, has an `@` in a host name, or setup is not finished (nothing else is checked then); or the server refuses to start with it, or with a file it names | |
 | `database` | it cannot be opened (but `unknown` when only doctor's connection is refused, or it does not answer in time), a newer version migrated it, or a migration is damaged | migrations are pending (`serve` applies them) |
 | `clock` | | this host and the database differ by more than 5 seconds, not counting the time the question took; not listed otherwise |
 | `certificate` | none configured, unreadable, expired, not valid yet, or without the hostname | none issued yet in managed mode, self-signed, no intermediate certificate, or close to its end (14 days, or a fifth of its lifetime if that is less) |

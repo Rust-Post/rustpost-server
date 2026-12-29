@@ -484,6 +484,15 @@ async fn records_with_addresses_are_unknown_without_the_servers_own() {
     for (record, silent, expected) in [
         ("v=spf1 ip4:192.0.2.1 -all", both, Status::Unknown),
         ("v=spf1 ip6:2001:db8::1 -all", &both[1..], Status::Unknown),
+        // The family that is missing cannot be the one in the record.
+        ("v=spf1 ip4:192.0.2.9 -all", &both[1..], Status::Fail),
+        ("v=spf1 ip4:192.0.2.1 -all", &both[..1], Status::Unknown),
+        ("v=spf1 ip6:2001:db8::1 -all", &both[..1], Status::Fail),
+        // Nothing after `all` counts.
+        ("v=spf1 -all ip4:192.0.2.1 a", both, Status::Fail),
+        ("v=spf1 ~all ip4:192.0.2.1 a", both, Status::Fail),
+        ("v=spf1 ?ALL ip4:192.0.2.1 a", both, Status::Fail),
+        ("v=spf1 IP4:192.0.2.1 -all", both, Status::Unknown),
         ("v=spf1 -all", both, Status::Fail),
         ("v=spf1 ip4:192.0.2.9 -all", &[], Status::Fail),
     ] {
@@ -496,16 +505,26 @@ async fn records_with_addresses_are_unknown_without_the_servers_own() {
         let spf = found.iter().find(|f| f.summary.contains("(spf)")).unwrap();
         assert_eq!(spf.status, expected, "{record}: {spf:?}");
     }
-    let unread = Sending {
-        address_unread: true,
-        ..Sending::default()
+    let wkd = |found: &[&str], unread: (bool, bool)| {
+        let mut wkd = check("wkd", "mismatch", Some("wkd.other_host"), "");
+        wkd.found = found.iter().map(|found| (*found).to_owned()).collect();
+        // What was read before one of the families failed.
+        let mut server = vec![check("host", "ok", None, "192.0.2.1")];
+        for (kind, failed) in [("A", unread.0), ("AAAA", unread.1)] {
+            let mut host = check("host", "error", None, "");
+            host.record.kind = kind;
+            server.extend(failed.then_some(host));
+        }
+        let sending = Sending::default().compared_with(&server);
+        judge_dns("dns x", &[wkd], &sending)[0].status == Status::Unknown
     };
-    let wkd = |found: &str| {
-        let wkd = check("wkd", "mismatch", Some("wkd.other_host"), found);
-        judge_dns("dns x", &[wkd], &unread)[0].status
-    };
-    assert_eq!(wkd("192.0.2.1"), Status::Unknown);
-    assert_ne!(wkd("other.example."), Status::Unknown);
+    assert!(wkd(&["192.0.2.9"], (true, false)));
+    assert!(!wkd(&["192.0.2.9"], (false, true)));
+    assert!(wkd(&["2001:db8::1"], (false, true)));
+    assert!(!wkd(&["2001:db8::1"], (true, false)));
+    assert!(wkd(&["192.0.2.1", "2001:db8::1"], (false, true)));
+    assert!(!wkd(&["192.0.2.9", "2001:db8::1"], (false, true)));
+    assert!(!wkd(&["other.example."], (true, true)));
 }
 
 #[tokio::test]
@@ -890,6 +909,47 @@ async fn no_finding_shows_credentials() {
     assert_eq!(found.len(), 1);
     let text = serde_json::to_string(&found).unwrap();
     assert!(!text.contains("hunter22"), "{text}");
+}
+
+/// Spaces and colons in the password included, in the text and in JSON.
+#[tokio::test]
+async fn hosts_with_credentials_are_refused_and_not_shown() {
+    let secret = "smtp://u:hun ter:22 x@relay.example";
+    let nobody = closed_port().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustpost.toml");
+    let args = DoctorArgs {
+        offline: false,
+        smtp_hosts: vec![secret.into()],
+        ..args()
+    };
+    // The user without a password is refused too, with the host's name.
+    let relay = format!(
+        "{BASE}[[outbound.smarthost]]\nhost = \"{secret}\"\nport = 1\n\
+         tls = \"implicit\"\nusername = \"u\"\n"
+    );
+    let direct = format!("{BASE}[outbound]\nnameservers = [\"{nobody}\"]\n");
+    for (text, told) in [
+        (BASE.replace("mail.example.org", secret), "hostname is not"),
+        (
+            format!("{BASE}[outbound]\nhostname = \"{secret}\"\n"),
+            "[outbound] hostname is not",
+        ),
+        (relay, "[[outbound.smarthost]] host is not"),
+        // Only the option has it.
+        (direct, "cannot find the address of <left out>"),
+    ] {
+        std::fs::write(&path, text).unwrap();
+        let report = examine(&path, &args).await;
+        assert!(!report.healthy());
+        let text = report.text();
+        assert!(text.contains(told), "{told}: {text}");
+        for text in [text, serde_json::to_string(&report).unwrap()] {
+            for part in ["hun", "ter:22", "relay.example"] {
+                assert!(!text.contains(part), "{part}: {text}");
+            }
+        }
+    }
 }
 
 /// A closed output is an error to return, not a panic.

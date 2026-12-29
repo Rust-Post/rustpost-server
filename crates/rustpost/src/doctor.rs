@@ -270,7 +270,8 @@ async fn examine(path: &Path, args: &DoctorArgs) -> Report {
         listeners(&c).await
     }));
     if !args.offline {
-        checks.extend(outbound(&config, &args.smtp_hosts));
+        let hosts: Vec<_> = args.smtp_hosts.iter().map(|h| host_only(h)).collect();
+        checks.extend(outbound(&config, &hosts));
         let c = config.clone();
         checks.push(start("dnssec resolver", CHECK_LIMIT, async move {
             vec![dnssec(&c).await]
@@ -323,6 +324,26 @@ async fn limited<T: Send + 'static>(
     }
 }
 
+/// Rule 5: a host with an `@` is a URL with a password in the wrong place.
+/// Names the key that has one: nothing else is then checked, so that no
+/// check can print it, whole or in part, or ask DNS for it.
+fn host_with_password(config: &Config) -> Option<&'static str> {
+    let secret = |host: &String| host.contains('@');
+    if secret(&config.hostname) {
+        Some("hostname")
+    } else if config.outbound.hostname.as_ref().is_some_and(secret) {
+        Some("[outbound] hostname")
+    } else if config.outbound.smarthosts.iter().any(|r| secret(&r.host)) {
+        Some("[[outbound.smarthost]] host")
+    } else {
+        None
+    }
+}
+
+fn host_only(host: &str) -> String {
+    if host.contains('@') { LEFT_OUT } else { host }.to_owned()
+}
+
 /// Loads the file as `serve` does, and applies the same checks to it.
 fn load_config(path: &Path) -> (Option<Config>, Finding) {
     const NAME: &str = "configuration";
@@ -344,6 +365,16 @@ fn load_config(path: &Path) -> (Option<Config>, Finding) {
     match Config::load(path) {
         Err(error) => (None, misconfigured(NAME, &error)),
         Ok(config) => {
+            // Before anything that may repeat the value.
+            if let Some(key) = host_with_password(&config) {
+                let finding = Finding::fail(
+                    NAME,
+                    format!("{key} is not a host name: it has an @ in it"),
+                    "write the name only; a smarthost's user and password go in username and \
+                     password",
+                );
+                return (None, finding);
+            }
             let finding = match config.check_serve() {
                 Ok(()) => Finding::ok(NAME, path.display().to_string()),
                 Err(error) => misconfigured(NAME, &error),
@@ -747,9 +778,11 @@ struct Sending {
     /// That name is not the hostname, whose addresses may then be others
     /// than mail leaves from.
     ehlo_differs: bool,
-    /// Whether DNS failed to give all the addresses that a domain's records
-    /// were compared with.
-    address_unread: bool,
+    /// The families of the server's addresses that DNS failed to give, IPv4
+    /// and IPv6: a domain's records were compared without them.
+    unread: (bool, bool),
+    /// The addresses DNS did give.
+    read: Vec<IpAddr>,
 }
 
 impl Sending {
@@ -769,7 +802,23 @@ impl Sending {
             relayed,
             ehlo: ehlo.unwrap_or(&config.hostname).clone(),
             ehlo_differs: ehlo.is_some_and(|ehlo| !same_name(ehlo, &config.hostname)),
-            address_unread: false,
+            unread: (false, false),
+            read: Vec::new(),
+        }
+    }
+
+    /// `server` is what DNS said of the server when the records were judged.
+    fn compared_with(self, server: &[DnsRecordCheck]) -> Self {
+        let unread = |kind| {
+            server
+                .iter()
+                .any(|checked| checked.record.kind == kind && checked.status == "error")
+        };
+        let found = server.iter().flat_map(|checked| &checked.found);
+        Self {
+            unread: (unread("A"), unread("AAAA")),
+            read: found.filter_map(|found| found.parse().ok()).collect(),
+            ..self
         }
     }
 }
@@ -939,11 +988,7 @@ async fn dns(
         let name = format!("dns {domain}");
         match check.await.unwrap_or_else(|_| Err(STOPPED.into())) {
             Ok(Ok(Dns::Checked(Some(checked)))) => {
-                let mut sending = Sending::of(config, Some(&domain));
-                sending.address_unread = checked
-                    .server
-                    .iter()
-                    .any(|checked| checked.record.purpose == "host" && checked.status == "error");
+                let sending = Sending::of(config, Some(&domain)).compared_with(&checked.server);
                 findings.extend(judge_dns(&name, &checked.records, &sending));
             }
             Ok(Ok(Dns::NoKeys)) => findings.push(Finding::warn(
@@ -1041,7 +1086,7 @@ fn judge_dns(name: &str, records: &[DnsRecordCheck], sending: &Sending) -> Vec<F
             // Nobody looks up the name a relay is greeted with.
             _ if sending.relayed && greets_relay(checked, sending) => Status::Warn,
             // Rule 3: it was compared with addresses that are not known.
-            _ if sending.address_unread && compares_addresses(checked) => Status::Unknown,
+            _ if compares_unread(checked, sending) => Status::Unknown,
             // Rule 3: the check does not follow every term.
             _ if record.purpose == "spf" && spf_unclear(checked, sending) => Status::Warn,
             ("missing" | "mismatch", true) => Status::Fail,
@@ -1081,17 +1126,32 @@ fn greets_relay(checked: &DnsRecordCheck, sending: &Sending) -> bool {
 }
 
 /// Whether the verdict is that none of the server's addresses is in the
-/// record, which names addresses.
-fn compares_addresses(checked: &DnsRecordCheck) -> bool {
-    let mut words = checked.found.iter().flat_map(|found| found.split(' '));
+/// record, which names addresses of a family that could not be read.
+fn compares_unread(checked: &DnsRecordCheck, sending: &Sending) -> bool {
+    let (v4, v6) = sending.unread;
+    let mut found = checked.found.iter();
     match checked.detail {
-        Some("spf.not_authorized") => words.any(|term| {
-            let term = term.trim_start_matches('+').to_ascii_lowercase();
-            term.starts_with("ip4:") || term.starts_with("ip6:")
+        Some("spf.not_authorized") => found
+            .flat_map(|record| spf_terms(record))
+            .any(|term| (v4 && term.starts_with("ip4:")) || (v6 && term.starts_with("ip6:"))),
+        // Every address has to be the server's: a known wrong one settles it.
+        Some("wkd.other_host") => found.all(|address| match address.parse() {
+            Ok(address) if sending.read.contains(&address) => true,
+            Ok(IpAddr::V4(_)) => v4,
+            Ok(IpAddr::V6(_)) => v6,
+            Err(_) => false,
         }),
-        Some("wkd.other_host") => words.any(|word| word.parse::<IpAddr>().is_ok()),
         _ => false,
     }
+}
+
+/// The terms that can authorize a server, in lower case and without `+`:
+/// none after `all` counts.
+fn spf_terms(record: &str) -> impl Iterator<Item = String> {
+    record
+        .split_whitespace()
+        .map(|term| term.trim_start_matches('+').to_ascii_lowercase())
+        .take_while(|term| term.trim_start_matches(['-', '~', '?']) != "all")
 }
 
 /// Whether an SPF record that seems not to name this server may still do:
@@ -1101,8 +1161,7 @@ fn spf_unclear(checked: &DnsRecordCheck, sending: &Sending) -> bool {
     checked.detail == Some("spf.not_authorized")
         && (sending.ehlo_differs
             || checked.found.iter().any(|record| {
-                record.split_whitespace().any(|term| {
-                    let term = term.trim_start_matches('+').to_ascii_lowercase();
+                spf_terms(record).any(|term| {
                     term == "a"
                         || ["a:", "a/", "mx:", "exists:", "ptr"]
                             .iter()
