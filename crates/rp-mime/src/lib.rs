@@ -435,6 +435,35 @@ fn doubtful(part: MessagePart<'_>, end: u32) -> bool {
         })
 }
 
+/// How many containers (multiparts and attached messages) are nested at the
+/// deepest point of a message; 0 for one that holds neither. `None` if the
+/// parser stopped at one of its own limits (64 containers, 10,000 parts, 3
+/// transfer-encoded messages one inside another): what lies past it was not
+/// read, so any count could be too low.
+pub fn container_depth(raw: &[u8]) -> Option<usize> {
+    fn depth(part: MessagePart<'_>) -> Option<usize> {
+        let flags = part.flags();
+        if flags.contains(PartFlags::LIMIT_REACHED) || flags.contains(PartFlags::NESTING_LIMIT) {
+            return None;
+        }
+        if let Some(message) = part.nested() {
+            return Some(1 + depth(message.root_part())?);
+        }
+        if !part.is_multipart() {
+            return Some(0);
+        }
+        let mut deepest = 0;
+        for child in part.children() {
+            deepest = deepest.max(depth(child)?);
+        }
+        Some(1 + deepest)
+    }
+    match MessageParser::new().parse(raw) {
+        Some(message) => depth(message.root_part()),
+        None => Some(0),
+    }
+}
+
 pub fn encode_meta(meta: &MessageMeta) -> String {
     serde_json::to_string(meta).unwrap_or_else(|_| "{}".to_owned())
 }
@@ -1138,5 +1167,55 @@ mod tests {
                 )
             });
         assert_eq!(read.unwrap().join().unwrap(), (true, false));
+    }
+
+    #[test]
+    fn container_depth_counts_multiparts_and_messages() {
+        let depth = |raw: &str| container_depth(raw.as_bytes());
+        let multipart = |level: usize| {
+            format!("Content-Type: multipart/mixed; boundary=b{level}\r\n\r\n--b{level}\r\n")
+        };
+        let message = "Content-Type: message/rfc822\r\n\r\n";
+        let leaf = "Content-Type: text/plain\r\n\r\nx\r\n";
+        assert_eq!(depth(""), Some(0));
+        assert_eq!(depth("Subject: x\r\n\r\nhola\r\n"), Some(0));
+        for n in [1, 2, 10, 32, 33, 60] {
+            let raw = (0..n).map(multipart).collect::<String>() + leaf;
+            assert_eq!(depth(&raw), Some(n), "multiparts");
+            assert_eq!(depth(&(message.repeat(n) + leaf)), Some(n), "messages");
+        }
+        // Side by side is not depth: the deepest part counts, wherever it is.
+        let small = format!("--b0\r\n{}{leaf}--b1--\r\n", multipart(1));
+        let deep = format!("--b0\r\n{}{}{leaf}--b1--\r\n", multipart(1), multipart(2));
+        let side = small.repeat(40);
+        let raw = format!("{}{leaf}{side}{deep}{side}--b0--\r\n", multipart(0));
+        assert_eq!(depth(&raw), Some(3));
+    }
+
+    /// `inner` as a message attached in base64.
+    fn encoded(inner: &str) -> String {
+        let body = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, inner);
+        format!(
+            "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n"
+        )
+    }
+
+    #[test]
+    fn container_depth_is_not_guessed_past_what_the_parser_reads() {
+        let depth = |raw: &str| container_depth(raw.as_bytes());
+        let leaf = "Content-Type: text/plain\r\n\r\nx\r\n";
+        let layers = |n: usize| (0..n).fold(leaf.to_owned(), |inner, _| encoded(&inner));
+        assert_eq!(depth(&layers(3)), Some(3));
+        assert_eq!(depth(&layers(4)), None);
+        // Too many parts, and then the depth.
+        let part = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n";
+        let many = format!("{part}{}{part}", "\r\n\r\n--b\r\n".repeat(10_001));
+        assert_eq!(depth(&many), None);
+        // Neither the time nor the stack grows with the nesting.
+        assert_eq!(depth(&part.repeat(20_000)), None);
+        assert_eq!(
+            depth(&"Content-Type: message/rfc822\r\n\r\n".repeat(20_000)),
+            None
+        );
     }
 }

@@ -429,3 +429,41 @@ async fn saved_settings_reach_a_running_server() {
     }
     panic!("the blocked sender was never refused");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_nested_too_deeply_is_refused_with_a_filter() {
+    let server = server(zone(), |_| {}).await;
+    // The attachment check would refuse some of these by itself.
+    server
+        .mail
+        .update_attachment_policy(
+            "example.org",
+            rp_mail::attachments::AttachmentPolicyChange {
+                enabled: false,
+                use_defaults: true,
+                extensions: Vec::new(),
+                block_encrypted: false,
+                expected_revision: 0,
+                save_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut smtp = Smtp::connect(&server, "client.test").await;
+    let deep = "Content-Type: message/rfc822\r\n\r\n".repeat(33) + "\r\nx\r\n.\r\n";
+    // The filter removes results that claim to be ours. The parser ends the
+    // header at the form feed, so only the removal lets the rest be read as
+    // the attached message's header: the count must come after it.
+    let uncovered = format!(
+        "Content-Type: message/rfc822\r\n\
+         Content-Transfer-Encoding: quoted-printable\r\n\x0c\r\n\
+         Authentication-Results: {HOST}; x=0D=0A=0D=0A\r\n{deep}"
+    );
+    assert_eq!(rp_mime::container_depth(uncovered.as_bytes()), Some(1));
+    for message in [&deep, &uncovered] {
+        let reply = smtp.message("eva@sender.test", message).await;
+        assert_eq!(reply, "550 5.6.0 message nested too deeply\r\n");
+    }
+    assert!(stored(&server, "INBOX").await.is_empty());
+    assert!(stored(&server, "Junk").await.is_empty());
+}

@@ -516,3 +516,38 @@ async fn a_blocked_attachment_is_refused_at_submission() {
     let ana = ana.unwrap().unwrap();
     assert!(server.mail.submissions(ana.id).await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submission_nested_too_deeply_is_refused() {
+    let server = server(true).await;
+    let mut c = Client::connect(&server, true).await;
+    c.send("EHLO laptop\r\n").await;
+    assert!(c.login("ana@example.org").await.starts_with("235"));
+    let nested = |depth| "Content-Type: message/rfc822\r\n\r\n".repeat(depth) + "\r\nx\r\n.\r\n";
+    // The last one shows that the session goes on after the refusals.
+    for (message, expected) in [
+        (nested(33), "550 5.6.0 message nested too deeply\r\n"),
+        (
+            format!(" \r\n{}", nested(33)),
+            "550 5.6.0 message nested too deeply\r\n",
+        ),
+        // `Bcc` is removed on the way. The parser ends the header at the
+        // form feed, so only the removal makes a boundary of what follows.
+        (
+            format!(
+                "Content-Type: message/rfc822\r\n\
+                 Content-Transfer-Encoding: quoted-printable\r\n\x0c\r\n\
+                 Bcc: x=0D=0A=0D=0A\r\n{}",
+                nested(33)
+            ),
+            "550 5.6.0 message nested too deeply\r\n",
+        ),
+        (nested(32), "250 2.0.0 queued as "),
+    ] {
+        c.send("MAIL FROM:<ana@example.org>\r\n").await;
+        c.send("RCPT TO:<bob@example.org>\r\n").await;
+        assert!(c.send("DATA\r\n").await.starts_with("354"));
+        let reply = c.send(&message).await;
+        assert!(reply.starts_with(expected), "{reply}");
+    }
+}
