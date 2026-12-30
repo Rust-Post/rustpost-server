@@ -324,8 +324,9 @@ pub struct TraceEvent {
     pub stage: Option<String>,
     /// `unknown_recipient`, `relay_denied`, `dnsbl`, `blocked` (stage
     /// `rcpt`); `attachment` (a blocked type, a password-protected archive,
-    /// or a message that could not be checked), `spam`, `dmarc`, `dnsbl`,
-    /// `blocked` or `sieve` (stage `data`).
+    /// or a message that could not be checked), `structure`
+    /// (parts nested too deeply), `spam`, `dmarc`, `dnsbl`, `blocked` or
+    /// `sieve` (stage `data`).
     pub reason: Option<String>,
     pub reply: Option<String>,
     pub account: Option<String>,
