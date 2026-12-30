@@ -5,7 +5,7 @@
 //! 1. A save replaces the texts whole and is refused when somebody saved
 //!    since the revision it was made from; then nothing changes, images
 //!    included.
-//! 2. Every stored image is a PNG by its signature and header, at most
+//! 2. Every stored image is a PNG that decodes to its last row, at most
 //!    [`MAX_IMAGE_BYTES`] and [`MAX_IMAGE_SIDE`] pixels a side. Nothing
 //!    that can carry script (SVG) is stored.
 //! 3. A colour is `#rrggbb` and nothing else.
@@ -13,6 +13,7 @@
 use crate::{Mail, MailError, unix_now};
 use rp_store::{BrandingImage, BrandingImageInfo, BrandingRecord, BrandingSave, StoreError};
 use sha2::{Digest, Sha256};
+use std::io::Cursor;
 use thiserror::Error;
 
 pub const MAX_IMAGE_BYTES: usize = 256 * 1024;
@@ -73,7 +74,7 @@ pub enum BrandingError {
     /// The field of this name does not have a valid value.
     #[error("invalid {0}")]
     Invalid(&'static str),
-    /// Not a PNG.
+    /// Not a PNG, or one that does not decode.
     #[error("{0} is not a PNG image")]
     NotPng(&'static str),
     /// Too many bytes or pixels.
@@ -113,6 +114,22 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
+/// Whether every row of the picture can be read. The caller has checked
+/// the size: rows are decoded one at a time and not kept.
+fn decodes(bytes: &[u8]) -> bool {
+    let decode = || -> Result<bool, png::DecodingError> {
+        let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info()?;
+        // The decoder takes a palette picture without its palette.
+        let info = reader.info();
+        if info.color_type == png::ColorType::Indexed && info.palette.is_none() {
+            return Ok(false);
+        }
+        while reader.next_row()?.is_some() {}
+        Ok(true)
+    };
+    decode().unwrap_or(false)
+}
+
 fn checked_image(slot: Slot, png: Vec<u8>) -> Result<BrandingImage, BrandingError> {
     let name = slot.as_str();
     if png.len() > MAX_IMAGE_BYTES {
@@ -121,6 +138,9 @@ fn checked_image(slot: Slot, png: Vec<u8>) -> Result<BrandingImage, BrandingErro
     let (width, height) = png_size(&png).ok_or(BrandingError::NotPng(name))?;
     if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
         return Err(BrandingError::TooLarge(name));
+    }
+    if !decodes(&png) {
+        return Err(BrandingError::NotPng(name));
     }
     let hash = Sha256::digest(&png)
         .iter()
@@ -187,7 +207,10 @@ impl Mail {
         change: BrandingChange,
     ) -> Result<BrandingRecord, BrandingError> {
         let expected = change.expected_revision;
-        let save = checked(change)?;
+        // Decoding three large images is too long for an async thread.
+        let save = tokio::task::spawn_blocking(move || checked(change))
+            .await
+            .map_err(|error| MailError::from(StoreError::Backend(error.to_string())))??;
         self.store
             .save_branding(save, expected)
             .await?
@@ -205,7 +228,21 @@ pub fn image_url(image: &BrandingImageInfo) -> String {
 mod tests {
     use super::*;
 
+    /// A whole image, of one colour.
     fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&vec![7; (width * height) as usize])
+            .unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    /// The first and last chunks alone, with a wrong checksum.
+    fn frame(width: u32, height: u32) -> Vec<u8> {
         let mut out = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         out.extend(width.to_be_bytes());
         out.extend(height.to_be_bytes());
@@ -231,13 +268,13 @@ mod tests {
         for cut in 0..whole.len() {
             assert_eq!(png_size(&whole[..cut]), None, "cut at {cut}");
         }
-        assert_eq!(png_size(&png(0, 80)), None);
+        assert_eq!(png_size(&frame(0, 80)), None);
         assert_eq!(png_size(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), None);
 
         assert!(checked_image(Slot::Logo, png(2048, 2048)).is_ok());
         for size in [(2049, 1), (1, 2049), (u32::MAX, 1)] {
             assert!(matches!(
-                checked_image(Slot::Icon, png(size.0, size.1)),
+                checked_image(Slot::Icon, frame(size.0, size.1)),
                 Err(BrandingError::TooLarge("icon"))
             ));
         }
@@ -245,6 +282,51 @@ mod tests {
             checked_image(Slot::Logo, vec![0; MAX_IMAGE_BYTES + 1]),
             Err(BrandingError::TooLarge("logo"))
         ));
+    }
+
+    #[test]
+    fn an_image_that_does_not_decode_is_refused() {
+        let refused = |bytes: Vec<u8>| {
+            matches!(
+                checked_image(Slot::Logo, bytes),
+                Err(BrandingError::NotPng("logo"))
+            )
+        };
+        assert!(refused(frame(300, 80)));
+        let whole = png(300, 80);
+        assert!(checked_image(Slot::Logo, whole.clone()).is_ok());
+        let data = whole.windows(4).position(|w| w == b"IDAT").unwrap();
+        let end = whole.len() - 12;
+        // The header or the picture damaged, to the last checksum.
+        for at in [19, 24, 29, data, data + 4, data + 8, end - 1] {
+            let mut bad = whole.clone();
+            bad[at] ^= 0x55;
+            assert!(refused(bad), "byte {at}");
+        }
+        // Without its picture, and with the picture of a smaller image.
+        assert!(refused([&whole[..data - 4], &whole[end..]].concat()));
+        let small = png(300, 40);
+        let small_data = small.windows(4).position(|w| w == b"IDAT").unwrap();
+        assert!(refused(
+            [&whole[..data - 4], &small[small_data - 4..]].concat()
+        ));
+    }
+
+    #[test]
+    fn a_palette_image_needs_its_palette() {
+        let mut whole = Vec::new();
+        let mut encoder = png::Encoder::new(&mut whole, 8, 8);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_palette(vec![1, 2, 3]);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0; 64]).unwrap();
+        writer.finish().unwrap();
+        assert!(decodes(&whole));
+        let at = whole.windows(4).position(|w| w == b"PLTE").unwrap() - 4;
+        // Its length, name, one colour and checksum.
+        whole.drain(at..at + 15);
+        assert!(png_size(&whole).is_some());
+        assert!(!decodes(&whole));
     }
 
     #[test]

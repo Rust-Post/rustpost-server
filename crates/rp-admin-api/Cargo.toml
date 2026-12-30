@@ -37,6 +37,7 @@ workspace = true
 rp-classify.workspace = true
 rp-mail = { workspace = true, features = ["test-support"] }
 http-body-util.workspace = true
+png.workspace = true
 rcgen.workspace = true
 rp-blob.workspace = true
 rp-http.workspace = true

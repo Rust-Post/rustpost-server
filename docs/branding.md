@@ -26,9 +26,14 @@ readable whatever the administrator picks.
    changes, images included.
 2. Stored images are PNG, at most 256 KiB and 2048 pixels a side. The
    console converts SVG, JPEG and WebP in the browser before it uploads
-   them. The server never stores or serves an SVG, which can carry script.
+   them. The server decodes each upload to its last row before it stores
+   it, so a damaged file cannot replace a logo. It never stores or
+   serves an SVG, which can carry script.
 3. A page always loads. If the branding cannot be read within 2 seconds,
    the page goes out with RustPost's own look.
+4. Page loads and images never take a database connection from the mail.
+   Each node reads the branding over at most 2 connections of its own, on
+   top of its 32, and PostgreSQL ends a read there after 1.5 seconds.
 
 ## How pages get it
 

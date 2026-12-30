@@ -168,7 +168,7 @@ impl PostgresStore {
     /// would hold them, until the answer is dropped.
     pub async fn hold_branding(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
         let mut tx = self.pool.begin().await.unwrap();
-        sqlx::raw_sql("LOCK TABLE branding IN ACCESS EXCLUSIVE MODE")
+        sqlx::raw_sql("LOCK TABLE branding, branding_image IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await
             .unwrap();

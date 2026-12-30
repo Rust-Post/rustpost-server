@@ -129,13 +129,16 @@ impl Env {
     }
 }
 
-/// The frame of a PNG; `tag` makes its bytes differ.
+/// A whole PNG of one colour; `tag` makes its bytes differ.
 fn png(width: u32, height: u32, tag: u8) -> Vec<u8> {
-    let mut out = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
-    out.extend(width.to_be_bytes());
-    out.extend(height.to_be_bytes());
-    out.extend([8, 6, 0, 0, 0, tag, 0, 0, 0]);
-    out.extend(b"\0\0\0\0IEND\xae\x42\x60\x82");
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Grayscale);
+    let mut writer = encoder.write_header().unwrap();
+    writer
+        .write_image_data(&vec![tag; (width * height) as usize])
+        .unwrap();
+    writer.finish().unwrap();
     out
 }
 
@@ -298,6 +301,9 @@ async fn bad_values_are_named_and_nothing_is_saved() {
     let env = env().await;
     let root = env.login("root@example.org").await;
     let svg = b64(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    let mut damaged = png(10, 10, 1);
+    let at = damaged.windows(4).position(|w| w == b"IDAT").unwrap();
+    damaged[at + 6] ^= 0x55;
     let mut big = png(10, 10, 1);
     big.splice(33..33, vec![0; 256 * 1024]);
     for (field, value, code) in [
@@ -306,6 +312,7 @@ async fn bad_values_are_named_and_nothing_is_saved() {
         ("accentColor", json!("#12345"), "value.invalid"),
         ("logo", json!(svg), "image.invalid"),
         ("logoDark", json!("not base64!"), "image.invalid"),
+        ("icon", json!(b64(&damaged)), "image.invalid"),
         ("icon", json!(b64(&png(4000, 10, 1))), "image.too_large"),
         ("logo", json!(b64(&big)), "image.too_large"),
     ] {
@@ -342,4 +349,90 @@ async fn a_page_does_not_wait_for_a_stuck_database() {
         .expect("the page waited for the database");
     assert!(page.contains("</head>") && !page.contains("rustpost-branding"));
     drop(held);
+}
+
+/// `GET path` as a visitor without a session sends it.
+fn visit(env: &Env, path: &str) -> impl Future<Output = StatusCode> + Send + 'static {
+    let mut request = Request::get(path)
+        .header("host", HOST)
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(rp_http::Peer("192.0.2.1:50000".parse().unwrap()));
+    let router = env.router.clone();
+    async move { router.oneshot(request).await.unwrap().status() }
+}
+
+async fn save_icon(env: &Env) -> String {
+    let root = env.login("root@example.org").await;
+    let icon = json!({"icon": b64(&png(8, 8, 1)), "expectedRevision": 0});
+    let (_, saved) = env.put(icon, &root).await;
+    saved["icon"]["url"].as_str().unwrap().to_owned()
+}
+
+/// More pages and images than the store has connections, while the
+/// branding is locked: the mail goes on meanwhile, and so do the pages
+/// once the lock is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_branding_does_not_take_the_connections_of_the_mail() {
+    let env = env().await;
+    let image = save_icon(&env).await;
+    for path in ["/", image.as_str()] {
+        let held = env.store.hold_branding().await;
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            requests.spawn(visit(&env, path));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        env.login("dana@example.org").await;
+        assert!(
+            requests.try_join_next().is_none(),
+            "{path}: the login waited for the lock"
+        );
+        // Each waits at most for a connection and then for the lock.
+        tokio::time::timeout(std::time::Duration::from_secs(20), requests.join_all())
+            .await
+            .unwrap_or_else(|_| panic!("{path}: a request waits for the lock"));
+        drop(held);
+        assert_eq!(visit(&env, path).await, StatusCode::OK);
+    }
+    assert!(env.page("/").await.contains("rustpost-branding"));
+}
+
+/// Browsers that go away at every point of a read leave nothing behind on
+/// a connection, neither the mail's nor the pages'.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_is_given_up_breaks_no_connection() {
+    let env = env().await;
+    let image = save_icon(&env).await;
+    for round in 0..120 {
+        let path = if round % 2 == 0 { "/" } else { &image };
+        let mut request = Box::pin(visit(&env, path));
+        for _ in 0..round / 2 % 12 {
+            let polled = poll_once(&mut request).await;
+            tokio::time::sleep(std::time::Duration::from_micros(300)).await;
+            if polled {
+                break;
+            }
+        }
+        drop(request);
+        // After each one: the next page would repair the connection.
+        for n in 0..3 {
+            let name = format!("d{round}-{n}.example");
+            rp_store::Store::create_domain(&*env.store, &name)
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        }
+        let page = env.page("/").await;
+        assert!(page.contains("rustpost-branding"), "round {round}");
+    }
+}
+
+/// Polls once; whether it finished.
+async fn poll_once(future: &mut (impl Future<Output = StatusCode> + Unpin)) -> bool {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx).is_ready())
+    })
+    .await
 }

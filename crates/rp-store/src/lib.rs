@@ -1181,7 +1181,9 @@ pub trait Store: Send + Sync + 'static {
     // The look of the web apps (docs/branding.md).
 
     /// The branding and its images' descriptions, read at once; the
-    /// default record when none was saved.
+    /// default record when none was saved. Pages read this and the images
+    /// without a session, so both fail soon, and free what they hold, when
+    /// the database is stuck.
     async fn branding(&self) -> Result<BrandingRecord>;
     async fn branding_image(&self, slot: &str) -> Result<Option<BrandingImage>>;
     /// Saves the texts and the images together, only if the stored

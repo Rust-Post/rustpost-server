@@ -4,9 +4,26 @@
 use crate::map_err;
 use rp_store::{BrandingImage, BrandingImageInfo, BrandingRecord, BrandingSave, Result};
 use sqlx::Row;
-use sqlx::postgres::PgRow;
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
+use std::time::Duration;
 
 type Conn = sqlx::PgConnection;
+
+/// The connections for the reads that every page load makes, without a
+/// session. They are apart from the mail's, so that no number of visitors,
+/// and no lock on these tables, can take a connection from the mail.
+/// PostgreSQL ends a read that waits: a page that gave up frees nothing by
+/// itself. The limit is a setting of the connection and not of a
+/// transaction, because sqlx returns a connection with its transaction open
+/// when a request is dropped while the transaction begins.
+///
+/// They are opened when the first page asks, and closed when idle.
+pub fn pool(options: PgConnectOptions) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_lazy_with(options.options([("statement_timeout", "1500ms")]))
+}
 
 fn image_info(row: &PgRow) -> Result<BrandingImageInfo> {
     Ok(BrandingImageInfo {
