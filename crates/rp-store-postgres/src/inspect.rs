@@ -89,6 +89,8 @@ impl PostgresStore {
         let pool = pool(options);
         Ok((
             Self {
+                // Not `branding::pool`: its connections may write.
+                branding_pool: pool.clone(),
                 pool,
                 #[cfg(any(test, feature = "test-support"))]
                 schema: None,
