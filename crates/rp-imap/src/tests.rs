@@ -7030,3 +7030,104 @@ async fn store_move_and_expunge_work_over_quota() {
         "{reply}"
     );
 }
+
+/// `depth` multiparts, each inside the one before, as in the report of a
+/// message that ended every session that fetched it.
+fn deep(depth: usize) -> Vec<u8> {
+    let part = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n";
+    format!("Subject: hondo\r\n{}", part.repeat(depth)).into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deeply_nested_message_is_fetched_and_searched() {
+    let server = start(true).await;
+    let depths = [61, 62, 63, 64, 65, 500];
+    for depth in depths {
+        server
+            .mail
+            .deliver(&server.account, Arc::new(deep(depth)))
+            .await
+            .unwrap();
+    }
+    let mut client = Client::login(server.addr).await;
+    client.run("SELECT INBOX").await;
+    let reply = client.run("UID FETCH 1:* (ENVELOPE BODYSTRUCTURE)").await;
+    assert!(
+        reply.contains(" OK UID FETCH") || reply.contains(" OK FETCH"),
+        "{reply}"
+    );
+    assert_eq!(reply.matches("\"hondo\"").count(), depths.len(), "{reply}");
+    let reply = client.run("SEARCH TEXT hondo").await;
+    assert!(reply.contains("* SEARCH 1 2 3 4 5 6\r\n"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_cannot_be_read_does_not_end_the_session() {
+    let server = start(true).await;
+    let mut client = select_with_message(&server).await;
+    server
+        .mail
+        .deliver(&server.account, Arc::new(deep(1)))
+        .await
+        .unwrap();
+    server
+        .pg
+        .execute_sql("UPDATE email SET meta = '{' WHERE meta LIKE '%hondo%'")
+        .await;
+    client.run("NOOP").await;
+    // The other message is answered, and the client hears of the failure.
+    let reply = client.run("FETCH 1:2 (ENVELOPE)").await;
+    assert!(reply.contains("* 1 FETCH (ENVELOPE"), "{reply}");
+    assert!(!reply.contains("* 2 FETCH"), "{reply}");
+    assert!(reply.contains(" NO [SERVERBUG]"), "{reply}");
+    // What does not need the metadata still works.
+    let reply = client.run("FETCH 2 (UID FLAGS RFC822.SIZE)").await;
+    assert!(reply.contains("* 2 FETCH"), "{reply}");
+    assert!(reply.contains(" OK "), "{reply}");
+    // No result that leaves it out in silence, and nothing saved from it.
+    client.run("SEARCH RETURN (SAVE) ALL").await;
+    let reply = client.run("SEARCH RETURN (SAVE) SUBJECT Hola").await;
+    assert!(reply.contains(" NO [SERVERBUG]"), "{reply}");
+    let reply = client.run("FETCH $ (UID)").await;
+    assert!(!reply.contains("* 1 FETCH"), "{reply}");
+    assert!(client.run("NOOP").await.contains(" OK "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_blob_is_damaged_does_not_end_the_session() {
+    fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let server = start(true).await;
+    let mut client = select_with_message(&server).await;
+    let mut before = Vec::new();
+    files(server._dir.path(), &mut before);
+    server
+        .mail
+        .deliver(&server.account, Arc::new(deep(1)))
+        .await
+        .unwrap();
+    let mut after = Vec::new();
+    files(server._dir.path(), &mut after);
+    after.retain(|path| !before.contains(path));
+    assert_eq!(after.len(), 1);
+    std::fs::write(&after[0], b"damaged").unwrap();
+    client.run("NOOP").await;
+    let reply = client.run("FETCH 1:2 (BODY.PEEK[])").await;
+    assert!(reply.contains("* 1 FETCH (BODY[]"), "{reply}");
+    assert!(!reply.contains("* 2 FETCH"), "{reply}");
+    assert!(reply.contains(" NO [SERVERBUG]"), "{reply}");
+    let reply = client.run("SEARCH BODY primero").await;
+    assert!(!reply.contains("* SEARCH"), "{reply}");
+    assert!(reply.contains(" NO [SERVERBUG]"), "{reply}");
+    // Its metadata is whole.
+    let reply = client.run("FETCH 2 (ENVELOPE)").await;
+    assert!(reply.contains("hondo"), "{reply}");
+}

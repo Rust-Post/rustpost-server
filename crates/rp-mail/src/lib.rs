@@ -118,6 +118,16 @@ impl MailError {
             MailError::Store(StoreError::NotFound(_)) | MailError::Blob(BlobError::NotFound(_))
         )
     }
+
+    /// Whether what is wrong is this one message, and will be the next time
+    /// too: the others can still be read, so a protocol should answer for
+    /// them rather than give up.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(
+            self,
+            MailError::CorruptMeta | MailError::Blob(BlobError::Corrupt(_))
+        )
+    }
 }
 
 /// Length of a base64url-encoded 32-byte session token.
