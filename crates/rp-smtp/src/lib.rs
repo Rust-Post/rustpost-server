@@ -105,6 +105,28 @@ impl Config {
     }
 }
 
+/// The most containers (multiparts and attached messages) a message may
+/// have one inside another. Real mail stays far below: what nests most is a
+/// chain of messages forwarded as attachments. Mail that does not come by
+/// SMTP (IMAP APPEND, JMAP import) is not refused, so that a mailbox can be
+/// migrated whole.
+const MAX_MIME_DEPTH: usize = 32;
+const TOO_DEEP: &str = "550 5.6.0 message nested too deeply";
+
+/// Whether a message is past [`MAX_MIME_DEPTH`], or past what the parser
+/// reads, where the depth cannot be known. Parsing a large hostile message
+/// can take a second, so it runs off the async workers.
+///
+/// `raw` must be the bytes that are stored or sent, not those received: the
+/// fields we add and remove on the way can change where a parser sees the
+/// header end, and so what is structure and what is text.
+async fn nested_too_deeply(raw: Arc<Vec<u8>>) -> Result<bool, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        rp_mime::container_depth(&raw).is_none_or(|depth| depth > MAX_MIME_DEPTH)
+    })
+    .await
+}
+
 /// Accepts connections until the listener fails.
 pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow::Result<()> {
     if config.implicit_tls && config.tls.is_none() {
@@ -991,6 +1013,41 @@ impl Session {
                 trace: None,
             }
         }
+        // How deep the message nests, whatever the policies below are (they
+        // can be off), and like them in the bytes that are stored.
+        if let Some(first) = deliveries.first() {
+            let outcome = match nested_too_deeply(first.raw.clone()).await {
+                Ok(false) => None,
+                Ok(true) => {
+                    tracing::info!(peer = %self.peer, reply = TOO_DEEP, "refused for its structure");
+                    let outcome = InboundOutcome::Rejected {
+                        reason: "structure",
+                        reply: TOO_DEEP.to_owned(),
+                    };
+                    Some((TOO_DEEP, outcome))
+                }
+                Err(error) => {
+                    tracing::error!(%error, "structure check failed");
+                    let text = "451 4.3.0 temporary failure";
+                    let outcome = InboundOutcome::Deferred {
+                        cause: "structure_check_failed",
+                        reply: text.to_owned(),
+                    };
+                    Some((text, outcome))
+                }
+            };
+            if let Some((text, outcome)) = outcome {
+                self.mail.trace_inbound(self.inbound_trace(
+                    envelope,
+                    body,
+                    trace_id,
+                    verdict,
+                    outcome,
+                    Vec::new(),
+                ));
+                return self.reply(text).await;
+            }
+        }
         // Blocked attachment types, by every recipient's policy read now
         // (docs/attachments.md rule 5), in the bytes that are stored: the
         // filter's and the trace fields are part of them (rule 12). After
@@ -1529,6 +1586,18 @@ impl Session {
             return self.reply("530 5.7.0 authentication required").await;
         };
         let raw = Arc::new(self.prepare_submission(body)?);
+        match nested_too_deeply(raw.clone()).await {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::info!(peer = %self.peer, login = %account.login, reply = TOO_DEEP,
+                    "refused for its structure");
+                return self.reply(TOO_DEEP).await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "structure check failed");
+                return self.reply("451 4.3.0 temporary failure").await;
+            }
+        }
         let size = raw.len();
         let submit = SubmitEnvelope {
             mail_from: envelope.from,

@@ -450,3 +450,62 @@ async fn at_data_a_blocked_attachment_wins_over_a_full_mailbox() {
     let reply = c.data(&with_attachment("factura.pdf")).await;
     assert!(reply.starts_with("452 4.2.2"), "{reply}");
 }
+
+fn nested(depth: usize) -> String {
+    let open: String = (0..depth)
+        .map(|n| format!("Content-Type: multipart/mixed; boundary=b{n}\r\n\r\n--b{n}\r\n"))
+        .collect();
+    let close: String = (0..depth).rev().map(|n| format!("--b{n}--\r\n")).collect();
+    format!("Subject: deep\r\n{open}Content-Type: text/plain\r\n\r\nx\r\n{close}")
+}
+
+/// The limit on nesting holds whatever the attachment policy is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_nested_too_deeply_is_refused_with_any_policy() {
+    // The number is in the documentation: written out, not the constant.
+    const LIMIT: usize = 32;
+    let server = server().await;
+    let mut c = Client::connect(&server).await;
+    let quoted = "Content-Type: message/rfc822\r\n\
+        Content-Transfer-Encoding: quoted-printable\r\n\r\n";
+    let refused = [
+        nested(LIMIT + 1),
+        nested(62),
+        nested(5000),
+        // A first line of blanks: the end of the header as received, but a
+        // continuation of our own field as stored.
+        format!(" \r\n{}", nested(LIMIT + 1)),
+        format!("\t\r\n{}", nested(63)),
+        // Past what the parser opens, the depth is not known.
+        quoted.repeat(40) + "\r\nx\r\n",
+    ];
+    let mut accepted = 0;
+    for policy in [&["exe"][..], &[]] {
+        set(&server.mail, "example.org", policy).await;
+        for message in &refused {
+            c.send("MAIL FROM:<x@remote.test>\r\n").await;
+            assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+            let reply = c.data(message).await;
+            let start = &message[..message.len().min(80)];
+            assert_eq!(
+                reply, "550 5.6.0 message nested too deeply",
+                "{policy:?} {start:?}"
+            );
+        }
+        c.send("MAIL FROM:<x@remote.test>\r\n").await;
+        assert!(c.rcpt("ana@example.org").await.starts_with("250"));
+        let reply = c.data(&nested(LIMIT)).await;
+        assert!(reply.starts_with("250"), "{policy:?}: {reply}");
+        accepted += 1;
+        // Only that one arrived.
+        assert_eq!(inbox_len(&server.mail, "ana@example.org").await, accepted);
+    }
+    // The administrator can see why.
+    let found = traces(&server.mail).await;
+    let seen = found
+        .iter()
+        .flat_map(|t| &t.events)
+        .filter(|e| e.kind == "rejected" && e.detail.contains("\"structure\""))
+        .count();
+    assert_eq!(seen, 2 * refused.len());
+}
