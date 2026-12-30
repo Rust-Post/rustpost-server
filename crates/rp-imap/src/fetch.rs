@@ -1,7 +1,9 @@
 use crate::{Session, condstore, row_flags};
 use rp_core::flags;
 use rp_imap_wire::{FetchItem, NumSet, Section, SectionKind, encode};
-use rp_mail::{BodyNode, FlagChange, FlagOp, MessageMeta, MessageRow, filter_headers};
+use rp_mail::{
+    Account, BodyNode, FlagChange, FlagOp, MailError, MessageMeta, MessageRow, filter_headers,
+};
 use rp_mime::DecodedParts;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -439,6 +441,7 @@ impl Session {
         }
 
         let mut expunged = false;
+        let mut unreadable = false;
         let mut refused = whole.then_some(Unfetchable::NotLeaf);
         for index in indexes {
             let Some(mut row) = self
@@ -450,9 +453,20 @@ impl Session {
             };
             // Everything is read before `\Seen` is set, so a message that
             // cannot be answered is left as it was.
-            let Some(mut loaded) = self.load(&row, &items).await? else {
-                expunged = true;
-                continue;
+            let mut loaded = match self.load(&account, &row, &items).await {
+                Ok(loaded) => loaded,
+                Err(error) if error.is_gone() => {
+                    expunged = true;
+                    continue;
+                }
+                // Ending the session here would end it again at every
+                // reconnection, and the mailbox would never sync.
+                Err(error) if error.is_unreadable() => {
+                    self.log_unreadable(&row, &error);
+                    unreadable = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             };
             if let (Some(raw), Some(meta)) = (&loaded.raw, &loaded.meta) {
                 let decoded = decode_message_parts(&items, raw, meta);
@@ -498,6 +512,13 @@ impl Session {
                 .send(format!("{tag} {}\r\n", refusal(why)).as_bytes())
                 .await;
         }
+        if unreadable {
+            return self
+                .send(
+                    format!("{tag} NO [SERVERBUG] some messages could not be read\r\n").as_bytes(),
+                )
+                .await;
+        }
         if expunged {
             // RFC 5530: what still existed was sent.
             return self
@@ -514,34 +535,41 @@ impl Session {
             .await
     }
 
-    /// The metadata and raw bytes `items` need, or `None` if the message is
-    /// gone.
-    async fn load(&self, row: &MessageRow, items: &[FetchItem]) -> anyhow::Result<Option<Loaded>> {
-        let account = self.account()?;
+    /// The metadata and raw bytes `items` need.
+    async fn load(
+        &self,
+        account: &Account,
+        row: &MessageRow,
+        items: &[FetchItem],
+    ) -> Result<Loaded, MailError> {
         let meta = if needs_meta(items) {
-            match self.mail.meta(account.id, row).await {
-                Ok(meta) => Some(meta),
-                Err(error) if error.is_gone() => return Ok(None),
-                Err(error) => return Err(error.into()),
-            }
+            Some(self.mail.meta(account.id, row).await?)
         } else {
             None
         };
         let raw = if needs_raw(items) {
-            match self.mail.raw(account.org_id, row).await {
-                Ok(raw) => Some(raw),
-                Err(error) if error.is_gone() => return Ok(None),
-                Err(error) => return Err(error.into()),
-            }
+            Some(self.mail.raw(account.org_id, row).await?)
         } else {
             None
         };
-        Ok(Some(Loaded {
+        Ok(Loaded {
             meta,
             raw,
             binary: BTreeMap::new(),
             decoded: DecodedParts::default(),
-        }))
+        })
+    }
+
+    /// The client is told only that some message could not be read; which
+    /// one, and why, is for the operator.
+    pub(crate) fn log_unreadable(&self, row: &MessageRow, error: &MailError) {
+        tracing::error!(
+            peer = %self.peer,
+            email = %row.email_id,
+            uid = row.uid,
+            %error,
+            "imap could not read a message"
+        );
     }
 }
 

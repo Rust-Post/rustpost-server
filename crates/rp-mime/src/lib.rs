@@ -468,8 +468,46 @@ pub fn encode_meta(meta: &MessageMeta) -> String {
     serde_json::to_string(meta).unwrap_or_else(|_| "{}".to_owned())
 }
 
+/// The deepest JSON [`decode_meta`] reads. The parser stops at 64 nested
+/// containers, each of which is two levels here (the part and its list of
+/// children, or the message inside and its body), and what a part holds
+/// besides adds a few: 133 at most. serde_json's own limit of 128 is below
+/// that, so it refused metadata [`encode_meta`] had written. Reading a value
+/// this deep takes most of a 2 MiB thread stack in a debug build: measure
+/// before raising it.
+const MAX_META_DEPTH: usize = 140;
+
+/// Reads what [`encode_meta`] wrote. The depth is checked first, so that no
+/// stored value can exhaust the stack.
 pub fn decode_meta(json: &str) -> Option<MessageMeta> {
-    serde_json::from_str(json).ok()
+    if json_depth(json) > MAX_META_DEPTH {
+        return None;
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    deserializer.disable_recursion_limit();
+    let meta = MessageMeta::deserialize(&mut deserializer).ok()?;
+    deserializer.end().ok()?;
+    Some(meta)
+}
+
+/// How deep the arrays and objects of `json` nest.
+fn json_depth(json: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0);
+    let (mut quoted, mut escaped) = (false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'{' | b'[' if !quoted => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
 }
 
 /// Returns the header block of `raw`, including the blank separator line.
@@ -1021,6 +1059,114 @@ mod tests {
         assert!(old.groups.is_empty());
         let plain = parse(b"To: a@x.org\r\n\r\nx").envelope;
         assert!(!serde_json::to_string(&plain).unwrap().contains("groups"));
+    }
+
+    /// `depth` containers, each inside the one before, around a leaf whose
+    /// own metadata is as deep as a leaf's gets.
+    fn nested_in(depth: usize, container: &str) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for level in 0..depth {
+            raw.extend_from_slice(container.replace('#', &level.to_string()).as_bytes());
+        }
+        raw.extend_from_slice(
+            b"Content-Type: text/plain; charset=utf-8\r\n\
+              Content-Disposition: attachment; filename=a.txt\r\n\r\nx\r\n",
+        );
+        raw
+    }
+
+    const MULTIPARTS: &str = "Content-Type: multipart/mixed; boundary=b#\r\n\r\n--b#\r\n";
+    const MESSAGES: &str = "From: g: a@x, b@x;\r\nContent-Type: message/rfc822\r\n\r\n";
+
+    /// Whatever the parser accepts, its metadata reads back: a message whose
+    /// stored metadata does not is one no client can open.
+    #[test]
+    fn metadata_reads_back_at_every_depth() {
+        let mixed = format!("{MULTIPARTS}{MESSAGES}");
+        // The reported message: no leaf, and one boundary at every level.
+        let reported = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n";
+        let mut deepest = 0;
+        let mut lost = Vec::new();
+        for (name, container) in [
+            ("multiparts", MULTIPARTS),
+            ("messages", MESSAGES),
+            ("mixed", mixed.as_str()),
+            ("reported", reported),
+        ] {
+            for depth in 0..=200 {
+                let meta = parse(&nested_in(depth, container));
+                let json = encode_meta(&meta);
+                deepest = deepest.max(json_depth(&json));
+                if decode_meta(&json).as_ref() != Some(&meta) {
+                    lost.push((name, depth));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "lost: {lost:?}");
+        // The bound documented at MAX_META_DEPTH. If a new parser version or
+        // field raises it, check that the limit still leaves room.
+        assert_eq!(deepest, 133);
+    }
+
+    #[test]
+    fn metadata_deeper_than_any_message_is_refused_not_followed() {
+        let nest = |levels: usize| {
+            let node = encode_meta(&parse(b"\r\nx"));
+            let (before, after) = node.split_once(r#""children":[]"#).unwrap();
+            let body = before.split_once(r#""body":"#).unwrap().1;
+            let end = after.strip_suffix('}').unwrap();
+            let open = format!(r#"{body}"children":["#).repeat(levels);
+            let close = format!("]{end}").repeat(levels);
+            let leaf = format!(r#"{body}"children":[]{end}"#);
+            let head = before.split_once(r#""body":"#).unwrap().0;
+            format!(r#"{head}"body":{open}{leaf}{close}}}"#)
+        };
+        // The JSON is well formed: it reads back while within the limit.
+        assert!(decode_meta(&nest(60)).is_some());
+        assert!(decode_meta(&nest(100)).is_none());
+        // Deep enough to overflow the stack if it were followed.
+        let deep = nest(50_000);
+        assert!(decode_meta(&deep).is_none());
+        // Closing brackets in text must not hide it.
+        let hidden = deep.replace(r#""media_type":"text""#, r#""media_type":"}]}]}]}]""#);
+        assert_ne!(hidden, deep);
+        assert!(decode_meta(&hidden).is_none());
+        // Brackets in text are not depth, and nothing may follow the value.
+        let subject = format!("Subject: \\\"{}\r\n\r\nx", "[{".repeat(200));
+        let json = encode_meta(&parse(subject.as_bytes()));
+        assert!(decode_meta(&json).is_some());
+        assert!(decode_meta(&format!("{json}x")).is_none());
+    }
+
+    /// Attached messages take the most stack per level. The deepest value
+    /// the limit lets through is read on a stack as small as the server's.
+    #[test]
+    fn the_deepest_metadata_allowed_fits_the_stack_of_a_server_thread() {
+        let nest = |levels: usize| {
+            let mut meta = parse(b"\r\nx");
+            for _ in 0..levels {
+                let body = BodyNode {
+                    nested: Some(Box::new(meta)),
+                    ..BodyNode::default()
+                };
+                meta = MessageMeta {
+                    body,
+                    ..MessageMeta::default()
+                };
+            }
+            encode_meta(&meta)
+        };
+        let (allowed, refused) = (nest(68), nest(69));
+        assert_eq!((json_depth(&allowed), json_depth(&refused)), (139, 141));
+        let read = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                (
+                    decode_meta(&allowed).is_some(),
+                    decode_meta(&refused).is_some(),
+                )
+            });
+        assert_eq!(read.unwrap().join().unwrap(), (true, false));
     }
 
     #[test]

@@ -13,7 +13,8 @@ mail-parser.workspace = true
 memchr.workspace = true
 sha2.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# unbounded_depth: `decode_meta` sets its own limit, above serde_json's 128.
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 
 [lints]
 workspace = true

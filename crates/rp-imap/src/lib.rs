@@ -115,7 +115,13 @@ pub async fn serve(
             }
             let mut session = Session::new(stream, peer, mail, config);
             if let Err(error) = session.run().await {
-                tracing::debug!(%peer, %error, "imap session ended with error");
+                // A connection that breaks is routine; one the server ends
+                // because it could not read or store mail is not.
+                if error.is::<MailError>() {
+                    tracing::error!(%peer, %error, "imap session ended by a server failure");
+                } else {
+                    tracing::debug!(%peer, %error, "imap session ended with error");
+                }
             }
         });
     }

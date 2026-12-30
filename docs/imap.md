@@ -55,6 +55,13 @@ A `FETCH` of a message that was removed and whose data is gone sends what it
 can for the others and ends `NO [EXPUNGEISSUED]` (RFC 5530); a `SEARCH`
 treats such a message as not matching. Neither ends the session.
 
+A message whose stored data cannot be read (its metadata or its blob is
+damaged) does not end the session either, as it would again at every
+reconnection. A `FETCH` that needs that data sends the other messages and
+ends `NO [SERVERBUG]` (RFC 5530). A `SEARCH` that needs it ends the same way
+without results, since whether the message matches is not known, and with
+`SAVE` it empties `$`. The log names the message by its email id and UID.
+
 An idling session (`IDLE`, RFC 2177) learns of changes from the account's
 notices, and looks again every 30 seconds in case one was lost. After two
 minutes without sending a keepalive it sends `* OK Still here`, as Dovecot

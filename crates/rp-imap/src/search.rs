@@ -405,6 +405,7 @@ impl Session {
         let mut found: Vec<(u32, Seq)> = Vec::new();
         // The UIDs of what `found` holds, kept only for SAVE.
         let mut found_uids: Vec<u32> = Vec::new();
+        let mut unreadable = false;
         for (i, row) in selected.rows.iter().enumerate() {
             let seq = i as u32 + 1;
             let ctx = Context {
@@ -421,6 +422,11 @@ impl Session {
                 match self.mail.meta(account.id, row).await {
                     Ok(meta) => data.meta = Some(meta),
                     Err(error) if error.is_gone() => continue,
+                    Err(error) if error.is_unreadable() => {
+                        self.log_unreadable(row, &error);
+                        unreadable = true;
+                        continue;
+                    }
                     Err(error) => return Err(error.into()),
                 }
                 matched = matches(&all_keys, row, &ctx, &data);
@@ -429,6 +435,11 @@ impl Session {
                 match self.mail.raw(account.org_id, row).await {
                     Ok(raw) => data.raw = Some(raw),
                     Err(error) if error.is_gone() => continue,
+                    Err(error) if error.is_unreadable() => {
+                        self.log_unreadable(row, &error);
+                        unreadable = true;
+                        continue;
+                    }
                     Err(error) => return Err(error.into()),
                 }
                 matched = matches(&all_keys, row, &ctx, &data);
@@ -439,6 +450,16 @@ impl Session {
                     found_uids.push(row.uid);
                 }
             }
+        }
+        // Whether that message matches is not known, and a result without it
+        // would say it does not (as for the unsupported keys above).
+        if unreadable {
+            self.forget_saved(save);
+            return self
+                .send(
+                    format!("{tag} NO [SERVERBUG] some messages could not be read\r\n").as_bytes(),
+                )
+                .await;
         }
         if let Some(ret) = ret.filter(|ret| ret.save)
             && let Some(selected) = self.selected.as_mut()
