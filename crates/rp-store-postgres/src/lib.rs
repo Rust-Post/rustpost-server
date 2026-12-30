@@ -22,6 +22,7 @@ mod blob_changes;
 #[cfg(test)]
 mod blob_changes_tests;
 mod blob_refs;
+mod branding;
 mod calendar;
 mod contacts;
 mod crypto;
@@ -847,6 +848,23 @@ impl Store for PostgresStore {
 
     async fn purge_traces(&self, before: i64, limit: u32) -> Result<u64> {
         write!(self, |c| ops::purge_traces(c, before, limit))
+    }
+
+    async fn branding(&self) -> Result<rp_store::BrandingRecord> {
+        read!(self, |c| branding::load(c))
+    }
+
+    async fn branding_image(&self, slot: &str) -> Result<Option<rp_store::BrandingImage>> {
+        let slot = slot.to_owned();
+        read!(self, |c| branding::image(c, slot))
+    }
+
+    async fn save_branding(
+        &self,
+        save: rp_store::BrandingSave,
+        expected: i64,
+    ) -> Result<Option<rp_store::BrandingRecord>> {
+        write!(self, |c| branding::save(c, save, expected))
     }
 
     async fn attachment_policies(

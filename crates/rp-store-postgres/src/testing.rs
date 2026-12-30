@@ -156,6 +156,25 @@ impl PostgresStore {
         conn
     }
 
+    /// Makes every read and write of the branding fail from now on.
+    pub async fn break_branding(&self) {
+        sqlx::raw_sql("ALTER TABLE branding RENAME TO branding_unavailable")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Locks the branding against every read, as a database in trouble
+    /// would hold them, until the answer is dropped.
+    pub async fn hold_branding(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE branding IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
     /// Makes every read and write of attachment policies fail from now on,
     /// as they would with the database down: for the temporary failures
     /// of docs/attachments.md.

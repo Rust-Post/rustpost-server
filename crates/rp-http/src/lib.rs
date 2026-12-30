@@ -14,6 +14,7 @@ mod ai_node;
 mod autoconfig;
 #[cfg(test)]
 mod autoconfig_tests;
+mod branding;
 #[cfg(test)]
 mod contacts_tests;
 mod dav;
@@ -578,6 +579,7 @@ pub fn admin_files(admin_root: Option<&std::path::Path>) -> anyhow::Result<Route
                 let roots = files::Roots {
                     web: None,
                     admin: root.as_deref().map(PathBuf::as_path),
+                    mail: None,
                 };
                 files::serve(roots, &method, &uri).await
             }

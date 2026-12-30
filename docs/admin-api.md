@@ -1118,6 +1118,23 @@ records; nothing staged), `acme.rate_limited` (429 with `Retry-After`), `acme.te
 drop without `tlsa` (or without a body) are 422 `request.invalid` with
 `value.required` on `tlsa`.
 
+### Branding (server_admin)
+
+The name, colours and logos of the webmail and the console
+([docs/branding.md](branding.md)).
+
+- `GET /api/admin/branding` → `{ "name", "primaryColor", "accentColor",
+  "logo", "logoDark", "icon", "revision", "updatedAt" }`. What is null is
+  RustPost's own. An image is `{ "url", "width", "height" }`.
+- `PUT /api/admin/branding` with `{ "name"?, "primaryColor"?,
+  "accentColor"?, "logo"?, "logoDark"?, "icon"?, "expectedRevision" }` → the
+  same document. The texts replace the stored ones, so one left out is
+  cleared. An image left out stays, `null` removes it, and a string (a PNG
+  in base64) replaces it. The body may have 1.5 MiB.
+- 409 `branding.changed`: somebody saved since `expectedRevision`; nothing
+  was changed. 422 `request.invalid` with `value.invalid` (`name`,
+  `primaryColor`, `accentColor`), `image.invalid` or `image.too_large`.
+
 ## Static files
 
 The console is a separate single-page app served under `/admin/` from the

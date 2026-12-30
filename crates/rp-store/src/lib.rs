@@ -8,6 +8,7 @@
 
 mod antispam;
 mod attachments;
+mod branding;
 pub mod calendar;
 mod compose;
 pub mod conformance;
@@ -28,6 +29,7 @@ pub use antispam::{
     CONFLICT_ANTISPAM_ZONE,
 };
 pub use attachments::AttachmentPolicyRecord;
+pub use branding::{BrandingImage, BrandingImageInfo, BrandingRecord, BrandingSave};
 pub use calendar::CalendarStore;
 pub use compose::{IdentityRecord, NewSubmission, NewUpload, Submission, Upload};
 pub use contacts::{ContactStore, DirectoryFields, DirectoryUpdate};
@@ -1175,6 +1177,21 @@ pub trait Store: Send + Sync + 'static {
     /// `Conflict(CONFLICT_ANTISPAM_SENDER)` when `(kind, value)` exists.
     async fn add_antispam_sender(&self, sender: AntispamSenderRecord) -> Result<()>;
     async fn delete_antispam_sender(&self, id: &str) -> Result<()>;
+
+    // The look of the web apps (docs/branding.md).
+
+    /// The branding and its images' descriptions, read at once; the
+    /// default record when none was saved.
+    async fn branding(&self) -> Result<BrandingRecord>;
+    async fn branding_image(&self, slot: &str) -> Result<Option<BrandingImage>>;
+    /// Saves the texts and the images together, only if the stored
+    /// revision is `expected` (0: none stored), and returns the result;
+    /// `None`, with nothing changed, when the revision was another.
+    async fn save_branding(
+        &self,
+        save: BrandingSave,
+        expected: i64,
+    ) -> Result<Option<BrandingRecord>>;
 
     // Blocked attachment types (docs/attachments.md). Domains are passed
     // normalised.
