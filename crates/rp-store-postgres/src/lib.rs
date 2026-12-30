@@ -22,6 +22,7 @@ mod blob_changes;
 #[cfg(test)]
 mod blob_changes_tests;
 mod blob_refs;
+mod branding;
 mod calendar;
 mod contacts;
 mod crypto;
@@ -41,6 +42,8 @@ fn map_err(error: sqlx::Error) -> StoreError {
 
 pub struct PostgresStore {
     pool: PgPool,
+    /// Only for what pages read without a session (see [`branding::pool`]).
+    branding_pool: PgPool,
     /// A test store's schema, dropped after the pool.
     #[cfg(any(test, feature = "test-support"))]
     schema: Option<testing::Schema>,
@@ -61,6 +64,7 @@ impl PostgresStore {
         max_connections: u32,
         lock_migrations: bool,
     ) -> Result<Self> {
+        let branding_pool = branding::pool(options.clone());
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .connect_with(options)
@@ -74,6 +78,7 @@ impl PostgresStore {
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {
             pool,
+            branding_pool,
             #[cfg(any(test, feature = "test-support"))]
             schema: None,
         })
@@ -847,6 +852,25 @@ impl Store for PostgresStore {
 
     async fn purge_traces(&self, before: i64, limit: u32) -> Result<u64> {
         write!(self, |c| ops::purge_traces(c, before, limit))
+    }
+
+    async fn branding(&self) -> Result<rp_store::BrandingRecord> {
+        let mut conn = self.branding_pool.acquire().await.map_err(map_err)?;
+        branding::load(&mut conn).await
+    }
+
+    async fn branding_image(&self, slot: &str) -> Result<Option<rp_store::BrandingImage>> {
+        let slot = slot.to_owned();
+        let mut conn = self.branding_pool.acquire().await.map_err(map_err)?;
+        branding::image(&mut conn, slot).await
+    }
+
+    async fn save_branding(
+        &self,
+        save: rp_store::BrandingSave,
+        expected: i64,
+    ) -> Result<Option<rp_store::BrandingRecord>> {
+        write!(self, |c| branding::save(c, save, expected))
     }
 
     async fn attachment_policies(

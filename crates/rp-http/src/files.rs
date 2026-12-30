@@ -3,6 +3,7 @@
 //! are: each segment is decoded and checked on its own, and the resolved file
 //! must still be inside the root after symlinks.
 
+use crate::branding;
 use crate::problem::Problem;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
@@ -10,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::percent_decode_str;
+use rp_mail::Mail;
 use std::path::{Component, Path, PathBuf};
 
 const NONCE_MARK: &str = "__CSP_NONCE__";
@@ -31,6 +33,8 @@ const ADMIN_PREFIX: &str = "admin";
 pub struct Roots<'a> {
     pub web: Option<&'a Path>,
     pub admin: Option<&'a Path>,
+    /// Where the look of the pages is stored; the setup wizard has none.
+    pub mail: Option<&'a Mail>,
 }
 
 /// The policy of `index.html`. `'wasm-unsafe-eval'` lets the scripts it
@@ -113,7 +117,7 @@ pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
         };
     };
     if is_index {
-        return index(root, app).await;
+        return index(root, app, roots.mail).await;
     }
 
     let mut path = root.to_path_buf();
@@ -128,7 +132,7 @@ pub async fn serve(roots: Roots<'_>, method: &Method, uri: &Uri) -> Response {
         return if known_type || segments[0] == "assets" {
             Problem::not_found().into_response()
         } else {
-            index(root, app).await
+            index(root, app, roots.mail).await
         };
     };
     let cache = if segments[0] == "assets" {
@@ -170,7 +174,7 @@ async fn read_inside(root: &Path, path: &PathBuf) -> Option<Vec<u8>> {
     tokio::fs::read(&real).await.ok()
 }
 
-async fn index(root: &Path, app: &str) -> Response {
+async fn index(root: &Path, app: &str, mail: Option<&Mail>) -> Response {
     let Some(bytes) = read_inside(root, &root.join("index.html")).await else {
         return not_installed(app);
     };
@@ -182,6 +186,14 @@ async fn index(root: &Path, app: &str) -> Response {
         return Problem::server_error(error).into_response();
     }
     let nonce = URL_SAFE_NO_PAD.encode(random);
+    // The nonce first: the branding is text of an administrator, in which
+    // the mark means nothing.
+    let mut page = html.replace(NONCE_MARK, &nonce);
+    if let Some(mail) = mail
+        && let Some(end) = page.find("</head>")
+    {
+        page.insert_str(end, &branding::meta(mail).await);
+    }
     let Ok(policy) = HeaderValue::from_str(&csp(&nonce)) else {
         return Problem::server_error("invalid CSP header").into_response();
     };
@@ -195,7 +207,7 @@ async fn index(root: &Path, app: &str) -> Response {
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (header::CONTENT_SECURITY_POLICY, policy),
         ],
-        html.replace(NONCE_MARK, &nonce),
+        page,
     )
         .into_response()
 }

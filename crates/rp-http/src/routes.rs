@@ -29,6 +29,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
         .route("/metrics", get(metrics))
+        .route("/api/branding/{slot}/{hash}", get(crate::branding::image))
         .route(
             "/api/spam/preferences",
             get(spam_preferences).put(save_spam_preferences),
@@ -614,6 +615,7 @@ pub(crate) async fn webmail(app: &App, method: &Method, uri: &Uri) -> Response {
     let roots = files::Roots {
         web: app.inner.web_root.as_deref(),
         admin: app.inner.admin_root.as_deref(),
+        mail: Some(&app.mail),
     };
     files::serve(roots, method, uri).await
 }

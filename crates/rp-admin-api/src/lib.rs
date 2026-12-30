@@ -10,6 +10,7 @@
 mod antispam;
 mod attachments;
 mod auth;
+mod branding;
 mod check;
 mod crypto;
 mod dns;
@@ -562,6 +563,10 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
         .route("/crypto/roots/{id}", delete(crypto::delete_root))
         .merge(spam_bayes::routes())
         .route("/tls", get(tls::get_tls))
+        .route(
+            "/branding",
+            get(branding::get_branding).put(branding::update_branding),
+        )
         .route("/tls/acme", put(tls::put_acme))
         .route("/tls/acme/renew", post(tls::renew))
         .route("/tls/preflight", post(tls::preflight))
@@ -671,6 +676,8 @@ impl Modify for Security {
         sieve::resume,
         attachments::get_policy,
         attachments::update_policy,
+        branding::get_branding,
+        branding::update_branding,
         tracking::search_traces,
         tracking::get_trace,
         logs::logs,
@@ -782,6 +789,9 @@ impl Modify for Security {
         sieve::SuspendFilters,
         attachments::AttachmentPolicy,
         attachments::UpdateAttachmentPolicy,
+        branding::Branding,
+        branding::BrandingImage,
+        branding::UpdateBranding,
         tracking::TraceSummary,
         tracking::TraceList,
         tracking::Trace,
@@ -832,6 +842,7 @@ impl Modify for Security {
         (name = "antispam", description = "The inbound filter: settings, blocklists, senders"),
         (name = "sieve", description = "Mail filters: settings, domain overrides, users' filters"),
         (name = "attachments", description = "Blocked attachment types per domain"),
+        (name = "branding", description = "Name, colours and logos of the web apps"),
         (name = "tracking", description = "What happened to each message"),
         (name = "logs", description = "Recent log lines of the node that answers"),
         (name = "crypto", description = "OpenPGP and S/MIME: policy, escrow, counts, trust roots"),

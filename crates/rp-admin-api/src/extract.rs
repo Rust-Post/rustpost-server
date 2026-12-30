@@ -15,6 +15,8 @@ use utoipa::IntoParams;
 
 /// Admin requests are small; anything bigger is not one.
 const MAX_BODY: usize = 64 * 1024;
+/// Three images of 256 KiB in base64, and the texts around them.
+const MAX_LARGE_BODY: usize = 1536 * 1024;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 500;
 const MAX_QUERY_CHARS: usize = 256;
@@ -31,14 +33,34 @@ where
     type Rejection = ApiError;
 
     async fn from_request(request: Request, _state: &S) -> Result<Self, ApiError> {
-        if !is_json(request.headers()) {
-            return Err(ApiError::bad_request("Expected a JSON body"));
-        }
-        let bytes = to_bytes(request.into_body(), MAX_BODY)
-            .await
-            .map_err(|_| ApiError::too_large())?;
-        parse(&bytes).map(Self)
+        json_body(request, MAX_BODY).await.map(Self)
     }
+}
+
+/// As [`JsonBody`], for the requests that carry images. The body is read
+/// before the handler runs, so its size counts for any signed-in admin.
+pub struct LargeJsonBody<T>(pub T);
+
+impl<S, T> FromRequest<S> for LargeJsonBody<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, _state: &S) -> Result<Self, ApiError> {
+        json_body(request, MAX_LARGE_BODY).await.map(Self)
+    }
+}
+
+async fn json_body<T: DeserializeOwned>(request: Request, limit: usize) -> Result<T, ApiError> {
+    if !is_json(request.headers()) {
+        return Err(ApiError::bad_request("Expected a JSON body"));
+    }
+    let bytes = to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| ApiError::too_large())?;
+    parse(&bytes)
 }
 
 /// A JSON body that may be left out: no body at all is `T::default()`.

@@ -156,6 +156,10 @@ redraw.
   `<meta property="csp-nonce" nonce="__CSP_NONCE__">`. The server replaces
   every occurrence of `__CSP_NONCE__` in `index.html` with the nonce. The
   webmail reads it from that meta tag for its Emotion style cache.
+- When the server has its own branding, `index.html` of both apps also gets
+  `<meta name="rustpost-branding" content="{…}" />` before `</head>`
+  ([docs/branding.md](branding.md)).
+- `GET /api/branding/{slot}/{hash}`: a branding image, without a session.
 - Other headers on every response: `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer`, `Strict-Transport-Security: max-age=31536000`,
   `X-Robots-Tag: noindex, nofollow`.

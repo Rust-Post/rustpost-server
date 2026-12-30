@@ -73,6 +73,8 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc
 # webpki-roots), ARI's certificate identifiers from x509-parser.
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "time", "x509-parser"] }
 percent-encoding = "2"
+# Checks that an uploaded logo is a whole image (docs/branding.md).
+png = "0.18"
 # Registrable domains for URL analysis (docs/spam-engine.md 5), compiled in.
 psl = "2"
 # Markdown of an assistant's notes to HTML (docs/virtual-folders.md 5).
