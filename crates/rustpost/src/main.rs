@@ -4,6 +4,7 @@ mod acme;
 mod blobs;
 mod config;
 mod directory;
+mod doctor;
 mod models;
 mod setup;
 mod spam;
@@ -18,6 +19,7 @@ use rp_mail::admin::Grant;
 use rp_mail::{AdminError, Mail, MemoryRateLimiter, OutboundPolicy};
 use rp_store::Store;
 use rp_store_postgres::PostgresStore;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,35 +158,7 @@ async fn open_crypto(
     contacts: Option<&rp_contacts::Contacts>,
 ) -> anyhow::Result<rp_crypto::Crypto> {
     let section = &config.crypto;
-    let mut crypto = rp_crypto::Config::new(&config.hostname);
-    crypto.allow_private_fetch = section.allow_private_fetch;
-    crypto.fetch_port = section.fetch_port;
-    if let Some(keyserver) = &section.keyserver {
-        crypto.keyserver = keyserver.clone();
-    }
-    for path in &section.fetch_roots {
-        let pem = std::fs::read(path)
-            .with_context(|| format!("[crypto] fetch_roots: reading {}", path.display()))?;
-        let roots = rp_crypto::x509::pem_chain(&pem)
-            .map_err(|error| anyhow::anyhow!("[crypto] fetch_roots {}: {error}", path.display()))?;
-        crypto.fetch_roots.extend(
-            roots
-                .into_iter()
-                .map(rustls_pki_types::CertificateDer::from),
-        );
-    }
-    if !section.nameservers.is_empty() {
-        let servers = section
-            .nameservers
-            .iter()
-            .map(|server| {
-                server
-                    .parse::<std::net::SocketAddr>()
-                    .with_context(|| format!("[crypto] nameservers: {server} is not ip:port"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        crypto.nameservers = Some(servers);
-    }
+    let mut crypto = section.settings(&config.hostname)?;
     // Lookups must never reach this server itself (docs/crypto.md 4.3).
     if let Ok(addresses) = tokio::net::lookup_host((config.hostname.as_str(), 0)).await {
         crypto.own_addresses = addresses.map(|a| a.ip()).collect();
@@ -423,6 +397,10 @@ enum Top {
         #[arg(long)]
         check: bool,
     },
+    /// Look the installation over: configuration, database, certificate,
+    /// storage, ports, port 25 out and DNS, with what to do about each
+    /// problem. Exits with 1 when something is broken (docs/doctor.md)
+    Doctor(doctor::DoctorArgs),
     /// Check or move the message store (docs/storage.md)
     #[command(subcommand)]
     Blobs(BlobsCommand),
@@ -905,6 +883,7 @@ async fn inbound_filter(
 }
 
 async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<()> {
+    config.check_serve()?;
     let trace_retention = config.tracking.retention()?;
     // Before anything is opened: a mistake in [mcp] stops the start.
     let mcp = config.mcp()?;
@@ -1305,6 +1284,25 @@ async fn main() -> anyhow::Result<()> {
             init_logs("setup");
             return setup::cli::run(&cli.config, *args).await;
         }
+        // Before the configuration is loaded: a file that does not load is
+        // one of its findings. Its log goes to stderr, apart from the
+        // report.
+        Top::Doctor(args) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "off".into()))
+                .with_writer(std::io::stderr)
+                .init();
+            let mut out = std::io::stdout();
+            let healthy = doctor::run(&cli.config, &args, &mut out).await;
+            let healthy = healthy.unwrap_or_else(|error| {
+                // Without a panic, as for the report itself.
+                let _ = writeln!(std::io::stderr(), "doctor: {error:#}");
+                false
+            });
+            // Neither a return nor a panic: both would wait for a check
+            // stuck in a read.
+            std::process::exit(doctor::exit_status(healthy));
+        }
         // No configuration needed: it only writes files.
         Top::Models(ModelsCommand::Fetch {
             id,
@@ -1318,7 +1316,9 @@ async fn main() -> anyhow::Result<()> {
     init_logs(&config.hostname);
 
     match command {
-        Top::Serve(_) | Top::Setup(_) | Top::Models(_) => unreachable!("handled above"),
+        Top::Serve(_) | Top::Setup(_) | Top::Models(_) | Top::Doctor(_) => {
+            unreachable!("handled above")
+        }
         Top::Domain(DomainCommand::Add { domain }) => {
             let mail = open_mail(&config).await?;
             let org = mail.create_org(&domain).await?;

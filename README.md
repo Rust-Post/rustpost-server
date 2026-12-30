@@ -96,6 +96,8 @@ What works today:
   authenticate; `rustpost dns` and the admin console's DNS check say what
   to publish for mail coming in ([docs/dane.md](docs/dane.md))
 
+`rustpost doctor` looks an installation over and says what is wrong and what
+to do about it ([docs/doctor.md](docs/doctor.md)).
 The full design and roadmap are in [docs/plan.md](docs/plan.md).
 Memory per node under load, its known issues and pod limits are in
 [docs/sizing.md](docs/sizing.md).

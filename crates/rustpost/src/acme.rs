@@ -239,7 +239,7 @@ impl Installed for Reload {
 }
 
 /// The ACME client, trusting `roots` instead of the web PKI when given.
-fn authorities(roots: Option<&Path>) -> anyhow::Result<rp_acme::client::AcmeClient> {
+pub(crate) fn authorities(roots: Option<&Path>) -> anyhow::Result<rp_acme::client::AcmeClient> {
     let client = match roots {
         Some(path) => {
             let pem = std::fs::read(path)

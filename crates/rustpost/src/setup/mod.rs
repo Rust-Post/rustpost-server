@@ -420,7 +420,7 @@ pub fn redact_url(url: &str) -> String {
 }
 
 /// The password of `scheme://user:password@host/...`.
-fn password_of(url: &str) -> Option<&str> {
+pub fn password_of(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?']).next()?;
     let userinfo = authority.rsplit_once('@')?.0;
@@ -718,7 +718,7 @@ pub async fn test_database(url: &str) -> Result<(DatabaseReport, Arc<PostgresSto
 }
 
 /// Counting needs no blobs.
-struct NoBlobs;
+pub struct NoBlobs;
 
 #[async_trait::async_trait]
 impl rp_blob::BlobStore for NoBlobs {

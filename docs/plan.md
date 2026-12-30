@@ -129,7 +129,7 @@ A test with two processes on shared PostgreSQL and S3 runs in CI from M11. Targe
 
 **Anti-spam.** Built-in filter by default: reputation, per-user Bayes, DNSBL/URIBL, greylisting and attachment rules. rspamd is an optional adapter, recommended above roughly 50 mailboxes. If it goes down, it falls back to the built-in filter with an alert.
 
-**Outbound.** Durable queue with retries for 5 days and localized DSNs. Limits per MX and per sender, IP warm-up, and our own DKIM, MTA-STS, TLS-RPT and DANE. `doctor` checks port 25 and there is a smarthost per domain.
+**Outbound.** Durable queue with retries for 5 days and localized DSNs. Limits per MX and per sender, IP warm-up, and our own DKIM, MTA-STS, TLS-RPT and DANE. `doctor` (docs/doctor.md) checks port 25 and there is a smarthost per domain.
 
 **Operations**
 - Automatic ACME

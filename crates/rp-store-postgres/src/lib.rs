@@ -26,10 +26,13 @@ mod branding;
 mod calendar;
 mod contacts;
 mod crypto;
+mod inspect;
 mod ops;
 mod sieve;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+
+pub use inspect::{Inspection, SchemaState};
 
 fn map_err(error: sqlx::Error) -> StoreError {
     if let sqlx::Error::Database(db) = &error

@@ -93,6 +93,8 @@ mail-parser = "1"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 base64 = "0.22"
 bytes = "1"
+# Free disk space, for `rustpost doctor`.
+rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12", "std", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }

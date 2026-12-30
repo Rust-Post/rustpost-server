@@ -2039,7 +2039,9 @@ async fn dkim_keys_rotate_through_pending_active_and_retired() {
     // The first keys exist as soon as anyone asks, and sign at once.
     let first = env.get(DKIM, &root).await;
     assert_eq!(first.status, StatusCode::OK);
-    let keys = first.body.as_array().unwrap();
+    // The newest is listed first, and a second may have passed between them.
+    let mut keys = first.body.as_array().unwrap().clone();
+    keys.sort_by_key(|key| key["algorithm"] != "rsa");
     assert_eq!(keys.len(), 2);
     let old = &keys[0];
     assert_eq!(

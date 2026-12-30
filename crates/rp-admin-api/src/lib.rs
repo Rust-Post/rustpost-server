@@ -368,6 +368,11 @@ impl Admin {
         Ok(Some(routes::run_check(self, wanted).await))
     }
 
+    /// The `server` list of a DNS check, which no domain is needed for.
+    pub async fn server_dns_check(&self) -> Vec<DnsRecordCheck> {
+        routes::run_check(self, Vec::new()).await.server
+    }
+
     /// The address the ManageSieve listener of this node is bound to.
     pub fn with_sieve_listener(mut self, listen: Option<String>) -> Self {
         self.sieve_listener = listen;
