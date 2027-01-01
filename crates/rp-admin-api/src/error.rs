@@ -25,7 +25,7 @@ pub struct Problem {
     /// `dkim.pending_exists`, `dkim.not_published`, `dkim.not_pending`,
     /// `dkim.active`, `sender.limit`, `antispam.unavailable`,
     /// `csrf.missing_header`, `csrf.bad_origin`, `attachments.changed`,
-    /// `branding.changed` or `server.error`; for
+    /// `branding.changed`, `settings.changed` or `server.error`; for
     /// certificates `tls.managed_by_file`, `tls.not_acme`,
     /// `tls.dane_key_change`, `tls.key_switch_early`, `tls.key_changed`,
     /// `tls.changed`, `tls.settings_changed`, `tls.invalid`,
@@ -53,7 +53,8 @@ pub struct FieldError {
     /// `dqs.unsupported`, `dqs.invalid`, `code.invalid`, `code.order`,
     /// `cidr.invalid`, `sender.duplicate` or `lookup.invalid`; for blocked
     /// attachments `extension.invalid` and `value.range`; for branding
-    /// `image.invalid` and `image.too_large`.
+    /// `image.invalid` and `image.too_large`; for the server settings
+    /// `network.too_wide`, `network.duplicate` and `network.limit`.
     pub code: String,
 }
 

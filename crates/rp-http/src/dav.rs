@@ -161,8 +161,7 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
             let Some(Peer(peer)) = request.extensions().get::<Peer>().copied() else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            let limiter = &app.inner.limiter;
-            if !limiter.begin(peer.ip(), &login).await {
+            let Some(attempt) = app.inner.access.login(peer.ip(), &login).await else {
                 tracing::info!(%peer, "dav login rate limited");
                 let mut response =
                     (StatusCode::TOO_MANY_REQUESTS, "Too many failed logins\n").into_response();
@@ -170,19 +169,32 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
                     .headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER));
                 return response;
-            }
-            match app.mail.authenticate(&login, password).await {
-                Ok(Some(account)) => {
-                    limiter.succeeded(peer.ip(), &login).await;
+            };
+            let mail = app.mail.clone();
+            let checked = crate::routes::to_its_end(async move {
+                let checked = mail.authenticate(&login, password).await;
+                match &checked {
+                    Ok(Some(_)) => attempt.right(),
+                    Ok(None) => attempt.wrong(),
+                    Err(_) => attempt.undecided(),
+                }
+                checked
+            });
+            match checked.await {
+                Ok(Ok(Some(account))) => {
                     cache.put(tag, account.clone());
                     account
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
                     tracing::info!(%peer, "dav login failed");
                     return unauthorized(dav.header());
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::warn!(%error, "dav login failed");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                Err(error) => {
+                    tracing::error!(%error, "dav login failed");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
             }

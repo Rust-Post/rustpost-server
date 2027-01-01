@@ -12,6 +12,8 @@ pub trait RateLimiter: Send + Sync + 'static {
     /// Gives back `cost` that [`RateLimiter::try_acquire`] took, for work
     /// that then did not happen.
     fn refund(&self, key: &str, cost: u32);
+    /// Changes the limit of every key; what was taken stays taken.
+    fn set_limit(&self, limit: u32);
 }
 
 /// Never refuses.
@@ -23,68 +25,117 @@ impl RateLimiter for Unlimited {
     }
 
     fn refund(&self, _: &str, _: u32) {}
+
+    fn set_limit(&self, _: u32) {}
 }
 
-/// A token bucket per key: up to `limit` units at once, refilling at
-/// `limit` per `period`.
+/// At most `limit` units at once per key, which come back at `limit` per
+/// `period`. The limit can change while the server runs.
+///
+/// Rules:
+/// 1. What was taken counts until it came back or was refunded, whatever
+///    happens to the limit: lowering and raising it forgives nothing.
+/// 2. All of it is back a `period` after the last was taken. What was taken
+///    under a higher limit comes back at that limit's rate, so a lowered
+///    limit makes nobody wait for longer.
 pub struct MemoryRateLimiter {
-    capacity: f64,
-    per_second: f64,
-    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+    period: f64,
+    buckets: Mutex<Buckets>,
 }
 
-/// Above this many keys, full buckets are dropped: they hold no state that
-/// a fresh bucket would not.
+struct Buckets {
+    limit: f64,
+    used: HashMap<String, Used>,
+}
+
+/// What a key has used.
+struct Used {
+    /// At `since`. Negative after a late refund, which is worth nothing
+    /// once read.
+    units: f64,
+    since: Instant,
+    /// Units that come back in a period: never less than `units`.
+    rate: f64,
+}
+
+impl Used {
+    fn at(&self, now: Instant, period: f64) -> f64 {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f64();
+        (self.units - elapsed * self.rate / period).max(0.0)
+    }
+}
+
+/// Above this many keys, unused ones are dropped: they hold no state that
+/// a fresh one would not.
 const PRUNE_AT: usize = 10_000;
 
 impl MemoryRateLimiter {
     pub fn new(limit: u32, period: Duration) -> Self {
-        let capacity = f64::from(limit.max(1));
         Self {
-            capacity,
-            per_second: capacity / period.as_secs_f64().max(1.0),
-            buckets: Mutex::new(HashMap::new()),
+            period: period.as_secs_f64().max(1.0),
+            buckets: Mutex::new(Buckets {
+                limit: f64::from(limit.max(1)),
+                used: HashMap::new(),
+            }),
         }
     }
 
-    fn refilled(&self, tokens: f64, since: Instant, now: Instant) -> f64 {
-        let elapsed = now.saturating_duration_since(since).as_secs_f64();
-        (tokens + elapsed * self.per_second).min(self.capacity)
+    fn take(&self, key: &str, cost: u32, now: Instant) -> bool {
+        let Ok(mut buckets) = self.buckets.lock() else {
+            return false;
+        };
+        let (limit, period) = (buckets.limit, self.period);
+        if buckets.used.len() > PRUNE_AT {
+            buckets.used.retain(|_, used| used.at(now, period) > 0.0);
+        }
+        let used = buckets
+            .used
+            .get(key)
+            .map_or(0.0, |used| used.at(now, period));
+        let units = used + f64::from(cost);
+        if units > limit {
+            return false;
+        }
+        let (since, rate) = (now, limit);
+        buckets
+            .used
+            .insert(key.to_owned(), Used { units, since, rate });
+        true
+    }
+
+    fn change(&self, limit: u32, now: Instant) {
+        let Ok(mut buckets) = self.buckets.lock() else {
+            return;
+        };
+        let limit = f64::from(limit.max(1));
+        for used in buckets.used.values_mut() {
+            // The time so far counts at the old rate.
+            used.units = used.at(now, self.period);
+            used.since = now;
+            if used.units <= limit {
+                used.rate = limit;
+            }
+        }
+        buckets.limit = limit;
     }
 }
 
 impl RateLimiter for MemoryRateLimiter {
     fn try_acquire(&self, key: &str, cost: u32) -> bool {
-        let now = Instant::now();
-        let Ok(mut buckets) = self.buckets.lock() else {
-            return false;
-        };
-        if buckets.len() > PRUNE_AT {
-            buckets
-                .retain(|_, (tokens, since)| self.refilled(*tokens, *since, now) < self.capacity);
-        }
-        let (tokens, since) = buckets
-            .entry(key.to_owned())
-            .or_insert((self.capacity, now));
-        let available = self.refilled(*tokens, *since, now);
-        let cost = f64::from(cost);
-        if cost > available {
-            return false;
-        }
-        *tokens = available - cost;
-        *since = now;
-        true
+        self.take(key, cost, Instant::now())
     }
 
     fn refund(&self, key: &str, cost: u32) {
         let Ok(mut buckets) = self.buckets.lock() else {
             return;
         };
-        // Added as it is: `try_acquire` refills from `since` and caps what
-        // it reads at the limit.
-        if let Some((tokens, _)) = buckets.get_mut(key) {
-            *tokens += f64::from(cost);
+        if let Some(used) = buckets.used.get_mut(key) {
+            used.units -= f64::from(cost);
         }
+    }
+
+    fn set_limit(&self, limit: u32) {
+        self.change(limit, Instant::now());
     }
 }
 
@@ -116,5 +167,65 @@ mod tests {
         assert!(limiter.try_acquire("a", 2));
         std::thread::sleep(Duration::from_millis(600));
         assert!(limiter.try_acquire("a", 1));
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// The most `key` could take at `now`.
+    fn room(limiter: &MemoryRateLimiter, key: &str, now: Instant) -> u32 {
+        let buckets = limiter.buckets.lock().unwrap();
+        let used = buckets.used.get(key);
+        let used = used.map_or(0.0, |used| used.at(now, limiter.period));
+        (buckets.limit - used).max(0.0).round() as u32
+    }
+
+    #[test]
+    fn a_new_limit_keeps_what_was_used() {
+        let limiter = MemoryRateLimiter::new(5, HOUR);
+        assert!(limiter.try_acquire("a", 5));
+        limiter.set_limit(8);
+        assert!(!limiter.try_acquire("a", 4), "the five count against eight");
+        assert!(limiter.try_acquire("a", 3));
+        limiter.set_limit(2);
+        assert!(!limiter.try_acquire("a", 1));
+        assert!(limiter.try_acquire("b", 2));
+        assert!(!limiter.try_acquire("b", 1));
+    }
+
+    #[test]
+    fn lowering_and_raising_the_limit_forgives_nothing() {
+        let limiter = MemoryRateLimiter::new(1000, HOUR);
+        assert!(limiter.try_acquire("a", 1000));
+        limiter.set_limit(10);
+        limiter.set_limit(1000);
+        assert!(!limiter.try_acquire("a", 100));
+        // A refund gives back what it stands for, not another send's.
+        let limiter = MemoryRateLimiter::new(100, HOUR);
+        assert!(limiter.try_acquire("a", 50) && limiter.try_acquire("a", 50));
+        limiter.set_limit(50);
+        limiter.refund("a", 50);
+        assert!(!limiter.try_acquire("a", 40));
+    }
+
+    #[test]
+    fn what_was_used_comes_back_at_the_rate_it_was_taken_under() {
+        let start = Instant::now();
+        let after = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        // Raised after half an hour: half came back at the old rate, the
+        // rest comes back at the new one.
+        let limiter = MemoryRateLimiter::new(100, HOUR);
+        assert!(limiter.take("a", 100, start));
+        limiter.change(200, after(30));
+        assert_eq!(room(&limiter, "a", after(30)), 150);
+        assert_eq!(room(&limiter, "a", after(36)), 170);
+        // Lowered: the same hour as before, not ten.
+        let limiter = MemoryRateLimiter::new(100, HOUR);
+        assert!(limiter.take("a", 100, start));
+        limiter.change(10, after(30));
+        assert_eq!(room(&limiter, "a", after(53)), 0);
+        assert_eq!(room(&limiter, "a", after(60)), 10);
+        // Taken under the lower limit, it comes back at that rate.
+        assert!(limiter.take("a", 10, after(60)));
+        assert_eq!(room(&limiter, "a", after(90)), 5);
     }
 }

@@ -16,6 +16,7 @@ pub mod oauth;
 mod organize;
 mod outbound;
 mod queue;
+pub mod server_settings;
 pub mod sieve;
 pub mod spam;
 pub mod spam_bayes;
@@ -181,6 +182,8 @@ pub struct Mail {
     bus: Arc<dyn Bus>,
     /// What the configuration file says about the inbound filter.
     antispam: Arc<antispam::Defaults>,
+    /// The server settings until an administrator saves some.
+    server_settings: Arc<server_settings::ServerSettings>,
     tracer: Arc<trace::Tracer>,
     /// Whether the message trace is recorded.
     tracing: bool,
@@ -227,6 +230,7 @@ impl Mail {
             wakeup: Arc::new(tokio::sync::Notify::new()),
             bus,
             antispam: Arc::new(antispam::Defaults::default()),
+            server_settings: Arc::default(),
             tracer: Arc::new(trace::Tracer::new()),
             tracing: true,
             crypto_inbox: true,
@@ -335,7 +339,12 @@ impl Mail {
         login: &str,
         password: String,
     ) -> Result<Option<WebLogin>> {
-        let Some(account) = self.store.account_by_login(login).await? else {
+        // No login has a NUL, which the database would refuse as an error.
+        let account = match login.contains('\0') {
+            true => None,
+            false => self.store.account_by_login(login).await?,
+        };
+        let Some(account) = account else {
             rp_identity::verify_dummy(password).await;
             return Ok(None);
         };

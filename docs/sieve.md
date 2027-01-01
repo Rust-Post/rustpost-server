@@ -1410,7 +1410,9 @@ translation from the codes of section 5.6.
   (RFC 5804 §2.2).
 - The third failed `AUTHENTICATE` is answered with `BYE "Too many failed
   logins"` instead of a `NO`, and the connection closes. A malformed PLAIN
-  message and an `authzid` naming someone else count as failures.
+  message and an `authzid` naming someone else count as failures. Failures
+  also count across connections and protocols; past those limits the answer
+  is `BYE (TRYLATER)` ([server-settings.md](server-settings.md)).
 - Before login, `SIEVE` is the server's list without `vacation` and
   `vacation-seconds` when the server setting turns vacation off (domains
   can only differ after login), and `MAXREDIRECTS` is the server's
@@ -2228,9 +2230,8 @@ editor uses the whole height and puts diagnostics in a collapsible panel.
   not trustworthy.
 - **ManageSieve authentication.** PLAIN only after STARTTLS (unless a test
   configuration allows it), three failures per session, the same
-  password check as IMAP. Like IMAP today, there is no cross-connection
-  limiter on the TCP protocols; the HTTP `LoginLimiter` is per process and
-  HTTP-only (risk 15).
+  password check as IMAP, and the limits on failed logins that all
+  protocols share ([server-settings.md](server-settings.md)).
 - **Administrator access.** Admins can read a user's active script (it may
   contain addresses and subjects) but not edit it; pausing is logged with
   the actor. Out-of-office bodies are not shown to admins.
@@ -2488,7 +2489,7 @@ takes the stated assumption.
 | 12 | Do clients other than ours mind the extra properties (`rustpostDiagnostics` in a SetError, `replyIntervalDays` gated by our capability)? | No: unknown properties are ignored, and the gated ones need our capability | No other JMAP Sieve client is in the matrix; revisit if one appears |
 | 13 | Errata for RFC 9661 and RFC 5804 | None that change this design | Read the RFC Editor errata pages before package C starts |
 | 14 | Delivery to `user+detail@` addresses is not supported, so `subaddress` only helps with header addresses | Acceptable in v1 | Decide plus-addressing at RCPT as its own small change (it changes which addresses are accepted) |
-| 15 | No cross-connection login limiter on ManageSieve (as on IMAP and SMTP today) | Acceptable until the rate-limit trait covers TCP logins | Add ManageSieve to whatever limiter IMAP gets; track with the identity work (M6) |
+| 15 | Login limiter on ManageSieve across connections | Settled: the limits all protocols share ([server-settings.md](server-settings.md)) | Done |
 | 16 | A ManageSieve user who activates a hand-written script turns the webmail rules off | Intended (one active script); the Rules page says so and offers "Use my rules" | Usability check in the manual pass |
 | 17 | Junk mail stays in Junk unless the script requires `spamtest` | The right default | Feedback from users; an explicit per-rule "also apply to spam" would generate the `spamtest` require |
 | 18 | `Delivered-To` loops through forwarders that strip it | Rare; the per-day cap bounds the damage | Watch for traces with many redirects; add a `Received` count check if needed |

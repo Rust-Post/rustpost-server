@@ -21,14 +21,14 @@ use rp_mail::{
     Refusal,
 };
 use rp_net::Stream;
+use rp_net::access::{Access, Listener};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 
 const DELIMITER: char = rp_mail::DELIMITER;
@@ -43,6 +43,12 @@ pub struct Config {
     pub max_message_size: u32,
     pub max_connections: usize,
     pub idle_timeout: Duration,
+    /// How long a connection may take over each step before it has logged
+    /// in: the TLS handshake, and each wait for a command.
+    pub login_timeout: Duration,
+    /// Failed logins, counted across connections and protocols, and the
+    /// share of `max_connections` one client network may hold.
+    pub access: Access,
     /// How often an idling session looks for changes even without a
     /// notice from the bus, in case one was lost.
     pub idle_poll: Duration,
@@ -67,6 +73,8 @@ impl Config {
             max_message_size: 25 * 1024 * 1024,
             max_connections: 2048,
             idle_timeout: Duration::from_secs(30 * 60),
+            login_timeout: Duration::from_secs(60),
+            access: Access::default(),
             idle_poll: Duration::from_secs(30),
             idle_keepalive: Duration::from_secs(2 * 60),
             tls: None,
@@ -90,25 +98,37 @@ pub async fn serve(
     config: Config,
     implicit_tls: bool,
 ) -> anyhow::Result<()> {
-    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let slots = config.access.slots(Listener::Imap, config.max_connections);
     loop {
-        let (mut tcp, peer) = listener.accept().await.context("accepting IMAP")?;
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            let _ = tcp.write_all(b"* BYE too many connections\r\n").await;
-            continue;
+        let (tcp, peer) = listener.accept().await.context("accepting IMAP")?;
+        let slot = match slots.admit(peer.ip()) {
+            Ok(slot) => slot,
+            Err(full) => {
+                tracing::debug!(%peer, ?full, "imap connection refused: no slot");
+                // Said only where it can be read: before TLS there is no
+                // way to, and the write must not hold up the accept loop.
+                if !implicit_tls {
+                    let _ = tcp.try_write(b"* BYE too many connections\r\n");
+                }
+                continue;
+            }
         };
         let (mail, config) = (mail.clone(), config.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             let mut stream = Stream::Plain(tcp);
             if implicit_tls {
                 let Some(acceptor) = config.tls.clone() else {
                     return;
                 };
-                stream = match stream.upgrade(&acceptor).await {
-                    Ok(stream) => stream,
-                    Err(error) => {
+                stream = match timeout(config.login_timeout, stream.upgrade(&acceptor)).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
                         tracing::debug!(%peer, %error, "imap tls handshake failed");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!(%peer, "imap tls handshake timed out");
                         return;
                     }
                 };
@@ -389,8 +409,8 @@ impl Session {
 
     pub(crate) async fn send(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.log_sent(bytes);
-        let stream = self.stream()?;
-        stream.write_all(bytes).await?;
+        let limit = self.write_limit();
+        rp_net::within(limit, self.stream()?.write_all(bytes)).await?;
         Ok(())
     }
 
@@ -401,7 +421,8 @@ impl Session {
         line.extend_from_slice(text.as_bytes());
         line.extend_from_slice(b"\r\n");
         self.log_sent(&line);
-        self.stream()?.write_all(&line).await?;
+        let limit = self.write_limit();
+        rp_net::within(limit, self.stream()?.write_all(&line)).await?;
         Ok(())
     }
 
@@ -423,8 +444,15 @@ impl Session {
     }
 
     async fn flush(&mut self) -> anyhow::Result<()> {
-        self.stream()?.flush().await?;
+        let limit = self.write_limit();
+        rp_net::within(limit, self.stream()?.flush()).await?;
         Ok(())
+    }
+
+    /// Before login a client gets no more time to read an answer than to
+    /// send a command: it holds a slot that anyone can take.
+    fn write_limit(&self) -> Option<Duration> {
+        self.account.is_none().then_some(self.config.login_timeout)
     }
 
     fn can_authenticate(&mut self) -> anyhow::Result<bool> {
@@ -487,12 +515,15 @@ impl Session {
         let idle = self.config.idle_timeout;
         let mut chunk = vec![0; 64 * 1024];
         let mut last_input = Instant::now();
+        let mut last_event = last_input;
         loop {
             while let Some(event) = self.decoder.next_event() {
                 let flow = self.handle_event(event).await?;
                 self.flush().await?;
+                last_event = Instant::now();
                 if matches!(flow, Flow::Close) {
-                    let _ = self.stream()?.shutdown().await;
+                    let limit = Some(self.config.login_timeout);
+                    let _ = rp_net::within(limit, self.stream()?.shutdown()).await;
                     return Ok(());
                 }
             }
@@ -530,7 +561,15 @@ impl Session {
                     }
                 }
             } else {
-                let read = timeout(idle, self.stream()?.read(&mut chunk)).await;
+                // Until it logs in, a connection gets less patience: it
+                // holds a slot that anyone can take. The time is for the
+                // whole command, however many reads it comes in.
+                let until = if self.account.is_some() {
+                    Instant::now() + idle
+                } else {
+                    last_event + self.config.login_timeout
+                };
+                let read = timeout_at(until, self.stream()?.read(&mut chunk)).await;
                 match read {
                     Ok(result) => result?,
                     Err(_) => {
@@ -931,7 +970,10 @@ impl Session {
         // new session's does.
         self.decoder = Decoder::new(self.config.max_message_size);
         let stream = self.stream.take().context("connection is gone")?;
-        self.stream = Some(stream.upgrade(&acceptor).await?);
+        let upgraded = timeout(self.config.login_timeout, stream.upgrade(&acceptor))
+            .await
+            .context("TLS handshake timed out")??;
+        self.stream = Some(upgraded);
         Ok(Flow::Continue)
     }
 
@@ -1024,15 +1066,32 @@ impl Session {
         password: String,
         act_as: Option<&str>,
     ) -> anyhow::Result<Flow> {
+        // Failures are counted across connections and protocols: three
+        // tries per connection would otherwise be as many as connections.
+        let Some(attempt) = self.config.access.login(self.peer.ip(), &user).await else {
+            tracing::info!(peer = %self.peer, login = %loggable(&user),
+                "imap login refused: too many attempts");
+            self.line(&format!(
+                "{tag} NO [LIMIT] too many failed logins, try again later"
+            ))
+            .await?;
+            self.line("* BYE too many failed logins").await?;
+            return Ok(Flow::Close);
+        };
         let account = match self.mail.authenticate(&user, password).await {
-            Ok(Some(account)) => account,
+            Ok(Some(account)) => {
+                attempt.right();
+                account
+            }
             Ok(None) => {
+                attempt.wrong();
                 tracing::info!(peer = %self.peer, login = %loggable(&user), "imap login failed");
                 return self
                     .auth_failed(&tag, "[AUTHENTICATIONFAILED] invalid credentials")
                     .await;
             }
             Err(error) => {
+                attempt.undecided();
                 tracing::error!(%error, "authentication failed");
                 self.line(&format!("{tag} NO [UNAVAILABLE] try again later"))
                     .await?;

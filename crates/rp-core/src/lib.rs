@@ -1,5 +1,9 @@
 //! Identifiers and small value types shared by every RustPost crate.
 
+mod cidr;
+
+pub use cidr::Cidr;
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;

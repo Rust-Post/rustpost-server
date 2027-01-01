@@ -15,7 +15,7 @@
 
 use crate::problem::Problem;
 use crate::routes::{Authed, BodyError, read_json};
-use crate::{App, Mcp, Peer, limit};
+use crate::{App, Mcp, Peer};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -462,7 +462,9 @@ fn too_many(retry_after: &'static str) -> Response {
 /// Whether the client's network still has allowance in `limiter`.
 fn network_allowed(limiter: &MemoryRateLimiter, request: &Request) -> bool {
     match request.extensions().get::<Peer>() {
-        Some(Peer(peer)) => limiter.try_acquire(&limit::network_of(peer.ip()).to_string(), 1),
+        Some(Peer(peer)) => {
+            limiter.try_acquire(&rp_net::access::network_of(peer.ip()).to_string(), 1)
+        }
         None => true,
     }
 }

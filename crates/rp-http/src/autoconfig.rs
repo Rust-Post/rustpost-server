@@ -9,7 +9,7 @@
 //! [`valid_address`] and, in the Apple profile, the name to send mail as,
 //! cleaned by [`profile_name`]; both are escaped anyway.
 
-use crate::{App, Peer, limit, wkd};
+use crate::{App, Peer, wkd};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
@@ -828,7 +828,7 @@ pub(crate) async fn dispatch(State(app): State<App>, request: Request, next: Nex
         return next.run(request).await;
     };
     if let Some(Peer(peer)) = request.extensions().get::<Peer>().copied() {
-        let key = limit::network_of(peer.ip()).to_string();
+        let key = rp_net::access::network_of(peer.ip()).to_string();
         if !app.inner.autoconfig_limiter.try_acquire(&key, 1) {
             return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
         }

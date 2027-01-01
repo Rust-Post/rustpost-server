@@ -244,6 +244,16 @@ struct Credentials {
     password: String,
 }
 
+/// Runs the check of a password to its end even when the client goes away,
+/// which drops the handler: only the end tells whether it was a failed
+/// login, and a database that hangs must not turn clients that gave up into
+/// failed logins (rule 3 of `rp_net::access`).
+pub(crate) fn to_its_end<T: Send + 'static>(
+    check: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(check)
+}
+
 async fn login(
     State(app): State<App>,
     Extension(Peer(peer)): Extension<Peer>,
@@ -267,33 +277,47 @@ async fn login(
         return Err(Problem::invalid("Expected username and password"));
     }
 
-    let limiter = &app.inner.limiter;
-    if !limiter.begin(peer.ip(), &username).await {
+    let Some(attempt) = app.inner.access.login(peer.ip(), &username).await else {
         tracing::info!(%peer, "web login rate limited");
         return Err(Problem::rate_limited());
-    }
-    let login = match app.mail.authenticate_web(&username, password).await {
-        Ok(Some(login)) => login,
-        Ok(None) => {
-            tracing::info!(%peer, "web login failed");
-            return Err(Problem::invalid_credentials());
-        }
-        Err(error) => return Err(Problem::server_error(error)),
     };
-    // Opened only while the password just verified is still the account's:
-    // a reset that committed since could not end a session it never saw,
-    // and that session could approve OAuth grants.
-    let Some(token) = app
-        .mail
-        .open_login_session(&login, app.inner.session_lifetime)
-        .await
-        .map_err(Problem::server_error)?
-    else {
-        tracing::info!(%peer, "web login failed: the password changed meanwhile");
-        return Err(Problem::invalid_credentials());
+    let checked = {
+        let (mail, lifetime) = (app.mail.clone(), app.inner.session_lifetime);
+        to_its_end(async move {
+            let login = match mail.authenticate_web(&username, password).await {
+                Ok(Some(login)) => login,
+                Ok(None) => {
+                    attempt.wrong();
+                    tracing::info!(%peer, "web login failed");
+                    return Err(Problem::invalid_credentials());
+                }
+                Err(error) => {
+                    attempt.undecided();
+                    return Err(Problem::server_error(error));
+                }
+            };
+            // Opened only while the password just verified is still the
+            // account's: a reset that committed since could not end a
+            // session it never saw, and that session could approve OAuth
+            // grants.
+            match mail.open_login_session(&login, lifetime).await {
+                Ok(Some(token)) => {
+                    attempt.right();
+                    Ok((login.account, token))
+                }
+                Ok(None) => {
+                    attempt.wrong();
+                    tracing::info!(%peer, "web login failed: the password changed meanwhile");
+                    Err(Problem::invalid_credentials())
+                }
+                Err(error) => {
+                    attempt.undecided();
+                    Err(Problem::server_error(error))
+                }
+            }
+        })
     };
-    limiter.succeeded(peer.ip(), &username).await;
-    let account = login.account;
+    let (account, token) = checked.await.map_err(Problem::server_error)??;
 
     // A new login replaces whatever session this browser had.
     if let Some(old) = app.session_token(&headers) {

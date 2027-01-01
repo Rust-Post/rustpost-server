@@ -20,6 +20,7 @@ mod logs;
 mod model;
 mod resolve;
 mod routes;
+mod server_settings;
 mod sieve;
 mod spam_bayes;
 mod spam_classify;
@@ -38,6 +39,7 @@ pub use model::{DnsCheck, DnsRecord, DnsRecordCheck};
 pub use resolve::{DnsError, DnsResolver, RecordKind, Status, SystemResolver, reverse_name};
 /// The inbound filter, as the antispam endpoints use it.
 pub use rp_antispam::Filter as AntispamFilter;
+pub use server_settings::{BlobsInfo, DatabaseInfo, FeatureInfo, ListenerInfo, ServerInfo};
 pub use spam_rspamd::SpamSettingsSource;
 pub use tls::TlsMode;
 
@@ -94,6 +96,8 @@ pub struct Admin {
     spam_models: Option<rp_mail::spam_model::Models>,
     /// The certificate routes (docs/acme.md 11).
     tls: tls::TlsConfig,
+    /// How this node was started, to show.
+    server_info: Arc<ServerInfo>,
 }
 
 impl Admin {
@@ -116,7 +120,18 @@ impl Admin {
             spam_bayes: None,
             spam_models: None,
             tls: tls::TlsConfig::default(),
+            server_info: Arc::new(ServerInfo {
+                hostname: hostname.into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                ..ServerInfo::default()
+            }),
         }
+    }
+
+    /// What `GET /server` shows of this node's configuration.
+    pub fn with_server_info(mut self, info: Arc<ServerInfo>) -> Self {
+        self.server_info = info;
+        self
     }
 
     /// Where the served certificate comes from. `Files` (the default) when
@@ -572,6 +587,11 @@ pub fn router<S: Clone + Send + Sync + 'static>(admin: Admin) -> Router<S> {
             "/branding",
             get(branding::get_branding).put(branding::update_branding),
         )
+        .route(
+            "/settings",
+            get(server_settings::get_settings).put(server_settings::update_settings),
+        )
+        .route("/server", get(server_settings::get_server))
         .route("/tls/acme", put(tls::put_acme))
         .route("/tls/acme/renew", post(tls::renew))
         .route("/tls/preflight", post(tls::preflight))
@@ -683,6 +703,9 @@ impl Modify for Security {
         attachments::update_policy,
         branding::get_branding,
         branding::update_branding,
+        server_settings::get_settings,
+        server_settings::update_settings,
+        server_settings::get_server,
         tracking::search_traces,
         tracking::get_trace,
         logs::logs,
@@ -797,6 +820,16 @@ impl Modify for Security {
         branding::Branding,
         branding::BrandingImage,
         branding::UpdateBranding,
+        server_settings::ServerSettings,
+        server_settings::UpdateServerSettings,
+        server_settings::FailedLogins,
+        server_settings::ConnectionsPerClient,
+        server_settings::TrustedNetwork,
+        server_settings::ServerInfo,
+        server_settings::ListenerInfo,
+        server_settings::DatabaseInfo,
+        server_settings::BlobsInfo,
+        server_settings::FeatureInfo,
         tracking::TraceSummary,
         tracking::TraceList,
         tracking::Trace,
@@ -848,6 +881,7 @@ impl Modify for Security {
         (name = "sieve", description = "Mail filters: settings, domain overrides, users' filters"),
         (name = "attachments", description = "Blocked attachment types per domain"),
         (name = "branding", description = "Name, colours and logos of the web apps"),
+        (name = "settings", description = "Server-wide limits, and how this node was started"),
         (name = "tracking", description = "What happened to each message"),
         (name = "logs", description = "Recent log lines of the node that answers"),
         (name = "crypto", description = "OpenPGP and S/MIME: policy, escrow, counts, trust roots"),

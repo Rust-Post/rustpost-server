@@ -6,6 +6,7 @@ use axum::http::{Request as HttpRequest, StatusCode};
 use base64::Engine;
 use http_body_util::BodyExt;
 use rp_blob::FsBlobStore;
+use rp_net::access::{Access, AccessPolicy};
 
 const HOST: &str = "mail.example.org";
 const USER: &str = "ana@example.org";
@@ -17,10 +18,11 @@ fn test_password() -> &'static str {
 
 struct Env {
     _dir: tempfile::TempDir,
+    store: Arc<rp_store_postgres::PostgresStore>,
     router: Router,
 }
 
-async fn env(limits: LoginLimits) -> Env {
+async fn env(policy: AccessPolicy) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(rp_store_postgres::testing::store().await);
     let mail = Mail::new(
@@ -33,7 +35,7 @@ async fn env(limits: LoginLimits) -> Env {
         .await
         .unwrap();
     let calendars = rp_calendar::Calendars::new(
-        store as Arc<dyn rp_store::CalendarStore>,
+        store.clone() as Arc<dyn rp_store::CalendarStore>,
         mail.clone(),
         rp_calendar::Config::default(),
     )
@@ -41,9 +43,13 @@ async fn env(limits: LoginLimits) -> Env {
     let mut config = Config::new();
     config.allow_insecure_http = true;
     config.calendars = Some(calendars);
-    config.limiter = Arc::new(MemoryLimiter::new(limits));
+    config.access = Access::new(policy);
     let router = router(mail, &config).unwrap();
-    Env { _dir: dir, router }
+    Env {
+        _dir: dir,
+        store,
+        router,
+    }
 }
 
 fn basic(user: &str, password: &str) -> String {
@@ -79,7 +85,7 @@ impl Env {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn basic_auth_gates_dav_and_nothing_else_does() {
-    let env = env(LoginLimits::default()).await;
+    let env = env(AccessPolicy::default()).await;
     let auth = basic(USER, test_password());
 
     let (status, headers, _) = env.call("PROPFIND", "/.well-known/caldav", &[]).await;
@@ -171,10 +177,9 @@ async fn basic_auth_gates_dav_and_nothing_else_does() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_logins_hit_the_limiter() {
-    let env = env(LoginLimits {
-        per_ip: 100,
-        per_user: 3,
-        window: Duration::from_secs(60),
+    let env = env(AccessPolicy {
+        failed_per_user: 3,
+        ..AccessPolicy::default()
     })
     .await;
     for _ in 0..3 {
@@ -214,4 +219,58 @@ async fn failed_logins_hit_the_limiter() {
         StatusCode::TOO_MANY_REQUESTS,
         "the right password waits too"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_wrong_passwords_are_failures() {
+    let env = env(AccessPolicy {
+        failed_per_user: 3,
+        ..AccessPolicy::default()
+    })
+    .await;
+    let right = basic(USER, test_password());
+    let wrong = basic(USER, &rp_core::AccountId::generate().to_string());
+    let status = async |auth: &str| {
+        env.call("PROPFIND", "/dav/", &[("authorization", auth)])
+            .await
+            .0
+    };
+    env.store.break_logins(true).await;
+    for _ in 0..4 {
+        assert_eq!(status(&right).await, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    env.store.break_logins(false).await;
+    let hang = env.store.hang_logins().await;
+    for _ in 0..3 {
+        let limit = Duration::from_millis(200);
+        assert!(tokio::time::timeout(limit, status(&right)).await.is_err());
+    }
+    drop(hang);
+    for _ in 0..3 {
+        assert_eq!(status(&wrong).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(status(&wrong).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_right_password_forgives_earlier_failures() {
+    let env = env(AccessPolicy {
+        failed_per_user: 3,
+        ..AccessPolicy::default()
+    })
+    .await;
+    let right = basic(USER, test_password());
+    let wrong = basic(USER, &rp_core::AccountId::generate().to_string());
+    for (auth, expected) in [
+        (&wrong, StatusCode::UNAUTHORIZED),
+        (&wrong, StatusCode::UNAUTHORIZED),
+        (&right, StatusCode::MULTI_STATUS),
+        (&wrong, StatusCode::UNAUTHORIZED),
+        (&wrong, StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, _) = env
+            .call("PROPFIND", "/dav/", &[("authorization", auth.as_str())])
+            .await;
+        assert_eq!(status, expected);
+    }
 }

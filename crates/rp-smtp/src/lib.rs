@@ -32,6 +32,7 @@ use rp_mail::trace::{
 };
 use rp_mail::{Account, Mail, MailError, SubmitEnvelope, SubmitOrigin};
 use rp_net::Stream;
+use rp_net::access::{Access, Listener};
 use rp_smtp_wire::{AuthMechanism, Command, DataDecoder, DataEvent, ParseError, parse_command};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -40,7 +41,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc2822;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -68,6 +68,9 @@ pub struct Config {
     pub max_recipients: usize,
     pub max_connections: usize,
     pub idle_timeout: Duration,
+    /// Failed logins, counted across connections and protocols, and the
+    /// share of `max_connections` one client network may hold.
+    pub access: Access,
     pub tls: Option<TlsAcceptor>,
     /// Sender verification and spam filtering for inbound mail. `None`,
     /// or a filter whose policy is switched off, accepts everything
@@ -89,6 +92,7 @@ impl Config {
             max_recipients: 100,
             max_connections: 512,
             idle_timeout: Duration::from_secs(300),
+            access: Access::default(),
             tls: None,
             filter: None,
             spam: None,
@@ -132,17 +136,33 @@ pub async fn serve(listener: TcpListener, mail: Mail, config: Config) -> anyhow:
     if config.implicit_tls && config.tls.is_none() {
         anyhow::bail!("implicit TLS needs a certificate");
     }
-    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let slots = config.access.slots(
+        {
+            // Port 25 and the submission ports have shares of their own.
+            match config.mode {
+                Mode::Inbound => Listener::Smtp,
+                Mode::Submission => Listener::Submission,
+            }
+        },
+        config.max_connections,
+    );
     loop {
         let (tcp, peer) = listener.accept().await.context("accepting SMTP")?;
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            let mut tcp = tcp;
-            let _ = tcp.write_all(b"421 4.3.2 too many connections\r\n").await;
-            continue;
+        let slot = match slots.admit(peer.ip()) {
+            Ok(slot) => slot,
+            Err(full) => {
+                tracing::debug!(%peer, ?full, "smtp connection refused: no slot");
+                // Said only where it can be read (not before TLS), and
+                // without holding up the accept loop.
+                if !config.implicit_tls {
+                    let _ = tcp.try_write(b"421 4.3.2 too many connections\r\n");
+                }
+                continue;
+            }
         };
         let (mail, config) = (mail.clone(), config.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             let mut stream = Stream::Plain(tcp);
             if let (true, Some(acceptor)) = (config.implicit_tls, config.tls.as_ref()) {
                 match timeout(config.idle_timeout, stream.upgrade(acceptor)).await {
@@ -276,9 +296,13 @@ impl Session {
         line.extend_from_slice(text.as_bytes());
         line.extend_from_slice(b"\r\n");
         tracing::debug!(peer = %self.peer, code = %reply_code(text), "smtp reply");
+        let limit = Some(self.config.idle_timeout);
         let stream = self.stream()?;
-        stream.write_all(&line).await?;
-        stream.flush().await?;
+        rp_net::within(limit, async {
+            stream.write_all(&line).await?;
+            stream.flush().await
+        })
+        .await?;
         Ok(())
     }
 
@@ -339,7 +363,7 @@ impl Session {
             }
         }
         if let Some(stream) = self.stream.as_mut() {
-            let _ = stream.shutdown().await;
+            let _ = rp_net::within(Some(self.config.idle_timeout), stream.shutdown()).await;
         }
         Ok(())
     }
@@ -1417,7 +1441,10 @@ impl Session {
         }
         self.reply("220 2.0.0 ready for TLS").await?;
         let stream = self.stream.take().context("connection is gone")?;
-        self.stream = Some(stream.upgrade(&acceptor).await?);
+        let upgraded = timeout(self.config.idle_timeout, stream.upgrade(&acceptor))
+            .await
+            .context("TLS handshake timed out")??;
+        self.stream = Some(upgraded);
         self.helo = None;
         self.envelope = None;
         self.account = None;
@@ -1547,9 +1574,25 @@ impl Session {
                     String::from_utf8_lossy(&pass).into_owned(),
                 );
                 attempted = log_login(&user);
+                // Failures are counted across connections and protocols.
+                let Some(attempt) = self.config.access.login(self.peer.ip(), &user).await else {
+                    tracing::info!(peer = %self.peer, login = %attempted,
+                        "smtp login refused: too many attempts");
+                    self.reply("421 4.7.0 too many failed logins, try again later")
+                        .await?;
+                    return Ok(Flow::Close);
+                };
                 match self.mail.authenticate(&user, pass).await {
-                    Ok(account) => account,
+                    Ok(account) => {
+                        if account.is_some() {
+                            attempt.right();
+                        } else {
+                            attempt.wrong();
+                        }
+                        account
+                    }
                     Err(error) => {
+                        attempt.undecided();
                         tracing::error!(%error, "authentication failed to run");
                         self.reply("454 4.7.0 temporary authentication failure")
                             .await?;

@@ -861,8 +861,9 @@ characters that need escaping.
   `X-RustPost-Request` header). In exchange, any DAV request carrying an
   `Origin` header that is not the server's own origin is refused with 403,
   so a web page cannot ride on Basic credentials a browser cached.
-- Failed logins go through the same `LoginLimiter` as the web login, keyed
-  by client address and login; over the limit is 429 with `Retry-After`.
+- Failed logins count against the same limits as every other login
+  ([server-settings.md](server-settings.md)); over them is 429 with
+  `Retry-After`.
 - **Password check cache.** Clients send Basic on every request and Argon2
   costs tens of milliseconds, so each node keeps an in-memory map from
   `HMAC-SHA256(per-process random key, login NUL password)` to the account

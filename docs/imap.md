@@ -816,7 +816,21 @@ and the store's side are in docs/quota.md; the commands are in
   however far over it the account is.
 - There is no MULTIAPPEND or CATENATE, so APPEND stores one message.
 
-## 12. Tests
+## 12. Limits on connections and logins
+
+The number of connections per client and the failed logins are settings of
+the whole server, shared with the other protocols
+([server-settings.md](server-settings.md)). On IMAP a connection over the
+limit gets `* BYE too many connections`, or is closed on the port that
+starts with TLS. A login over the limit gets `NO [LIMIT]` and then `* BYE`.
+
+A connection that has not logged in holds a slot anyone can take, so it
+gets little patience: 60 seconds for the TLS handshake, for each whole
+command, however slowly its bytes arrive, and for reading each answer. Once logged in, the
+idle timeout of 30 minutes applies. ManageSieve does the same. SMTP allows 5
+minutes at every step, as RFC 5321 asks.
+
+## 13. Tests
 
 - `crates/rp-imap-wire`: the RFC 7162 syntax examples; the extended LIST
   forms with the ones RFC 5258 refuses; STATUS items, `DELETED`, `SIZE`

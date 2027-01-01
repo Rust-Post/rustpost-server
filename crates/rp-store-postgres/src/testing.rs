@@ -173,6 +173,39 @@ impl PostgresStore {
         conn
     }
 
+    /// Makes every password check fail to run, as with the database down,
+    /// or work again.
+    pub async fn break_logins(&self, broken: bool) {
+        let sql = if broken {
+            "ALTER TABLE credential RENAME TO credential_unavailable"
+        } else {
+            "ALTER TABLE credential_unavailable RENAME TO credential"
+        };
+        sqlx::raw_sql(sql).execute(&self.pool).await.unwrap();
+    }
+
+    /// Makes every password check wait, as with a database that hangs, until
+    /// what this returns is dropped.
+    pub async fn hang_logins(&self) -> impl Send + use<> {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE credential IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
+    /// Makes every read and write of the server settings fail, or work
+    /// again.
+    pub async fn break_server_settings(&self, broken: bool) {
+        let sql = if broken {
+            "ALTER TABLE server_settings RENAME TO server_settings_unavailable"
+        } else {
+            "ALTER TABLE server_settings_unavailable RENAME TO server_settings"
+        };
+        sqlx::raw_sql(sql).execute(&self.pool).await.unwrap();
+    }
+
     /// Makes every read and write of the branding fail from now on.
     pub async fn break_branding(&self) {
         sqlx::raw_sql("ALTER TABLE branding RENAME TO branding_unavailable")

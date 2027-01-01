@@ -6,6 +6,7 @@ mod config;
 mod directory;
 mod doctor;
 mod models;
+mod settings;
 mod setup;
 mod spam;
 mod spam_bayes;
@@ -767,6 +768,10 @@ async fn open_stores(
     let mail = Mail::new(store, blobs.clone())
         .with_outbound_policy(policy)
         .with_antispam_defaults(antispam)
+        .with_server_settings_defaults(rp_mail::server_settings::ServerSettings {
+            max_recipients_per_hour: outbound.max_recipients_per_hour,
+            ..Default::default()
+        })
         .with_tracing(config.tracking.enabled)
         .with_crypto_inbox(config.crypto.enabled);
     Ok((mail, postgres, blobs))
@@ -998,8 +1003,12 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     } else {
         tracing::warn!("[tracking] is disabled: the tracking center will stay empty");
     }
+    // The limits of logins, connections and sending, as last saved in the
+    // console.
+    let access = settings::start(&mail, &mut tasks).await;
     let mut smtp = rp_smtp::Config::new(config.hostname.clone());
     smtp.tls = tls.clone();
+    smtp.access = access.clone();
     let filter = inbound_filter(&config, &mail).await?;
     let spam = match spam_parts.as_mut() {
         Some(parts) if filter.is_some() => {
@@ -1047,6 +1056,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         };
         let mut smtp = rp_smtp::Config::submission(config.hostname.clone(), acceptor);
         smtp.implicit_tls = implicit_tls;
+        smtp.access = access.clone();
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding submission on {addr}"))?;
@@ -1078,7 +1088,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         tracing::warn!("queue worker disabled: another node must deliver queued mail");
     }
 
-    let imap = config.imap.server_config(tls.clone());
+    let mut imap = config.imap.server_config(tls.clone());
+    imap.access = access.clone();
     if let Some(addr) = &config.imap.listen {
         let listener = TcpListener::bind(addr)
             .await
@@ -1100,6 +1111,7 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
     if let Some(addr) = &config.managesieve.listen {
         let mut managesieve = rp_managesieve::Config::new();
         managesieve.tls = tls.clone();
+        managesieve.access = access.clone();
         managesieve.allow_plaintext_auth = config.managesieve.allow_plaintext_auth;
         if tls.is_none() && !managesieve.allow_plaintext_auth {
             tracing::warn!("managesieve without [tls]: nobody can log in");
@@ -1124,6 +1136,8 @@ async fn serve(config: Config, logs: rp_admin_api::LogBuffer) -> anyhow::Result<
         web.hostname = config.hostname.clone();
         web.managesieve_listen = config.managesieve.listen.clone();
         web.admin_logs = Some(logs);
+        web.access = access.clone();
+        web.server_info = Some(Arc::new(settings::server_info(&config)?));
         web.allow_insecure_http = http.allow_insecure_http;
         web.antispam = filter.as_ref().map(|(filter, _)| filter.clone());
         web.spam = spam.clone();
