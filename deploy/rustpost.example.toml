@@ -61,7 +61,8 @@ tls_listen = "0.0.0.0:465"
 # should match the reverse DNS of the sending address.
 # hostname = "mail.example.org"
 queue_worker = true
-# Recipients each account may send to per hour (per node).
+# Recipients each account may send to per hour (per node). Only until the
+# settings are first saved in the admin console, which then has the value.
 max_recipients_per_hour = 1000
 # Also sign with Ed25519. Publish both DKIM records before turning it on.
 dkim_ed25519 = false

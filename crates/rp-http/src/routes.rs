@@ -267,33 +267,25 @@ async fn login(
         return Err(Problem::invalid("Expected username and password"));
     }
 
-    let limiter = &app.inner.limiter;
-    if !limiter.begin(peer.ip(), &username).await {
+    let Some(attempt) = app.inner.access.login(peer.ip(), &username).await else {
         tracing::info!(%peer, "web login rate limited");
         return Err(Problem::rate_limited());
-    }
-    let login = match app.mail.authenticate_web(&username, password).await {
-        Ok(Some(login)) => login,
-        Ok(None) => {
-            tracing::info!(%peer, "web login failed");
-            return Err(Problem::invalid_credentials());
-        }
-        Err(error) => return Err(Problem::server_error(error)),
     };
-    // Opened only while the password just verified is still the account's:
-    // a reset that committed since could not end a session it never saw,
-    // and that session could approve OAuth grants.
-    let Some(token) = app
-        .mail
-        .open_login_session(&login, app.inner.session_lifetime)
-        .await
-        .map_err(Problem::server_error)?
-    else {
-        tracing::info!(%peer, "web login failed: the password changed meanwhile");
+    let (mail, lifetime) = (app.mail.clone(), app.inner.session_lifetime);
+    let check = attempt.check(async move {
+        let Some(login) = mail.authenticate_web(&username, password).await? else {
+            return Ok(None);
+        };
+        // Opened only while the password just verified is still the
+        // account's: a reset that committed since could not end a session
+        // it never saw, and that session could approve OAuth grants.
+        let token = mail.open_login_session(&login, lifetime).await?;
+        Ok::<_, rp_mail::MailError>(token.map(|token| (login.account, token)))
+    });
+    let Some((account, token)) = check.await.map_err(Problem::server_error)? else {
+        tracing::info!(%peer, "web login failed");
         return Err(Problem::invalid_credentials());
     };
-    limiter.succeeded(peer.ip(), &username).await;
-    let account = login.account;
 
     // A new login replaces whatever session this browser had.
     if let Some(old) = app.session_token(&headers) {

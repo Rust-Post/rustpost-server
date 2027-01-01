@@ -3728,6 +3728,7 @@ dependencies = [
 name = "rp-antispam"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "rp-core",
  "rp-mailauth",
  "rp-mime",
  "tokio",
@@ -4138,6 +4139,7 @@ dependencies = [
  "async-trait",
  "rcgen",
  "rp-acme",
+ "rp-core",
  "rp-store",
  "rustls",
  "rustls-pki-types",

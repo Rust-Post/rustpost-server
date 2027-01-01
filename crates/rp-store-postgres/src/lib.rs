@@ -116,6 +116,7 @@ mod oauth;
 #[cfg(test)]
 mod quota_tests;
 mod sched_queue;
+mod server_settings;
 mod spam_bayes;
 #[cfg(test)]
 mod spam_bayes_tests;
@@ -133,6 +134,19 @@ mod spam_reputation_tests;
 mod tls;
 #[cfg(test)]
 mod tls_tests;
+
+/// The server (`host:port`, or a socket's directory) and the database that
+/// `url` names, to show. Never the password, and the user only where it
+/// names the database as well: PostgreSQL takes it for a URL without one.
+pub fn location(url: &str) -> Result<(String, String)> {
+    let options: PgConnectOptions = url.parse().map_err(map_err)?;
+    let host = match options.get_socket() {
+        Some(socket) => socket.display().to_string(),
+        None => format!("{}:{}", options.get_host(), options.get_port()),
+    };
+    let name = options.get_database().unwrap_or(options.get_username());
+    Ok((host, name.to_owned()))
+}
 
 #[async_trait]
 impl Store for PostgresStore {
@@ -874,6 +888,21 @@ impl Store for PostgresStore {
         expected: i64,
     ) -> Result<Option<rp_store::BrandingRecord>> {
         write!(self, |c| branding::save(c, save, expected))
+    }
+
+    async fn server_settings(&self) -> Result<Option<rp_store::ServerSettingsRecord>> {
+        read!(self, |c| server_settings::load(c))
+    }
+
+    async fn save_server_settings(
+        &self,
+        document: String,
+        updated_at: i64,
+        expected: i64,
+    ) -> Result<Option<rp_store::ServerSettingsRecord>> {
+        write!(self, |c| server_settings::save(
+            c, document, updated_at, expected
+        ))
     }
 
     async fn attachment_policies(

@@ -5,6 +5,7 @@
 
 use super::*;
 use async_trait::async_trait;
+use rp_net::access::AccessPolicy;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::sync::Mutex;
@@ -941,4 +942,157 @@ async fn suspended_accounts_cannot_change_scripts() {
         client.run("PUTSCRIPT \"a\" \"keep;\"").await,
         "NO \"Your mail filters were paused by an administrator: forwarding loop\"\r\n"
     );
+}
+
+#[tokio::test]
+async fn failed_logins_count_across_connections() {
+    let harness = start(|config| {
+        config.allow_plaintext_auth = true;
+        config.access = Access::new(AccessPolicy {
+            failed_per_user: 2,
+            ..AccessPolicy::default()
+        });
+    })
+    .await;
+    let wrong_password = format!("{}-wrong", std::process::id());
+    let wrong = rp_identity::sasl::encode_plain(ANA, &wrong_password);
+    for _ in 0..2 {
+        let (mut client, _) = Client::connect(harness.addr).await;
+        assert_eq!(
+            client
+                .run(&format!("AUTHENTICATE \"PLAIN\" \"{wrong}\""))
+                .await,
+            "NO \"Authentication failed\"\r\n"
+        );
+    }
+    // Now even the right password is not checked.
+    let right = rp_identity::sasl::encode_plain(ANA, test_password());
+    let (mut client, _) = Client::connect(harness.addr).await;
+    assert_eq!(
+        client
+            .run(&format!("AUTHENTICATE \"PLAIN\" \"{right}\""))
+            .await,
+        "BYE (TRYLATER) \"Too many failed logins\"\r\n"
+    );
+    assert!(client.closed().await);
+}
+
+#[tokio::test]
+async fn one_client_holds_only_its_share_of_connections() {
+    let harness = start(|config| {
+        let mut policy = AccessPolicy::default();
+        policy.connections.managesieve = 1;
+        config.access = Access::new(policy);
+    })
+    .await;
+    let (_held, _) = Client::connect(harness.addr).await;
+    let (_, refused) = Client::connect(harness.addr).await;
+    assert_eq!(refused, "BYE (TRYLATER) \"Too many connections\"\r\n");
+}
+
+#[tokio::test]
+async fn logins_that_could_not_be_checked_are_not_failures() {
+    let access = Access::new(AccessPolicy {
+        failed_per_client: 2,
+        ..AccessPolicy::default()
+    });
+    let harness = start(|config| {
+        config.allow_plaintext_auth = true;
+        config.access = access;
+    })
+    .await;
+    let boom = rp_identity::sasl::encode_plain("boom", test_password());
+    for _ in 0..4 {
+        let (mut client, _) = Client::connect(harness.addr).await;
+        let reply = client
+            .run(&format!("AUTHENTICATE \"PLAIN\" \"{boom}\""))
+            .await;
+        assert_eq!(reply, "NO (TRYLATER) \"Try again later\"\r\n");
+    }
+    Client::login(harness.addr, ANA, test_password()).await;
+}
+
+#[tokio::test]
+async fn the_time_before_login_is_for_each_whole_command() {
+    let harness = start(|config| config.login_timeout = Duration::from_secs(1)).await;
+    let (mut client, _) = Client::connect(harness.addr).await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(client.run("NOOP").await.starts_with("OK"));
+    }
+    for _ in 0..20 {
+        client.send(b"a").await;
+        let quiet = Duration::from_millis(200);
+        if let Ok(reply) = tokio::time::timeout(quiet, client.response()).await {
+            assert_eq!(reply, "BYE \"Idle timeout\"\r\n");
+            return;
+        }
+    }
+    panic!("the command may take for ever");
+}
+
+#[tokio::test]
+async fn a_client_that_reads_nothing_gives_its_slot_back() {
+    let harness = start(|config| {
+        let mut policy = AccessPolicy::default();
+        policy.connections.managesieve = 1;
+        config.access = Access::new(policy);
+        config.login_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let (mut client, _) = Client::connect(harness.addr).await;
+    let flood = tokio::spawn(async move {
+        let commands = "CAPABILITY\r\n".repeat(400_000);
+        let _ = client.io.get_mut().write_all(commands.as_bytes()).await;
+        // Neither reading nor closing.
+        std::future::pending::<()>().await;
+    });
+    let mut greeting = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (_, greeting) = Client::connect(harness.addr).await;
+        if !greeting.starts_with("BYE") {
+            break;
+        }
+    }
+    assert!(!greeting.starts_with("BYE"), "{greeting}");
+    flood.abort();
+}
+
+#[tokio::test]
+async fn a_client_silent_in_the_tls_handshake_is_closed() {
+    let harness = start(|config| config.login_timeout = Duration::from_millis(300)).await;
+    let (mut client, _) = Client::connect(harness.addr).await;
+    assert_eq!(client.run("STARTTLS").await, "OK\r\n");
+    let closed = tokio::time::timeout(Duration::from_secs(10), client.closed()).await;
+    assert!(closed.expect("the connection is still open"));
+}
+
+#[tokio::test]
+async fn the_tls_handshake_takes_no_time_of_the_next_command() {
+    let harness = start(|config| config.login_timeout = Duration::from_secs(4)).await;
+    let (mut client, _) = Client::connect(harness.addr).await;
+    assert_eq!(client.run("STARTTLS").await, "OK\r\n");
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    let io = std::mem::replace(&mut client.io, BufReader::new(placeholder()));
+    let name = ServerName::try_from("localhost").unwrap();
+    let tls = harness.connector.connect(name, io.into_inner()).await;
+    client.io = BufReader::new(Box::new(tls.unwrap()));
+    assert!(client.response().await.ends_with("OK\r\n"));
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    assert!(client.run("NOOP").await.starts_with("OK"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sasl_challenge_gives_its_command_no_more_time() {
+    let harness = start(|config| config.login_timeout = Duration::from_secs(4)).await;
+    let mut client = Client::connect(harness.addr).await.0;
+    client.starttls(&harness.connector).await;
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    client.send(b"AUTHENTICATE \"PLAIN\"\r\n").await;
+    assert_eq!(client.line().await.trim_end(), "\"\"");
+    assert!(client.line().await.starts_with("BYE"));
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(5900), "{took:?}");
 }

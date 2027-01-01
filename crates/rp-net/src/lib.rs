@@ -3,9 +3,11 @@
 //! listener serves ([`CertStore`]); and the answers to ACME challenges
 //! ([`Challenges`], docs/acme.md).
 
+pub mod access;
 mod acme;
 mod certs;
 mod cms;
+mod microsoft;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +22,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
@@ -41,6 +44,18 @@ impl Stream {
             Self::Plain(tcp) => Ok(Self::Tls(Box::new(acceptor.accept(tcp).await?))),
             tls @ Self::Tls(_) => Ok(tls),
         }
+    }
+}
+
+/// Does `io`, with a time limit if there is one: a peer that does not read
+/// would otherwise hold a write, and its connection's slot, forever.
+pub async fn within<T>(
+    limit: Option<Duration>,
+    io: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, io).await?,
+        None => io.await,
     }
 }
 

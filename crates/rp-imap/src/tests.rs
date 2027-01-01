@@ -1,5 +1,6 @@
 use super::*;
 use rp_blob::{BlobStore, FsBlobStore};
+use rp_net::access::AccessPolicy;
 use rp_store::Store;
 use rp_store_postgres::PostgresStore;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -7130,4 +7131,208 @@ async fn a_message_whose_blob_is_damaged_does_not_end_the_session() {
     // Its metadata is whole.
     let reply = client.run("FETCH 2 (ENVELOPE)").await;
     assert!(reply.contains("hondo"), "{reply}");
+}
+
+fn strict_access(per_user: u32) -> Access {
+    Access::new(AccessPolicy {
+        failed_per_user: per_user,
+        ..AccessPolicy::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_logins_count_across_connections() {
+    let server = start_with(true, |config| config.access = strict_access(2)).await;
+    // One wrong password on each of two connections: neither reaches the
+    // three a single connection is allowed.
+    for _ in 0..2 {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let reply = client.run("LOGIN ana@example.org mala").await;
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    }
+    // Now even the right password is not checked, and the connection ends.
+    let (mut client, _) = Client::connect(server.addr).await;
+    let reply = client
+        .run(&format!("LOGIN ana@example.org {}", test_password()))
+        .await;
+    assert!(reply.contains("NO [LIMIT]"), "{reply}");
+    let mut rest = String::new();
+    client.io.read_to_string(&mut rest).await.unwrap();
+    assert!(rest.contains("* BYE"), "{rest}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_right_password_forgives_earlier_failures() {
+    let server = start_with(true, |config| config.access = strict_access(2)).await;
+    for _ in 0..3 {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let reply = client.run("LOGIN ana@example.org mala").await;
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+        Client::login(server.addr).await;
+    }
+    // Many logins at the same moment are all let in.
+    let logins: Vec<_> = (0..8)
+        .map(|_| tokio::spawn(Client::login(server.addr)))
+        .collect();
+    for login in logins {
+        login.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_holds_only_its_share_of_connections() {
+    let server = start_with(true, |config| {
+        let mut policy = AccessPolicy::default();
+        policy.connections.imap = 2;
+        config.access = Access::new(policy);
+    })
+    .await;
+    let (first, greeting) = Client::connect(server.addr).await;
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+    let (_second, _) = Client::connect(server.addr).await;
+    let (_, refused) = Client::connect(server.addr).await;
+    assert_eq!(refused, "* BYE too many connections\r\n");
+    // A connection that ends gives its place back.
+    drop(first);
+    let mut greeting = String::new();
+    for _ in 0..50 {
+        (_, greeting) = Client::connect(server.addr).await;
+        if greeting.starts_with("* OK") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_does_not_log_in_is_closed_soon() {
+    let server = start_with(true, |config| {
+        config.login_timeout = Duration::from_millis(200);
+    })
+    .await;
+    let (mut idle, _) = Client::connect(server.addr).await;
+    let mut logged_in = Client::login(server.addr).await;
+    let mut rest = String::new();
+    idle.io.read_to_string(&mut rest).await.unwrap();
+    assert_eq!(rest, "* BYE idle timeout\r\n");
+    // Logged in, the usual idle timeout applies instead.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(logged_in.run("NOOP").await.contains(" OK "));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logins_that_could_not_be_checked_are_not_failures() {
+    let server = start_with(true, |config| config.access = strict_access(2)).await;
+    server.pg.break_logins(true).await;
+    for _ in 0..4 {
+        let (mut client, _) = Client::connect(server.addr).await;
+        let reply = client.run("LOGIN ana@example.org mala").await;
+        assert!(reply.contains(" NO "), "{reply}");
+    }
+    server.pg.break_logins(false).await;
+    Client::login(server.addr).await;
+}
+
+/// Ends the test when the server should have closed the connection.
+async fn rest(io: &mut (impl AsyncReadExt + Unpin)) -> String {
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), io.read_to_end(&mut rest));
+    read.await.expect("the connection is still open").unwrap();
+    String::from_utf8(rest).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_before_login_is_for_each_whole_command() {
+    let server = start_with(true, |config| config.login_timeout = Duration::from_secs(1)).await;
+    // Commands in time keep the connection, for longer than one may take.
+    let (mut client, _) = Client::connect(server.addr).await;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(client.run("NOOP").await.contains(" OK "));
+    }
+    // One that comes a byte at a time does not.
+    let (read, mut write) = client.io.into_inner().into_split();
+    let mut read = BufReader::new(read);
+    let trickle = async {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = write.write_all(b"a").await;
+        }
+        panic!("the command may take for ever");
+    };
+    let mut line = String::new();
+    tokio::select! {
+        read = read.read_line(&mut line) => { read.unwrap(); }
+        () = trickle => {}
+    }
+    assert_eq!(line, "* BYE idle timeout\r\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_reads_nothing_gives_its_slot_back() {
+    let server = start_with(true, |config| {
+        let mut policy = AccessPolicy::default();
+        policy.connections.imap = 1;
+        config.access = Access::new(policy);
+        config.login_timeout = Duration::from_millis(300);
+    })
+    .await;
+    let (client, _) = Client::connect(server.addr).await;
+    let (_unread, mut write) = client.io.into_inner().into_split();
+    let commands = "a CAPABILITY\r\n".repeat(400_000);
+    let flood = tokio::spawn(async move {
+        let _ = write.write_all(commands.as_bytes()).await;
+        // Neither reading nor closing.
+        std::future::pending::<()>().await;
+    });
+    let mut greeting = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        (_, greeting) = Client::connect(server.addr).await;
+        if greeting.starts_with("* OK") {
+            break;
+        }
+    }
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+    flood.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_silent_in_the_tls_handshake_is_closed() {
+    let quick = |config: &mut Config| {
+        config.tls = Some(tls_acceptor());
+        config.login_timeout = Duration::from_millis(300);
+    };
+    let server = start_with(true, quick).await;
+    let (mut client, _) = Client::connect(server.addr).await;
+    assert!(client.run("STARTTLS").await.contains(" OK "));
+    rest(&mut client.io).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::new();
+    quick(&mut config);
+    tokio::spawn(serve(listener, server.mail.clone(), config, true));
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(rest(&mut tcp).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuation_gives_its_command_no_more_time() {
+    for command in ["a LOGIN {15}\r\n", "a AUTHENTICATE PLAIN\r\n"] {
+        let limit = Duration::from_secs(4);
+        let server = start_with(true, |config| config.login_timeout = limit).await;
+        let (mut client, _) = Client::connect(server.addr).await;
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let io = client.io.get_mut();
+        io.write_all(command.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        client.io.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("+ "), "{line}");
+        assert_eq!(rest(&mut client.io).await, "* BYE idle timeout\r\n");
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(5900), "{command}: {took:?}");
+    }
 }

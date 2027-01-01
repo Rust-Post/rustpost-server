@@ -3,6 +3,7 @@
 use super::*;
 use rp_blob::FsBlobStore;
 use rp_mail::{MemoryRateLimiter, OutboundPolicy, RcptStatus};
+use rp_net::access::AccessPolicy;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -19,6 +20,7 @@ fn test_password() -> &'static str {
 struct Server {
     _dir: tempfile::TempDir,
     mail: Mail,
+    store: Arc<rp_store_postgres::PostgresStore>,
     addr: SocketAddr,
     connector: TlsConnector,
 }
@@ -58,10 +60,24 @@ async fn server_filtered(
     policy: OutboundPolicy,
     filter: Option<Arc<Filter>>,
 ) -> Server {
+    server_configured(implicit_tls, policy, filter, |_| {}).await
+}
+
+/// Implicit TLS, unless `configure` says otherwise.
+async fn server_limited(configure: impl FnOnce(&mut Config)) -> Server {
+    server_configured(true, OutboundPolicy::default(), None, configure).await
+}
+
+async fn server_configured(
+    implicit_tls: bool,
+    policy: OutboundPolicy,
+    filter: Option<Arc<Filter>>,
+    configure: impl FnOnce(&mut Config),
+) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let store = rp_store_postgres::testing::store().await;
+    let store = Arc::new(rp_store_postgres::testing::store().await);
     let blobs = FsBlobStore::new(dir.path().join("blobs"));
-    let mail = Mail::new(Arc::new(store), Arc::new(blobs)).with_outbound_policy(policy);
+    let mail = Mail::new(store.clone(), Arc::new(blobs)).with_outbound_policy(policy);
     let org = mail.create_org("o").await.unwrap();
     mail.add_domain(org, "example.org").await.unwrap();
     for user in ["ana", "bob"] {
@@ -76,10 +92,12 @@ async fn server_filtered(
     let mut config = Config::submission("mail.example.org", acceptor);
     config.implicit_tls = implicit_tls;
     config.filter = filter;
+    configure(&mut config);
     tokio::spawn(serve(listener, mail.clone(), config));
     Server {
         _dir: dir,
         mail,
+        store,
         addr,
         connector,
     }
@@ -550,4 +568,140 @@ async fn a_submission_nested_too_deeply_is_refused() {
         let reply = c.send(&message).await;
         assert!(reply.starts_with(expected), "{reply}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_logins_count_across_connections() {
+    let server = server_limited(|config| {
+        config.access = Access::new(AccessPolicy {
+            failed_per_user: 2,
+            ..AccessPolicy::default()
+        });
+    })
+    .await;
+    let bad = STANDARD.encode("\0ana@example.org\0nope");
+    for _ in 0..2 {
+        let mut c = Client::connect(&server, true).await;
+        c.send("EHLO laptop\r\n").await;
+        let reply = c.send(&format!("AUTH PLAIN {bad}\r\n")).await;
+        assert!(reply.starts_with("535"), "{reply}");
+    }
+    // Now even the right password is not checked.
+    let mut c = Client::connect(&server, true).await;
+    c.send("EHLO laptop\r\n").await;
+    let reply = c.login("ana@example.org").await;
+    assert!(
+        reply.starts_with("421 4.7.0 too many failed logins"),
+        "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_holds_only_its_share_of_connections() {
+    let server = server_limited(|config| {
+        config.implicit_tls = false;
+        let mut policy = AccessPolicy::default();
+        policy.connections.submission = 1;
+        config.access = Access::new(policy);
+    })
+    .await;
+    let _held = Client::connect(&server, false).await;
+    let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+    let mut refused = String::new();
+    tcp.read_to_string(&mut refused).await.unwrap();
+    assert_eq!(refused, "421 4.3.2 too many connections\r\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logins_that_could_not_be_checked_are_not_failures() {
+    let server = server_limited(|config| {
+        config.access = Access::new(AccessPolicy {
+            failed_per_user: 2,
+            ..AccessPolicy::default()
+        });
+    })
+    .await;
+    server.store.break_logins(true).await;
+    for _ in 0..4 {
+        let mut c = Client::connect(&server, true).await;
+        c.send("EHLO laptop\r\n").await;
+        let reply = c.login("ana@example.org").await;
+        assert!(reply.starts_with("454"), "{reply}");
+    }
+    server.store.break_logins(false).await;
+    let mut c = Client::connect(&server, true).await;
+    c.send("EHLO laptop\r\n").await;
+    let reply = c.login("ana@example.org").await;
+    assert!(reply.starts_with("235"), "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn port_25_has_a_share_of_its_own() {
+    let server = server_limited(|config| {
+        config.mode = Mode::Inbound;
+        config.implicit_tls = false;
+        let mut policy = AccessPolicy::default();
+        policy.connections.smtp = 2;
+        policy.connections.submission = 1;
+        config.access = Access::new(policy);
+    })
+    .await;
+    let _one = Client::connect(&server, false).await;
+    let _two = Client::connect(&server, false).await;
+    let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+    let mut refused = String::new();
+    tcp.read_to_string(&mut refused).await.unwrap();
+    assert_eq!(refused, "421 4.3.2 too many connections\r\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_silent_in_the_tls_handshake_is_closed() {
+    for implicit_tls in [true, false] {
+        let server = server_limited(|config| {
+            config.implicit_tls = implicit_tls;
+            config.idle_timeout = Duration::from_millis(300);
+        })
+        .await;
+        let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+        if !implicit_tls {
+            tcp.write_all(b"EHLO laptop\r\nSTARTTLS\r\n").await.unwrap();
+        }
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut rest));
+        read.await.expect("the connection is still open").unwrap();
+        let rest = String::from_utf8(rest).unwrap();
+        assert_eq!(rest.contains("220 2.0.0 ready for TLS"), !implicit_tls);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_reads_nothing_gives_its_slot_back() {
+    let server = server_limited(|config| {
+        config.implicit_tls = false;
+        config.idle_timeout = Duration::from_millis(300);
+        let mut policy = AccessPolicy::default();
+        policy.connections.submission = 1;
+        config.access = Access::new(policy);
+    })
+    .await;
+    let mut client = Client::connect(&server, false).await;
+    let flood = tokio::spawn(async move {
+        let commands = "EHLO laptop\r\n".repeat(400_000);
+        let _ = client.rw().write_all(commands.as_bytes()).await;
+        // Neither reading nor closing.
+        std::future::pending::<()>().await;
+    });
+    let mut admitted = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut tcp = TcpStream::connect(server.addr).await.unwrap();
+        let mut code = [0; 3];
+        tcp.read_exact(&mut code).await.unwrap();
+        admitted = code == *b"220";
+        if admitted {
+            break;
+        }
+    }
+    assert!(admitted);
+    flood.abort();
 }

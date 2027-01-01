@@ -161,8 +161,7 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
             let Some(Peer(peer)) = request.extensions().get::<Peer>().copied() else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            let limiter = &app.inner.limiter;
-            if !limiter.begin(peer.ip(), &login).await {
+            let Some(attempt) = app.inner.access.login(peer.ip(), &login).await else {
                 tracing::info!(%peer, "dav login rate limited");
                 let mut response =
                     (StatusCode::TOO_MANY_REQUESTS, "Too many failed logins\n").into_response();
@@ -170,10 +169,11 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
                     .headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER));
                 return response;
-            }
-            match app.mail.authenticate(&login, password).await {
+            };
+            let mail = app.mail.clone();
+            let check = attempt.check(async move { mail.authenticate(&login, password).await });
+            match check.await {
                 Ok(Some(account)) => {
-                    limiter.succeeded(peer.ip(), &login).await;
                     cache.put(tag, account.clone());
                     account
                 }

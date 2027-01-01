@@ -21,7 +21,6 @@ mod dav;
 #[cfg(test)]
 mod dav_tests;
 mod files;
-mod limit;
 mod mcp;
 mod oauth;
 #[cfg(test)]
@@ -37,7 +36,6 @@ mod wkd_tests;
 pub use acme::{acme_http_router, serve_acme_http};
 pub use ai_node::ai_node_router;
 pub use autoconfig::{Autoconfig, Endpoint, Security};
-pub use limit::{LoginLimiter, LoginLimits, MemoryLimiter};
 pub use oauth::{HttpsClientDocuments, parse_public_url, public_url_host};
 
 use anyhow::{Context, bail};
@@ -51,6 +49,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use problem::Problem;
 use rp_mail::Mail;
+use rp_net::access::Access;
 use rp_net::{Accepted, HttpsAcceptor, Stream};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -94,7 +93,10 @@ pub struct Config {
     /// Largest upload accepted.
     pub max_upload_size: u64,
     pub max_connections: usize,
-    pub limiter: Arc<dyn LoginLimiter>,
+    /// Failed logins, counted with those of the mail protocols.
+    pub access: Access,
+    /// How this node was started, for the admin console.
+    pub server_info: Option<Arc<rp_admin_api::ServerInfo>>,
     /// The resolver behind the admin API's DNS check. `None` is the
     /// system's; tests and closed networks set their own.
     pub admin_dns: Option<Arc<dyn rp_admin_api::DnsResolver>>,
@@ -212,7 +214,8 @@ impl Config {
             max_request_size: 10 * 1024 * 1024,
             max_upload_size: rp_jmap::MAX_SIZE_UPLOAD,
             max_connections: 4096,
-            limiter: Arc::new(MemoryLimiter::new(LoginLimits::default())),
+            access: Access::default(),
+            server_info: None,
             admin_dns: None,
             antispam: None,
             spam: None,
@@ -266,7 +269,8 @@ pub(crate) struct Inner {
     pub session_lifetime: Duration,
     pub max_request_size: usize,
     pub max_upload_size: u64,
-    pub limiter: Arc<dyn LoginLimiter>,
+    /// Failed logins, counted with those of the mail protocols.
+    pub access: Access,
     /// CalDAV and CardDAV; its `calendars()` and `contacts()` are the
     /// domains, when enabled.
     pub dav: Option<rp_dav::Dav>,
@@ -322,7 +326,7 @@ impl App {
                 session_lifetime: config.session_lifetime,
                 max_request_size: config.max_request_size,
                 max_upload_size: config.max_upload_size,
-                limiter: config.limiter.clone(),
+                access: config.access.clone(),
                 dav: (config.calendars.is_some() || config.contacts.is_some())
                     .then(|| rp_dav::Dav::new(config.calendars.clone(), config.contacts.clone())),
                 dav_auth: dav::AuthCache::new(),
@@ -430,6 +434,9 @@ pub fn router(mail: Mail, config: &Config) -> anyhow::Result<Router> {
     let mut admin = rp_admin_api::Admin::new(mail, &config.hostname);
     if let Some(resolver) = &config.admin_dns {
         admin = admin.with_resolver(resolver.clone());
+    }
+    if let Some(info) = &config.server_info {
+        admin = admin.with_server_info(info.clone());
     }
     if let Some(filter) = &config.antispam {
         admin = admin.with_antispam(filter.clone());

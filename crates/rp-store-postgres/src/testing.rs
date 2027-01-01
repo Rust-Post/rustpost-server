@@ -173,6 +173,51 @@ impl PostgresStore {
         conn
     }
 
+    /// Makes every password check fail to run, as with the database down,
+    /// or work again.
+    pub async fn break_logins(&self, broken: bool) {
+        let sql = if broken {
+            "ALTER TABLE credential RENAME TO credential_unavailable"
+        } else {
+            "ALTER TABLE credential_unavailable RENAME TO credential"
+        };
+        sqlx::raw_sql(sql).execute(&self.pool).await.unwrap();
+    }
+
+    /// Makes every password check wait, as with a database that hangs, until
+    /// what this returns is dropped.
+    pub async fn hang_logins(&self) -> impl Send + use<> {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE credential IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
+    /// Makes every read and write of the server settings fail, or work
+    /// again.
+    pub async fn break_server_settings(&self, broken: bool) {
+        let sql = if broken {
+            "ALTER TABLE server_settings RENAME TO server_settings_unavailable"
+        } else {
+            "ALTER TABLE server_settings_unavailable RENAME TO server_settings"
+        };
+        sqlx::raw_sql(sql).execute(&self.pool).await.unwrap();
+    }
+
+    /// Puts an earlier state of the server settings back, as a database
+    /// restored from a copy does.
+    pub async fn restore_server_settings(&self, copy: &rp_store::ServerSettingsRecord) {
+        sqlx::query("UPDATE server_settings SET document = $1, revision = $2, updated_at = $3")
+            .bind(&copy.document)
+            .bind(copy.revision)
+            .bind(copy.updated_at)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     /// Makes every read and write of the branding fail from now on.
     pub async fn break_branding(&self) {
         sqlx::raw_sql("ALTER TABLE branding RENAME TO branding_unavailable")
@@ -327,6 +372,11 @@ impl PostgresStore {
     /// The same for the OAuth client table: a lookup of a client waits.
     pub async fn hold_oauth_clients(&self) -> HeldTable {
         self.hold_table("oauth_client").await
+    }
+
+    /// The same for the server settings: a read and a save wait.
+    pub async fn hold_server_settings(&self) -> HeldTable {
+        self.hold_table("server_settings").await
     }
 
     async fn hold_table(&self, table: &'static str) -> HeldTable {

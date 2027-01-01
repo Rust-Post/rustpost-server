@@ -16,6 +16,7 @@ pub mod contacts;
 pub mod crypto;
 pub mod note;
 mod oauth;
+mod server_settings;
 pub mod sieve;
 pub mod spam;
 pub mod spam_classify;
@@ -40,6 +41,7 @@ pub use oauth::{
     OAUTH_TOKEN_ACCESS, OAUTH_TOKEN_REFRESH, OauthClient, OauthClock, OauthGrant, OauthGranted,
     OauthRedeemed, OauthRotated, OauthStore, OauthToken, RedeemOauthCode, RotateOauthToken,
 };
+pub use server_settings::ServerSettingsRecord;
 pub use sieve::SieveStore;
 pub use spam::{
     BayesStore, CampaignStore, DisagreementRecord, ModelStore, QuarantineQuery, QuarantineRecord,
@@ -1194,6 +1196,20 @@ pub trait Store: Send + Sync + 'static {
         save: BrandingSave,
         expected: i64,
     ) -> Result<Option<BrandingRecord>>;
+
+    // Server-wide settings (docs/server-settings.md).
+
+    /// `None` when none were saved.
+    async fn server_settings(&self) -> Result<Option<ServerSettingsRecord>>;
+    /// Saves `document` under the next revision, only if the stored one is
+    /// `expected` (0: none stored), and returns what was saved; `None`,
+    /// with nothing changed, when the revision was another.
+    async fn save_server_settings(
+        &self,
+        document: String,
+        updated_at: i64,
+        expected: i64,
+    ) -> Result<Option<ServerSettingsRecord>>;
 
     // Blocked attachment types (docs/attachments.md). Domains are passed
     // normalised.

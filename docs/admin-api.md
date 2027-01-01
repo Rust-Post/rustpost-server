@@ -1135,6 +1135,28 @@ The name, colours and logos of the webmail and the console
   was changed. 422 `request.invalid` with `value.invalid` (`name`,
   `primaryColor`, `accentColor`), `image.invalid` or `image.too_large`.
 
+### Server settings (server_admin)
+
+The limits for the whole server ([docs/server-settings.md](server-settings.md)).
+
+- `GET /api/admin/settings` → `{ "failedLogins": { "perUser", "perClient",
+  "windowMinutes" }, "connectionsPerClient": { "imap", "smtp",
+  "submission", "managesieve" }, "trustedNetworks": [{ "network", "note" }],
+  "trustMicrosoft", "maxRecipientsPerHour", "revision", "updatedAt" }`.
+  `revision` is 0 and `updatedAt` null before the first save.
+- `PUT /api/admin/settings` with every setting and `expectedRevision` → the
+  same document.
+- 409 `settings.changed`: somebody saved since `expectedRevision`; nothing
+  was changed. 422 `request.invalid` with `value.range` (a number),
+  `cidr.invalid`, `network.too_wide` or `network.duplicate`
+  (`trustedNetworks[i].network`), `value.invalid`
+  (`trustedNetworks[i].note`) or `network.limit` (`trustedNetworks`).
+- `GET /api/admin/server` → how the node that answers was started, to read
+  only: `{ "hostname", "version", "listeners": [{ "service", "address" }],
+  "database": { "host", "name" }, "blobs": { "backend", "location" },
+  "tls", "queueWorker", "features": [{ "name", "enabled" }] }`. No
+  credential is in it.
+
 ## Static files
 
 The console is a separate single-page app served under `/admin/` from the

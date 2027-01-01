@@ -14,13 +14,13 @@ pub use mail::MailBackend;
 
 use anyhow::Context;
 use rp_net::Stream;
+use rp_net::access::{Access, Listener};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use wire::{Decoder, Event, Token, response, string};
 
@@ -32,6 +32,9 @@ const FILTERS_OFF: &str = "Mail filters are turned off for your account";
 #[derive(Clone)]
 pub struct Config {
     pub max_connections: usize,
+    /// Failed logins, counted across connections and protocols, and the
+    /// share of `max_connections` one client network may hold.
+    pub access: Access,
     /// Before login (RFC 5804 §1.2 asks for a short one).
     pub login_timeout: Duration,
     /// After login.
@@ -46,6 +49,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             max_connections: 1024,
+            access: Access::default(),
             login_timeout: Duration::from_secs(60),
             idle_timeout: Duration::from_secs(30 * 60),
             tls: None,
@@ -75,20 +79,25 @@ pub async fn serve_with<B: Backend>(
     backend: Arc<B>,
     config: Config,
 ) -> anyhow::Result<()> {
-    let slots = Arc::new(Semaphore::new(config.max_connections));
+    let slots = config
+        .access
+        .slots(Listener::ManageSieve, config.max_connections);
     loop {
-        let (mut tcp, peer) = listener.accept().await.context("accepting ManageSieve")?;
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
-            let _ = tcp
-                .write_all(
+        let (tcp, peer) = listener.accept().await.context("accepting ManageSieve")?;
+        let slot = match slots.admit(peer.ip()) {
+            Ok(slot) => slot,
+            Err(full) => {
+                tracing::debug!(%peer, ?full, "managesieve connection refused: no slot");
+                // Without waiting: the write must not hold up the accept loop.
+                let _ = tcp.try_write(
                     response("BYE", Some("TRYLATER"), Some("Too many connections")).as_bytes(),
-                )
-                .await;
-            continue;
+                );
+                continue;
+            }
         };
         let (backend, config) = (backend.clone(), config.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             let mut session = Session::new(Stream::Plain(tcp), peer, backend, config);
             if let Err(error) = session.run().await {
                 tracing::debug!(%peer, %error, "managesieve session ended with error");
@@ -157,9 +166,15 @@ impl<B: Backend> Session<B> {
             return Ok(());
         }
         let out = std::mem::take(&mut self.out);
+        // Before login a client gets no more time to read an answer than to
+        // send a command: it holds a slot that anyone can take.
+        let limit = self.account.is_none().then_some(self.config.login_timeout);
         let stream = self.stream()?;
-        stream.write_all(&out).await?;
-        stream.flush().await?;
+        rp_net::within(limit, async {
+            stream.write_all(&out).await?;
+            stream.flush().await
+        })
+        .await?;
         Ok(())
     }
 
@@ -233,33 +248,44 @@ impl<B: Backend> Session<B> {
         let flow = self.greet().await?;
         self.flush().await?;
         if matches!(flow, Flow::Close) {
-            let _ = self.stream()?.shutdown().await;
+            let limit = Some(self.config.login_timeout);
+            let _ = rp_net::within(limit, self.stream()?.shutdown()).await;
             return Ok(());
         }
         let mut chunk = vec![0; 64 * 1024];
+        let mut last_event = Instant::now();
         loop {
             while let Some(event) = self.decoder.next_event() {
                 let flow = self.handle_event(event).await;
                 self.flush().await?;
+                // Asking for the SASL response ends no command.
+                if !self.pending_auth {
+                    last_event = Instant::now();
+                }
                 match flow {
                     Flow::Continue => {}
                     Flow::Close => {
-                        let _ = self.stream()?.shutdown().await;
+                        let limit = Some(self.config.login_timeout);
+                        let _ = rp_net::within(limit, self.stream()?.shutdown()).await;
                         return Ok(());
                     }
                     Flow::StartTls => {
                         if !self.start_tls().await? {
                             return Ok(());
                         }
+                        // The handshake took none of the next command's time.
+                        last_event = Instant::now();
                     }
                 }
             }
-            let limit = if self.account.is_some() {
-                self.config.idle_timeout
+            // Before login the time is for the whole command, however many
+            // reads it comes in.
+            let until = if self.account.is_some() {
+                Instant::now() + self.config.idle_timeout
             } else {
-                self.config.login_timeout
+                last_event + self.config.login_timeout
             };
-            let n = match timeout(limit, self.stream()?.read(&mut chunk)).await {
+            let n = match timeout_at(until, self.stream()?.read(&mut chunk)).await {
                 Ok(read) => read?,
                 Err(_) => {
                     self.push(&response("BYE", None, Some("Idle timeout")));
@@ -618,10 +644,14 @@ impl<B: Backend> Session<B> {
         // dropping it stops command injection.
         self.decoder.reset();
         let stream = self.stream.take().context("connection is gone")?;
-        match stream.upgrade(&acceptor).await {
-            Ok(stream) => self.stream = Some(stream),
-            Err(error) => {
+        match timeout(self.config.login_timeout, stream.upgrade(&acceptor)).await {
+            Ok(Ok(stream)) => self.stream = Some(stream),
+            Ok(Err(error)) => {
                 tracing::debug!(peer = %self.peer, %error, "managesieve tls handshake failed");
+                return Ok(false);
+            }
+            Err(_) => {
+                tracing::debug!(peer = %self.peer, "managesieve tls handshake timed out");
                 return Ok(false);
             }
         }
@@ -694,7 +724,19 @@ impl<B: Backend> Session<B> {
         let Some((login, password)) = login else {
             return self.auth_failed();
         };
-        let account = match self.backend.authenticate(&login, password).await {
+        // Failures are counted across connections and protocols.
+        let Some(attempt) = self.config.access.login(self.peer.ip(), &login).await else {
+            tracing::info!(peer = %self.peer, "managesieve login refused: too many attempts");
+            self.push(&response(
+                "BYE",
+                Some("TRYLATER"),
+                Some("Too many failed logins"),
+            ));
+            return Flow::Close;
+        };
+        let backend = self.backend.clone();
+        let check = attempt.check(async move { backend.authenticate(&login, password).await });
+        let account = match check.await {
             Ok(Some(account)) => account,
             Ok(None) => {
                 tracing::info!(peer = %self.peer, "managesieve login failed");

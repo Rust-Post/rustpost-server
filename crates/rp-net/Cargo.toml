@@ -11,6 +11,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 rcgen.workspace = true
 rp-acme.workspace = true
+rp-core.workspace = true
 rp-store.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -23,6 +24,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

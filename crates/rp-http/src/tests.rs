@@ -3,6 +3,7 @@ use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode};
 use http_body_util::BodyExt;
 use rp_blob::FsBlobStore;
+use rp_net::access::AccessPolicy;
 use serde_json::{Value, json};
 use std::path::Path;
 use tempfile::TempDir;
@@ -418,14 +419,33 @@ async fn expired_sessions_are_rejected() {
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }
 
+/// A database that does not answer must not use up the logins of the user,
+/// which every protocol shares.
+#[tokio::test(flavor = "multi_thread")]
+async fn logins_that_could_not_be_checked_are_not_failures() {
+    let env = env_with(|c, _| {
+        c.access = Access::new(AccessPolicy {
+            failed_per_user: 3,
+            ..AccessPolicy::default()
+        });
+    })
+    .await;
+    env.store.break_logins(true).await;
+    for _ in 0..5 {
+        let reply = env.login(test_password()).await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    env.store.break_logins(false).await;
+    assert_eq!(env.login(test_password()).await.status, StatusCode::OK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_failures_are_rate_limited() {
     let env = env_with(|c, _| {
-        c.limiter = Arc::new(MemoryLimiter::new(LoginLimits {
-            per_ip: 100,
-            per_user: 3,
-            window: Duration::from_secs(60),
-        }));
+        c.access = Access::new(AccessPolicy {
+            failed_per_user: 3,
+            ..AccessPolicy::default()
+        });
     })
     .await;
     let wrong_password = rp_core::AccountId::generate().to_string();
@@ -1149,4 +1169,32 @@ async fn a_webmail_move_into_junk_queues_spam_feedback() {
         .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].email, rows[0].label.as_str()), (email, "spam"));
+}
+
+/// Clients that give up while the database hangs made no wrong guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn logins_given_up_while_the_database_hangs_are_not_failures() {
+    let env = env_with(|c, _| {
+        c.access = Access::new(AccessPolicy {
+            failed_per_user: 3,
+            ..AccessPolicy::default()
+        });
+    })
+    .await;
+    let hang = env.store.hang_logins().await;
+    for _ in 0..3 {
+        let given_up =
+            tokio::time::timeout(Duration::from_millis(200), env.login(test_password())).await;
+        assert!(given_up.is_err());
+    }
+    drop(hang);
+    assert_eq!(env.login(test_password()).await.status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_username_with_a_nul_is_a_wrong_one() {
+    let env = env().await;
+    let body = json!({"username": "ana\0@example.org", "password": test_password()});
+    let reply = env.post("/api/auth/login", body, None).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
 }

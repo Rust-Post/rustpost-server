@@ -3,7 +3,7 @@
 //! is whether a guessed address has a published key, so requests are
 //! limited per client address.
 
-use crate::{App, Peer, limit};
+use crate::{App, Peer};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -100,7 +100,7 @@ async fn wkd(State(app): State<App>, request: Request) -> Response {
         return not_found();
     };
     if let Some(Peer(peer)) = request.extensions().get::<Peer>().copied() {
-        let key = limit::network_of(peer.ip()).to_string();
+        let key = rp_net::access::network_of(peer.ip()).to_string();
         if !app.inner.wkd_limiter.try_acquire(&key, 1) {
             return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
         }
