@@ -255,7 +255,7 @@ pub async fn get_settings(
 
 /// Replaces the server-wide settings (server_admin), if nobody saved them
 /// since `expectedRevision`. This node applies them at once, the others
-/// within 30 seconds.
+/// the next time they look, 30 seconds after their last look.
 #[utoipa::path(
     put, path = "/api/admin/settings", tag = "settings",
     params(("X-RustPost-Request" = String, Header, description = CSRF_DESCRIPTION)),

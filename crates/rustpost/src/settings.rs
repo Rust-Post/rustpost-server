@@ -15,11 +15,8 @@ use tokio::task::JoinSet;
 pub async fn start(mail: &Mail, tasks: &mut JoinSet<anyhow::Result<()>>) -> Access {
     let access = Access::default();
     let apply = {
-        let (mail, access) = (mail.clone(), access.clone());
-        move |settings: &ServerSettings| {
-            access.set_policy(access_policy(settings));
-            mail.apply_send_limit(settings);
-        }
+        let access = access.clone();
+        move |settings: &ServerSettings| access.set_policy(access_policy(settings))
     };
     mail.apply_server_settings(apply).await;
     let sync = mail.clone().sync_server_settings(SETTINGS_POLL);
@@ -149,14 +146,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn saved_settings_reach_every_listener_and_the_sending_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let store = rp_store_postgres::testing::store().await;
+        let store = Arc::new(rp_store_postgres::testing::store().await);
+        let kept = Arc::downgrade(&store);
         let blobs = rp_blob::FsBlobStore::new(dir.path().join("blobs"));
         let sending = Arc::new(Recorder::default());
-        let mail =
-            Mail::new(Arc::new(store), Arc::new(blobs)).with_outbound_policy(OutboundPolicy {
-                limiter: sending.clone(),
-                ..OutboundPolicy::default()
-            });
+        let mail = Mail::new(store, Arc::new(blobs)).with_outbound_policy(OutboundPolicy {
+            limiter: sending.clone(),
+            ..OutboundPolicy::default()
+        });
         let mut tasks = JoinSet::new();
         let access = start(&mail, &mut tasks).await;
         assert_eq!(*access.policy(), AccessPolicy::default());
@@ -178,6 +175,11 @@ mod tests {
         mail.update_server_settings(distinct(), 0).await.unwrap();
         assert_eq!(*access.policy(), expected);
         assert_eq!(sending.0.lock().unwrap().last(), Some(&42));
+
+        // What applies the settings keeps nothing alive.
+        tasks.shutdown().await;
+        drop(mail);
+        assert!(kept.upgrade().is_none(), "the store is still held");
     }
 
     #[test]

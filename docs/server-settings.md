@@ -18,9 +18,10 @@ The settings below live in the database, one document for all nodes:
   effect.
 - A save names the revision it was made from. If somebody else saved in
   between, it is refused and nothing changes.
-- The node that took the save applies it at once, the others within 30
-  seconds. No restart is needed. A database restored from a copy applies
-  within 30 seconds too.
+- The node that took the save applies it at once, the others the
+  next time they look: 30 seconds after their last look ended, plus the time
+  the database takes to answer. No restart is needed. A database restored from
+  a copy applies in the same way.
 - Update every node before changing a setting that a new version added: an
   older node saves only the settings it knows.
 - When the settings cannot be read, a running node goes on with the ones it

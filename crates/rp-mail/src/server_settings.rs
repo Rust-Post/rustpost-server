@@ -9,7 +9,7 @@
 //!    from; then nothing changes.
 //! 3. A node applies what it saves before it says that it saved, and what
 //!    the database holds otherwise (a save on another node, a restored
-//!    copy) within a poll.
+//!    copy) at its next poll.
 //! 4. A node saves and reads one at a time, and applies each answer before
 //!    it asks again, so an old answer never replaces a newer one. Revisions
 //!    decide nothing here: a restored copy brings old ones back.
@@ -26,7 +26,8 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 use thiserror::Error;
 
-/// How often a node looks for changes made on other nodes.
+/// How long a node waits after a look at the database before the next one,
+/// for changes made on other nodes.
 pub const SETTINGS_POLL: Duration = Duration::from_secs(30);
 
 /// A database that does not answer by then counts as failed.
@@ -330,23 +331,23 @@ impl Mail {
         self.applied_settings.follow(save).await
     }
 
-    /// Applies the sending limit of `settings` on this node. What accounts
-    /// already sent this hour stays counted.
-    pub fn apply_send_limit(&self, settings: &ServerSettings) {
-        self.policy
-            .limiter
-            .set_limit(settings.max_recipients_per_hour);
-    }
-
-    /// Applies the settings in effect with `apply`, now and whenever they
-    /// change: until they can be read, the defaults. Changes made on other
-    /// nodes need [`Mail::sync_server_settings`].
+    /// Applies the settings in effect, the sending limit here and the rest
+    /// with `apply`, now and whenever they change: until they can be read,
+    /// the defaults. Changes made on other nodes need
+    /// [`Mail::sync_server_settings`]. `apply` is kept as long as this
+    /// `Mail`, so it must not hold one. Call it after
+    /// [`Mail::with_outbound_policy`], which sets what limits the sending.
     pub async fn apply_server_settings(
         &self,
         apply: impl Fn(&ServerSettings) + Send + Sync + 'static,
     ) {
         let defaults = (*self.server_settings).clone();
-        self.applied_settings.start(defaults, Box::new(apply)).await;
+        let limiter = self.policy.limiter.clone();
+        let apply: Apply = Box::new(move |settings| {
+            limiter.set_limit(settings.max_recipients_per_hour);
+            apply(settings);
+        });
+        self.applied_settings.start(defaults, apply).await;
         self.read_server_settings().await;
     }
 
