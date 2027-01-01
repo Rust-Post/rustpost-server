@@ -171,30 +171,18 @@ async fn dav(State(app): State<App>, request: Request) -> Response {
                 return response;
             };
             let mail = app.mail.clone();
-            let checked = crate::routes::to_its_end(async move {
-                let checked = mail.authenticate(&login, password).await;
-                match &checked {
-                    Ok(Some(_)) => attempt.right(),
-                    Ok(None) => attempt.wrong(),
-                    Err(_) => attempt.undecided(),
-                }
-                checked
-            });
-            match checked.await {
-                Ok(Ok(Some(account))) => {
+            let check = attempt.check(async move { mail.authenticate(&login, password).await });
+            match check.await {
+                Ok(Some(account)) => {
                     cache.put(tag, account.clone());
                     account
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     tracing::info!(%peer, "dav login failed");
                     return unauthorized(dav.header());
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "dav login failed");
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
                 Err(error) => {
-                    tracing::error!(%error, "dav login failed");
+                    tracing::warn!(%error, "dav login failed");
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
             }

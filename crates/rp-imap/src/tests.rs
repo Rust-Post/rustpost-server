@@ -7317,3 +7317,22 @@ async fn a_client_silent_in_the_tls_handshake_is_closed() {
     let mut tcp = TcpStream::connect(addr).await.unwrap();
     assert_eq!(rest(&mut tcp).await, "");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuation_gives_its_command_no_more_time() {
+    for command in ["a LOGIN {15}\r\n", "a AUTHENTICATE PLAIN\r\n"] {
+        let limit = Duration::from_secs(4);
+        let server = start_with(true, |config| config.login_timeout = limit).await;
+        let (mut client, _) = Client::connect(server.addr).await;
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let io = client.io.get_mut();
+        io.write_all(command.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        client.io.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("+ "), "{line}");
+        assert_eq!(rest(&mut client.io).await, "* BYE idle timeout\r\n");
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(5900), "{command}: {took:?}");
+    }
+}

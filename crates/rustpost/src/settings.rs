@@ -14,17 +14,6 @@ use tokio::task::JoinSet;
 /// database. The mail listeners and the web server share the result.
 pub async fn start(mail: &Mail, tasks: &mut JoinSet<anyhow::Result<()>>) -> Access {
     let access = Access::default();
-    let (settings, loaded) = match mail.server_settings().await {
-        Ok(current) => (current.settings, Some(current.revision)),
-        Err(error) => {
-            tracing::error!(
-                %error,
-                "could not read the server settings: the configuration file's and the \
-                 defaults apply until they can be read"
-            );
-            (mail.server_settings_defaults().clone(), None)
-        }
-    };
     let apply = {
         let (mail, access) = (mail.clone(), access.clone());
         move |settings: &ServerSettings| {
@@ -32,10 +21,8 @@ pub async fn start(mail: &Mail, tasks: &mut JoinSet<anyhow::Result<()>>) -> Acce
             mail.apply_send_limit(settings);
         }
     };
-    apply(&settings);
-    let sync = mail
-        .clone()
-        .sync_server_settings(loaded, SETTINGS_POLL, apply);
+    mail.apply_server_settings(apply).await;
+    let sync = mail.clone().sync_server_settings(SETTINGS_POLL);
     tasks.spawn(async move {
         sync.await;
         Ok(())
@@ -173,7 +160,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         let access = start(&mail, &mut tasks).await;
         assert_eq!(*access.policy(), AccessPolicy::default());
-        assert_eq!(*sending.0.lock().unwrap(), vec![1000]);
+        assert_eq!(sending.0.lock().unwrap().last(), Some(&1000));
 
         let expected = AccessPolicy {
             failed_per_user: 3,
@@ -188,17 +175,7 @@ mod tests {
             trusted: vec![rp_core::Cidr::parse("192.0.2.0/24").unwrap()],
             trust_microsoft: false,
         };
-        // The task may not listen yet: a notice before that is lost, so a
-        // second save follows if need be.
-        for revision in 0..100 {
-            mail.update_server_settings(distinct(), revision)
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if *access.policy() == expected {
-                break;
-            }
-        }
+        mail.update_server_settings(distinct(), 0).await.unwrap();
         assert_eq!(*access.policy(), expected);
         assert_eq!(sending.0.lock().unwrap().last(), Some(&42));
     }

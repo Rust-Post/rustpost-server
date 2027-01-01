@@ -19,7 +19,8 @@ The settings below live in the database, one document for all nodes:
 - A save names the revision it was made from. If somebody else saved in
   between, it is refused and nothing changes.
 - The node that took the save applies it at once, the others within 30
-  seconds. No restart is needed.
+  seconds. No restart is needed. A database restored from a copy applies
+  within 30 seconds too.
 - Update every node before changing a setting that a new version added: an
   older node saves only the settings it knows.
 - When the settings cannot be read, a running node goes on with the ones it
@@ -63,8 +64,9 @@ counters. The rules are in `crates/rp-net/src/access.rs`; what they mean:
 - A right password forgives the failures of its own counter only. It does
   not forgive the client's: one valid account would otherwise wipe out the
   guesses made at others from the same place.
-- A check that could not be made (the database did not answer) is not a
-  failure, and neither is one whose client gave up waiting.
+- A check that could not be made is not a failure: the database failed, or
+  the check took more than 20 seconds. A client that leaves changes nothing: its
+  password is checked all the same.
 
 The three tries that one connection is allowed hold as well.
 
@@ -122,7 +124,7 @@ them.
   in any order and settings that change meanwhile, which checks the rules
   after every step.
 - `crates/rp-mail/src/server_settings_tests.rs`: validation, saves that
-  cross, a store that fails, other nodes.
+  cross, a store that fails or hangs, a restored copy, other nodes.
 - `crates/rp-admin-api/tests/server_settings.rs`: the API.
 - The tests of `rp-imap`, `rp-smtp`, `rp-managesieve` and `rp-http` check
   what a client is told.

@@ -12,18 +12,19 @@
 //! 2. An attempt that finds only running checks in its way waits for them,
 //!    at most [`MAX_WAIT`]: several logins of one user at the same moment
 //!    are normal (a mail client opens a handful of connections at once).
-//! 3. Every attempt ends exactly once. A wrong password is a failure; a
-//!    right one and a check that could not be made are not. An attempt
-//!    dropped without an answer counts as a failure: the work may have been
-//!    done. So a caller whose client can leave runs the check to its end
-//!    all the same; nobody is locked out by requests that were given up.
+//! 3. Every attempt ends exactly once, at most [`CHECK_LIMIT`] after it
+//!    began. A wrong password is a failure; a right one and a check that
+//!    could not be made in that time, or panicked, are not. A check goes on when its
+//!    client leaves: only its end tells which it was. An attempt dropped
+//!    without a check counts as a failure.
 //! 4. A right password makes its network a known one of that username.
 //!    Attempts from a known network are counted apart, so that strangers
 //!    guessing at a username do not lock its owner out.
 //! 5. A right password forgives only the failures of the counter it was
 //!    counted in. It never forgives those of the client network, nor, once
 //!    the network is known, those of strangers: otherwise every login of
-//!    the owner would give them new guesses.
+//!    the owner would give them new guesses. Nor does it when the network
+//!    became known while the attempt ran.
 //! 6. A trusted network has no limit as a client, neither of failures nor
 //!    of connections. The limits per username, and the total of each
 //!    listener, hold for it too.
@@ -41,10 +42,13 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 
 /// How long an attempt waits for the running ones before it is refused.
 pub const MAX_WAIT: Duration = Duration::from_secs(30);
+/// How long a password check may take: less than [`MAX_WAIT`], so that the
+/// attempts next in line for a database that hangs get their turn.
+pub const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// How long a network stays known after the last right password from it.
 pub const KNOWN_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Known networks kept for each username, which a right password proved to
@@ -189,7 +193,18 @@ enum Decision {
     Refuse,
 }
 
-/// A password check that may be made. End it with one of its methods.
+/// Why [`Attempt::check`] has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum Unchecked<E> {
+    #[error("{0}")]
+    Failed(E),
+    #[error("checking the password took too long")]
+    TimedOut,
+    #[error("the password check died")]
+    Died,
+}
+
+/// A password check that may be made, with [`Attempt::check`].
 #[must_use = "dropping an attempt counts it as a wrong password"]
 pub struct Attempt {
     inner: Arc<Inner>,
@@ -268,12 +283,7 @@ impl Access {
         let now = Instant::now();
         let mut logins = lock(&self.inner.logins);
         logins.sweep(now, policy.window);
-        let known = logins
-            .known
-            .get(username)
-            .and_then(|networks| networks.get(&client))
-            .is_some_and(|last| now.duration_since(*last) < KNOWN_FOR);
-        let user_key = if known {
+        let user_key = if logins.knows(username, client, now) {
             Key::UserAt(username.to_owned(), client)
         } else {
             Key::User(username.to_owned())
@@ -348,6 +358,13 @@ impl Counter {
 }
 
 impl Logins {
+    fn knows(&self, username: &str, client: IpAddr, now: Instant) -> bool {
+        self.known
+            .get(username)
+            .and_then(|networks| networks.get(&client))
+            .is_some_and(|last| now.duration_since(*last) < KNOWN_FOR)
+    }
+
     fn sweep(&mut self, now: Instant, window: Duration) {
         if self.counters.len().max(self.known.len()) <= SWEEP_AT
             || now.duration_since(self.swept) < SWEEP_EVERY
@@ -376,18 +393,49 @@ impl Logins {
 }
 
 impl Attempt {
+    /// Runs `check`, which finds what the password opens: `None` when it is
+    /// wrong or there is no such user. It runs in a task of its own, so it
+    /// goes on when the caller is dropped, and is given up after
+    /// [`CHECK_LIMIT`].
+    pub async fn check<T: Send + 'static, E: Send + 'static>(
+        self,
+        check: impl Future<Output = Result<Option<T>, E>> + Send + 'static,
+    ) -> Result<Option<T>, Unchecked<E>> {
+        let checked = tokio::spawn(async move {
+            match timeout(CHECK_LIMIT, check).await {
+                Ok(Ok(Some(found))) => {
+                    self.right();
+                    Ok(Some(found))
+                }
+                Ok(Ok(None)) => {
+                    self.wrong();
+                    Ok(None)
+                }
+                Ok(Err(error)) => {
+                    self.undecided();
+                    Err(Unchecked::Failed(error))
+                }
+                Err(_) => {
+                    self.undecided();
+                    Err(Unchecked::TimedOut)
+                }
+            }
+        });
+        checked.await.unwrap_or(Err(Unchecked::Died))
+    }
+
     /// The password was right.
-    pub fn right(mut self) {
+    fn right(mut self) {
         self.end(Outcome::Right);
     }
 
     /// The password was wrong, or there is no such user.
-    pub fn wrong(mut self) {
+    fn wrong(mut self) {
         self.end(Outcome::Wrong);
     }
 
     /// The password could not be checked (the database did not answer).
-    pub fn undecided(mut self) {
+    fn undecided(mut self) {
         self.end(Outcome::Undecided);
     }
 
@@ -398,6 +446,9 @@ impl Attempt {
         let window = self.inner.policy().window;
         let now = Instant::now();
         let mut logins = lock(&self.inner.logins);
+        // Strangers' failures, if the network became known meanwhile.
+        let strangers =
+            matches!(self.user_key, Key::User(_)) && logins.knows(&self.username, self.client, now);
         for key in [Some(&self.user_key), self.client_key.as_ref()]
             .into_iter()
             .flatten()
@@ -414,7 +465,7 @@ impl Attempt {
                     }
                     counter.failed = failed.saturating_add(1);
                 }
-                Outcome::Right if *key == self.user_key => counter.failed = 0,
+                Outcome::Right if *key == self.user_key && !strangers => counter.failed = 0,
                 Outcome::Right | Outcome::Undecided => {}
             }
             if counter.running == 0 && counter.failed == 0 {
@@ -431,7 +482,12 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        self.end(Outcome::Wrong);
+        // A check that panicked found nothing.
+        self.end(if std::thread::panicking() {
+            Outcome::Undecided
+        } else {
+            Outcome::Wrong
+        });
     }
 }
 

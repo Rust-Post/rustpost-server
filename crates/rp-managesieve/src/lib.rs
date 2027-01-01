@@ -258,7 +258,10 @@ impl<B: Backend> Session<B> {
             while let Some(event) = self.decoder.next_event() {
                 let flow = self.handle_event(event).await;
                 self.flush().await?;
-                last_event = Instant::now();
+                // Asking for the SASL response ends no command.
+                if !self.pending_auth {
+                    last_event = Instant::now();
+                }
                 match flow {
                     Flow::Continue => {}
                     Flow::Close => {
@@ -270,6 +273,8 @@ impl<B: Backend> Session<B> {
                         if !self.start_tls().await? {
                             return Ok(());
                         }
+                        // The handshake took none of the next command's time.
+                        last_event = Instant::now();
                     }
                 }
             }
@@ -729,18 +734,15 @@ impl<B: Backend> Session<B> {
             ));
             return Flow::Close;
         };
-        let account = match self.backend.authenticate(&login, password).await {
-            Ok(Some(account)) => {
-                attempt.right();
-                account
-            }
+        let backend = self.backend.clone();
+        let check = attempt.check(async move { backend.authenticate(&login, password).await });
+        let account = match check.await {
+            Ok(Some(account)) => account,
             Ok(None) => {
-                attempt.wrong();
                 tracing::info!(peer = %self.peer, "managesieve login failed");
                 return self.auth_failed();
             }
             Err(error) => {
-                attempt.undecided();
                 tracing::error!(%error, "managesieve authentication failed");
                 self.no(Some("TRYLATER"), "Try again later");
                 return Flow::Continue;

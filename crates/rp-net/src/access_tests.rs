@@ -283,6 +283,90 @@ async fn the_end_of_an_endless_username_is_not_kept() {
     assert!(now(&access, "10.0.0.1", &start).await.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn logins_at_once_from_a_new_network_forgive_strangers_once() {
+    let access = Access::new(policy(3, 100));
+    let first = now(&access, "10.0.0.1", "ana").await.unwrap();
+    let second = now(&access, "10.0.0.1", "ana").await.unwrap();
+    first.right();
+    for stranger in ["192.0.2.1", "192.0.2.2"] {
+        fail(&access, stranger, "ana").await;
+    }
+    second.right();
+    fail(&access, "192.0.2.3", "ana").await;
+    assert!(now(&access, "192.0.2.4", "ana").await.is_none());
+}
+
+/// A database that hangs holds no attempt for longer than the limit, also
+/// when nobody waits for the answer any more.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_hangs_ends_and_counts_for_nothing() {
+    let access = Access::new(policy(2, 2));
+    let hang = || std::future::pending::<Result<Option<()>, ()>>();
+    let attempt = now(&access, "10.0.0.1", "ana").await.unwrap();
+    let given_up = timeout(Duration::from_secs(1), attempt.check(hang())).await;
+    assert!(given_up.is_err());
+    let attempt = now(&access, "10.0.0.1", "ana").await.unwrap();
+    let waits = {
+        let access = access.clone();
+        tokio::spawn(async move {
+            let attempt = access.login(ip("10.0.0.1"), "ana").await;
+            attempt.map(Attempt::undecided).is_some()
+        })
+    };
+    let answer = attempt.check(hang()).await;
+    assert!(matches!(answer, Err(Unchecked::TimedOut)), "{answer:?}");
+    assert!(waits.await.unwrap(), "it waited for checks that had ended");
+    assert!(lock(&access.inner.logins).counters.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_that_panics_counts_for_nothing() {
+    let access = Access::new(policy(1, 1));
+    for _ in 0..3 {
+        let attempt = now(&access, "10.0.0.1", "ana").await;
+        let attempt = attempt.expect("a check that panicked counted as a failure");
+        let answer = attempt.check(async { panic!("seeded") as Result<Option<()>, ()> });
+        assert!(matches!(answer.await, Err(Unchecked::Died)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_counts_as_what_it_found() {
+    let access = Access::new(policy(2, 100));
+    let attempt = async || now(&access, "10.0.0.1", "ana").await;
+    for _ in 0..3 {
+        let checked = attempt()
+            .await
+            .unwrap()
+            .check(async { Err::<Option<()>, _>("down") });
+        assert!(matches!(checked.await, Err(Unchecked::Failed("down"))));
+    }
+    for _ in 0..2 {
+        let checked = attempt()
+            .await
+            .unwrap()
+            .check(async { Ok::<_, ()>(None::<()>) });
+        assert!(matches!(checked.await, Ok(None)));
+        let checked = attempt()
+            .await
+            .unwrap()
+            .check(async { Ok::<_, ()>(Some(7)) });
+        assert!(matches!(checked.await, Ok(Some(7))));
+    }
+    // Left by its client, it still counts as what it finds.
+    for _ in 0..2 {
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<_, ()>(None::<()>)
+        };
+        let checked = attempt().await.unwrap().check(slow);
+        assert!(timeout(Duration::from_secs(1), checked).await.is_err());
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(attempt().await.is_none());
+}
+
 /// Attempts that end on one thread while another is about to wait: a wake
 /// that got lost would leave one waiting for [`MAX_WAIT`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -474,8 +558,12 @@ async fn run_model(seed: u64) -> Result<[usize; 4], String> {
                 ));
                 match how {
                     0 => {
-                        oracle.failed.remove(&ended.names[0]);
                         let place = format!("{} at {}", ended.user, client(ended.from));
+                        let known = oracle.known.get(&place);
+                        let known = known.is_some_and(|last| now - *last < KNOWN_FOR);
+                        if ended.names[0] == place || !known {
+                            oracle.failed.remove(&ended.names[0]);
+                        }
                         oracle.known.insert(place, now);
                         ended.attempt.right();
                     }

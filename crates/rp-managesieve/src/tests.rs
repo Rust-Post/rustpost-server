@@ -1067,3 +1067,32 @@ async fn a_client_silent_in_the_tls_handshake_is_closed() {
     let closed = tokio::time::timeout(Duration::from_secs(10), client.closed()).await;
     assert!(closed.expect("the connection is still open"));
 }
+
+#[tokio::test]
+async fn the_tls_handshake_takes_no_time_of_the_next_command() {
+    let harness = start(|config| config.login_timeout = Duration::from_secs(4)).await;
+    let (mut client, _) = Client::connect(harness.addr).await;
+    assert_eq!(client.run("STARTTLS").await, "OK\r\n");
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    let io = std::mem::replace(&mut client.io, BufReader::new(placeholder()));
+    let name = ServerName::try_from("localhost").unwrap();
+    let tls = harness.connector.connect(name, io.into_inner()).await;
+    client.io = BufReader::new(Box::new(tls.unwrap()));
+    assert!(client.response().await.ends_with("OK\r\n"));
+    tokio::time::sleep(Duration::from_millis(2400)).await;
+    assert!(client.run("NOOP").await.starts_with("OK"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sasl_challenge_gives_its_command_no_more_time() {
+    let harness = start(|config| config.login_timeout = Duration::from_secs(4)).await;
+    let mut client = Client::connect(harness.addr).await.0;
+    client.starttls(&harness.connector).await;
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    client.send(b"AUTHENTICATE \"PLAIN\"\r\n").await;
+    assert_eq!(client.line().await.trim_end(), "\"\"");
+    assert!(client.line().await.starts_with("BYE"));
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(5900), "{took:?}");
+}

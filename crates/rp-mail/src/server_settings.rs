@@ -7,13 +7,18 @@
 //!    the database counts, on every node.
 //! 2. A save is refused when somebody saved since the revision it was made
 //!    from; then nothing changes.
-//! 3. One task per node applies what is stored
-//!    ([`Mail::sync_server_settings`]), so an older read never replaces a
-//!    newer one. Settings that cannot be read, in [`READ_LIMIT`], leave
-//!    what applies as it is.
+//! 3. A node applies what it saves before it says that it saved, and what
+//!    the database holds otherwise (a save on another node, a restored
+//!    copy) within a poll.
+//! 4. A node saves and reads one at a time, and applies each answer before
+//!    it asks again, so an old answer never replaces a newer one. Revisions
+//!    decide nothing here: a restored copy brings old ones back.
+//! 5. A save or a read that fails, or has no answer in [`ANSWER_LIMIT`],
+//!    leaves what applies as it is. Such a save may still have been stored:
+//!    then the next poll applies it.
 
 use crate::{Mail, MailError, unix_now};
-use rp_core::{AccountId, Cidr};
+use rp_core::Cidr;
 use rp_store::StoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -21,14 +26,11 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 use thiserror::Error;
 
-/// The bus channel that says "the server settings changed". Accounts have
-/// version 7 ids, so mail notices never collide with it.
-const CHANNEL: AccountId = AccountId(uuid::Uuid::from_u128(1));
 /// How often a node looks for changes made on other nodes.
 pub const SETTINGS_POLL: Duration = Duration::from_secs(30);
 
 /// A database that does not answer by then counts as failed.
-const READ_LIMIT: Duration = Duration::from_secs(10);
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
 /// Recipients per hour that can be set.
 const RECIPIENTS: RangeInclusive<u32> = 1..=1_000_000;
@@ -228,6 +230,56 @@ fn min_prefix(network: &Cidr) -> u8 {
     }
 }
 
+type Apply = Box<dyn Fn(&ServerSettings) + Send + Sync>;
+
+/// What applies on this node, and how to apply something else: nothing
+/// until [`Applied::start`]. The lock is held while the database is asked
+/// (rule 4).
+#[derive(Default)]
+pub(crate) struct Applied(tokio::sync::Mutex<Option<InEffect>>);
+
+struct InEffect {
+    settings: ServerSettings,
+    apply: Apply,
+}
+
+impl Applied {
+    async fn start(&self, settings: ServerSettings, apply: Apply) {
+        let mut in_effect = self.0.lock().await;
+        apply(&settings);
+        *in_effect = Some(InEffect { settings, apply });
+    }
+
+    /// Asks the database with `ask`, a save or a read that begins when it
+    /// is first polled, and applies the answer.
+    async fn follow<E>(
+        &self,
+        ask: impl Future<Output = Result<CurrentSettings, E>>,
+    ) -> Result<CurrentSettings, E> {
+        let mut in_effect = self.0.lock().await;
+        let current = ask.await?;
+        if let Some(in_effect) = in_effect.as_mut()
+            && in_effect.settings != current.settings
+        {
+            (in_effect.apply)(&current.settings);
+            in_effect.settings = current.settings.clone();
+            tracing::info!(revision = current.revision, "server settings applied");
+        }
+        Ok(current)
+    }
+}
+
+/// The answer of the database, if it comes in [`ANSWER_LIMIT`].
+async fn in_time<T>(answer: impl Future<Output = rp_store::Result<T>>) -> rp_store::Result<T> {
+    tokio::time::timeout(ANSWER_LIMIT, answer)
+        .await
+        .unwrap_or_else(|_| {
+            Err(StoreError::Backend(
+                "the server settings: no answer in time".into(),
+            ))
+        })
+}
+
 impl Mail {
     /// What the configuration file and the built-in defaults say, for as
     /// long as nothing is saved. A value the console could not save goes to
@@ -249,10 +301,7 @@ impl Mail {
     }
 
     pub async fn server_settings(&self) -> crate::Result<CurrentSettings> {
-        let read = tokio::time::timeout(READ_LIMIT, self.store.server_settings())
-            .await
-            .map_err(|_| StoreError::Backend("reading the server settings timed out".into()))?;
-        match read? {
+        match in_time(self.store.server_settings()).await? {
             Some(record) => current(record),
             None => Ok(CurrentSettings {
                 settings: (*self.server_settings).clone(),
@@ -271,13 +320,14 @@ impl Mail {
         let settings = settings.checked()?;
         let document = serde_json::to_string(&settings)
             .map_err(|error| MailError::from(StoreError::Backend(error.to_string())))?;
-        let record = self
-            .store
-            .save_server_settings(document, unix_now(), expected)
-            .await?
-            .ok_or(SettingsError::Changed)?;
-        self.bus.publish(CHANNEL);
-        Ok(current(record)?)
+        let save = async {
+            let save = self
+                .store
+                .save_server_settings(document, unix_now(), expected);
+            let record = in_time(save).await?.ok_or(SettingsError::Changed)?;
+            Ok(current(record)?)
+        };
+        self.applied_settings.follow(save).await
     }
 
     /// Applies the sending limit of `settings` on this node. What accounts
@@ -288,35 +338,33 @@ impl Mail {
             .set_limit(settings.max_recipients_per_hour);
     }
 
-    /// Keeps this node in step with the database, forever: `apply` runs at
-    /// once when this node saves settings, and within `poll` when another
-    /// node does. `loaded` is the revision that already applies; `None`
-    /// when they could not be read yet.
-    pub async fn sync_server_settings(
-        self,
-        mut loaded: Option<i64>,
-        poll: Duration,
-        apply: impl Fn(&ServerSettings) + Send,
+    /// Applies the settings in effect with `apply`, now and whenever they
+    /// change: until they can be read, the defaults. Changes made on other
+    /// nodes need [`Mail::sync_server_settings`].
+    pub async fn apply_server_settings(
+        &self,
+        apply: impl Fn(&ServerSettings) + Send + Sync + 'static,
     ) {
-        let mut notices = self.subscribe(CHANNEL);
+        let defaults = (*self.server_settings).clone();
+        self.applied_settings.start(defaults, Box::new(apply)).await;
+        self.read_server_settings().await;
+    }
+
+    /// Keeps this node in step with the changes of other nodes, forever.
+    pub async fn sync_server_settings(self, poll: Duration) {
         loop {
-            tokio::select! {
-                () = tokio::time::sleep(poll) => {}
-                alive = notices.changed() => {
-                    if !alive {
-                        notices = self.subscribe(CHANNEL);
-                    }
-                }
-            }
-            match self.server_settings().await {
-                Ok(current) if Some(current.revision) == loaded => {}
-                Ok(current) => {
-                    apply(&current.settings);
-                    loaded = Some(current.revision);
-                    tracing::info!(revision = current.revision, "server settings reloaded");
-                }
-                Err(error) => tracing::warn!(%error, "could not read the server settings"),
-            }
+            tokio::time::sleep(poll).await;
+            self.read_server_settings().await;
+        }
+    }
+
+    async fn read_server_settings(&self) {
+        let read = self.applied_settings.follow(self.server_settings());
+        if let Err(error) = read.await {
+            tracing::error!(
+                %error,
+                "could not read the server settings: those in effect stay"
+            );
         }
     }
 }

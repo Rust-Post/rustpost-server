@@ -518,9 +518,14 @@ impl Session {
         let mut last_event = last_input;
         loop {
             while let Some(event) = self.decoder.next_event() {
+                // Asking for a literal or for the SASL response ends no
+                // command: its time goes on.
+                let ends = !matches!(event, Event::SendContinuation);
                 let flow = self.handle_event(event).await?;
                 self.flush().await?;
-                last_event = Instant::now();
+                if ends && self.pending_auth.is_none() {
+                    last_event = Instant::now();
+                }
                 if matches!(flow, Flow::Close) {
                     let limit = Some(self.config.login_timeout);
                     let _ = rp_net::within(limit, self.stream()?.shutdown()).await;
@@ -1078,20 +1083,19 @@ impl Session {
             self.line("* BYE too many failed logins").await?;
             return Ok(Flow::Close);
         };
-        let account = match self.mail.authenticate(&user, password).await {
-            Ok(Some(account)) => {
-                attempt.right();
-                account
-            }
+        let check = {
+            let (mail, user) = (self.mail.clone(), user.clone());
+            attempt.check(async move { mail.authenticate(&user, password).await })
+        };
+        let account = match check.await {
+            Ok(Some(account)) => account,
             Ok(None) => {
-                attempt.wrong();
                 tracing::info!(peer = %self.peer, login = %loggable(&user), "imap login failed");
                 return self
                     .auth_failed(&tag, "[AUTHENTICATIONFAILED] invalid credentials")
                     .await;
             }
             Err(error) => {
-                attempt.undecided();
                 tracing::error!(%error, "authentication failed");
                 self.line(&format!("{tag} NO [UNAVAILABLE] try again later"))
                     .await?;

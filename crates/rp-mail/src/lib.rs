@@ -184,6 +184,7 @@ pub struct Mail {
     antispam: Arc<antispam::Defaults>,
     /// The server settings until an administrator saves some.
     server_settings: Arc<server_settings::ServerSettings>,
+    applied_settings: Arc<server_settings::Applied>,
     tracer: Arc<trace::Tracer>,
     /// Whether the message trace is recorded.
     tracing: bool,
@@ -231,6 +232,7 @@ impl Mail {
             bus,
             antispam: Arc::new(antispam::Defaults::default()),
             server_settings: Arc::default(),
+            applied_settings: Arc::default(),
             tracer: Arc::new(trace::Tracer::new()),
             tracing: true,
             crypto_inbox: true,

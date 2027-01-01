@@ -1582,17 +1582,11 @@ impl Session {
                         .await?;
                     return Ok(Flow::Close);
                 };
-                match self.mail.authenticate(&user, pass).await {
-                    Ok(account) => {
-                        if account.is_some() {
-                            attempt.right();
-                        } else {
-                            attempt.wrong();
-                        }
-                        account
-                    }
+                let mail = self.mail.clone();
+                let check = attempt.check(async move { mail.authenticate(&user, pass).await });
+                match check.await {
+                    Ok(account) => account,
                     Err(error) => {
-                        attempt.undecided();
                         tracing::error!(%error, "authentication failed to run");
                         self.reply("454 4.7.0 temporary authentication failure")
                             .await?;
