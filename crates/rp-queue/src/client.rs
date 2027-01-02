@@ -5,6 +5,7 @@ use crate::tls;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rp_smtp_wire::{Reply, ReplyParser, dot_stuff};
+use rp_tls::Groups;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use std::io;
@@ -25,6 +26,10 @@ pub struct Timeouts {
     pub command: Duration,
     /// The reply after the final dot (10 minutes).
     pub data: Duration,
+    /// The first TLS handshake, which offers post-quantum groups. A peer
+    /// that drops the larger ClientHello says nothing, and the second try
+    /// needs time too.
+    pub post_quantum: Duration,
 }
 
 impl Default for Timeouts {
@@ -33,6 +38,7 @@ impl Default for Timeouts {
             connect: Duration::from_secs(30),
             command: Duration::from_secs(300),
             data: Duration::from_secs(600),
+            post_quantum: Duration::from_secs(30),
         }
     }
 }
@@ -140,15 +146,35 @@ pub enum Delivery {
 struct HandshakeError {
     why: String,
     tls: bool,
+    /// The peer may take a smaller ClientHello: the handshake itself
+    /// failed, not our check of the certificate.
+    retry: bool,
 }
 
 impl HandshakeError {
     fn tls(why: String) -> Self {
-        Self { why, tls: true }
+        Self {
+            why,
+            tls: true,
+            retry: false,
+        }
     }
 
     fn io(why: String) -> Self {
-        Self { why, tls: false }
+        Self {
+            why,
+            tls: false,
+            retry: false,
+        }
+    }
+}
+
+impl HandshakeError {
+    fn or_retry(self) -> Self {
+        Self {
+            retry: true,
+            ..self
+        }
     }
 }
 
@@ -247,6 +273,10 @@ struct Conn {
     io: Option<Io>,
     buf: Vec<u8>,
     timeouts: Timeouts,
+    /// What the TLS handshake offers.
+    groups: Groups,
+    /// The handshake failed, and not because we refused the certificate.
+    retry_classical: bool,
 }
 
 impl Conn {
@@ -319,27 +349,44 @@ impl Conn {
         host: &str,
         check: tls::Check<'_>,
     ) -> Result<TlsInfo, HandshakeError> {
+        let result = self.try_handshake(host, check).await;
+        self.retry_classical = matches!(&result, Err(e) if e.retry);
+        result
+    }
+
+    async fn try_handshake(
+        &mut self,
+        host: &str,
+        check: tls::Check<'_>,
+    ) -> Result<TlsInfo, HandshakeError> {
+        let wait = match self.groups {
+            Groups::PostQuantum => self.timeouts.command.min(self.timeouts.post_quantum),
+            Groups::Classical => self.timeouts.command,
+        };
+        let enforced = check.enforced();
         let (connector, verification) =
-            tls::connector(check).map_err(|e| HandshakeError::tls(e.to_string()))?;
+            tls::connector(check, self.groups).map_err(|e| HandshakeError::tls(e.to_string()))?;
         let name = ServerName::try_from(host.to_owned())
             .map_err(|e| HandshakeError::tls(e.to_string()))?;
         let Some(Io::Plain(tcp)) = self.io.take() else {
             return Err(HandshakeError::io("connection is not plain".into()));
         };
         let recorded = || verification.lock().ok().and_then(|v| v.clone());
-        let tls = timeout(self.timeouts.command, connector.connect(name, tcp))
+        let tls = timeout(wait, connector.connect(name, tcp))
             .await
-            .map_err(|_| HandshakeError::io("TLS handshake timed out".into()))?
+            .map_err(|_| HandshakeError::io("TLS handshake timed out".into()).or_retry())?
             .map_err(|e| match recorded() {
-                // An enforced check that failed says best why.
-                Some(Err(why)) => HandshakeError::tls(why),
+                // An enforced check that failed says best why. One that is
+                // only recorded did not end the handshake: something else
+                // did, after it.
+                Some(Err(why)) if enforced => HandshakeError::tls(why),
                 // rustls reports its own errors (alerts, protocol, a
                 // certificate it refused) as invalid data; anything else is
                 // the connection itself: a reset, an early close.
                 _ if e.kind() == std::io::ErrorKind::InvalidData => {
-                    HandshakeError::tls(e.to_string())
+                    HandshakeError::tls(e.to_string()).or_retry()
                 }
-                _ => HandshakeError::io(e.to_string()),
+                _ => HandshakeError::io(e.to_string()).or_retry(),
             })?;
         let version = tls
             .get_ref()
@@ -417,17 +464,36 @@ async fn greet(conn: &mut Conn, ehlo: &str) -> Result<Option<Extensions>, Broken
 
 /// Runs one attempt. Never returns an error: every failure becomes an
 /// outcome the caller can schedule.
+///
+/// A TLS handshake that fails for another reason than the certificate is
+/// tried once more on a new connection, offering only classical key exchange:
+/// some old servers cannot take the larger post-quantum ClientHello, and
+/// without this their mail would go in plaintext or, where TLS is required,
+/// nowhere. Someone who can cut our connections can force this, and gets no
+/// more than a peer without post-quantum support gives: TLS, with the same
+/// certificate check.
 pub async fn deliver(attempt: Attempt<'_>) -> Delivery {
+    let (delivery, retry) = connect_and_deliver(&attempt, Groups::PostQuantum).await;
+    if !retry {
+        return delivery;
+    }
+    tracing::info!(host = %attempt.host, addr = %attempt.addr,
+        "TLS handshake failed; trying again without post-quantum key exchange");
+    connect_and_deliver(&attempt, Groups::Classical).await.0
+}
+
+/// One connection, and whether its handshake is worth a classical retry.
+async fn connect_and_deliver(attempt: &Attempt<'_>, groups: Groups) -> (Delivery, bool) {
     let host = attempt.host;
     let tcp = match timeout(attempt.timeouts.connect, TcpStream::connect(attempt.addr)).await {
         Ok(Ok(tcp)) => tcp,
         Ok(Err(e)) => {
             let text = format!("cannot connect to {host}[{}]: {e}", attempt.addr.ip());
-            return host_failed(Outcome::temporary("4.4.1", &text));
+            return (host_failed(Outcome::temporary("4.4.1", &text)), false);
         }
         Err(_) => {
             let text = format!("connection to {host}[{}] timed out", attempt.addr.ip());
-            return host_failed(Outcome::temporary("4.4.1", &text));
+            return (host_failed(Outcome::temporary("4.4.1", &text)), false);
         }
     };
     let _ = tcp.set_nodelay(true);
@@ -435,10 +501,12 @@ pub async fn deliver(attempt: Attempt<'_>) -> Delivery {
         io: Some(Io::Plain(tcp)),
         buf: Vec::new(),
         timeouts: attempt.timeouts,
+        groups,
+        retry_classical: false,
     };
-    let result = session(&mut conn, &attempt).await;
+    let result = session(&mut conn, attempt).await;
     conn.quit().await;
-    result
+    (result, conn.retry_classical)
 }
 
 async fn session(conn: &mut Conn, attempt: &Attempt<'_>) -> Delivery {
@@ -762,5 +830,308 @@ mod tests {
             info.describe(),
             "TLSv1.3, certificate not verified: unknown issuer"
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod handshake_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// What the fake MX does with a ClientHello.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Peer {
+        /// Takes any.
+        Modern,
+        /// Closes on one larger than a TCP segment.
+        ResetsLarge,
+        /// Answers one larger than a TCP segment with a TLS alert.
+        AlertsLarge,
+        /// Never answers one larger than a TCP segment.
+        StallsLarge,
+        /// Takes a large one in TLS 1.2, and closes after the certificate.
+        CutsLargeLate,
+        /// Closes on every one.
+        Broken,
+    }
+
+    /// A fake MX for `mx.test`.
+    struct Mx {
+        addr: SocketAddr,
+        seen: Arc<Mutex<Vec<String>>>,
+        roots: Arc<RootCertStore>,
+        dane: crate::dane::DaneTarget,
+    }
+
+    impl Mx {
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    async fn start(peer: Peer, implicit: bool) -> Mx {
+        let made = rcgen::generate_simple_self_signed(vec!["mx.test".to_owned()]).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(made.cert.der().clone()).unwrap();
+        let dane = crate::dane::DaneTarget {
+            base: "mx.test".into(),
+            // DANE-EE, the whole certificate, exact.
+            records: vec![rp_dane::Tlsa {
+                usage: 3,
+                selector: 0,
+                matching: 0,
+                data: made.cert.der().to_vec(),
+            }],
+            names: vec!["mx.test".into()],
+        };
+        let versions: &[_] = match peer {
+            Peer::CutsLargeLate => &[&rustls::version::TLS12],
+            _ => rustls::ALL_VERSIONS,
+        };
+        let config = rustls::ServerConfig::builder_with_provider(rp_tls::provider())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![made.cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = log.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, seen) = (acceptor.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let _ = serve(peer, implicit, tcp, acceptor, seen).await;
+                });
+            }
+        });
+        Mx {
+            addr,
+            seen: log,
+            roots: Arc::new(roots),
+            dane,
+        }
+    }
+
+    async fn serve(
+        peer: Peer,
+        implicit: bool,
+        mut tcp: TcpStream,
+        acceptor: tokio_rustls::TlsAcceptor,
+        seen: Arc<Mutex<Vec<String>>>,
+    ) -> std::io::Result<()> {
+        let note = |text: &str| seen.lock().unwrap().push(text.to_owned());
+        let mut buf = [0u8; 8192];
+        if !implicit {
+            tcp.write_all(b"220 mx\r\n").await?;
+            let _ = tcp.read(&mut buf).await?;
+            tcp.write_all(b"250-mx\r\n250 STARTTLS\r\n").await?;
+            let n = tcp.read(&mut buf).await?;
+            if !buf[..n].starts_with(b"STARTTLS") {
+                note("plaintext");
+                return Ok(());
+            }
+            tcp.write_all(b"220 go\r\n").await?;
+        }
+        let mut head = [0u8; 5];
+        while tcp.peek(&mut head).await? < head.len() {
+            tokio::task::yield_now().await;
+        }
+        let large = usize::from(u16::from_be_bytes([head[3], head[4]])) + 5 > 1448;
+        note(if large { "large hello" } else { "small hello" });
+        match peer {
+            Peer::Broken => return Ok(()),
+            Peer::ResetsLarge if large => return Ok(()),
+            // fatal(2) handshake_failure(40)
+            Peer::AlertsLarge if large => return tcp.write_all(&[21, 3, 3, 0, 2, 2, 40]).await,
+            Peer::StallsLarge if large => {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                return Ok(());
+            }
+            _ => {}
+        }
+        if peer == Peer::CutsLargeLate && large {
+            let mut tls = rustls::ServerConnection::new(acceptor.config().clone()).unwrap();
+            let n = tcp.read(&mut buf).await?;
+            tls.read_tls(&mut &buf[..n])?;
+            tls.process_new_packets().unwrap();
+            let mut flight = Vec::new();
+            while tls.wants_write() {
+                tls.write_tls(&mut flight)?;
+            }
+            assert!(!flight.is_empty(), "the whole hello came in one read");
+            tcp.write_all(&flight).await?;
+            let _ = tcp.read(&mut buf).await?;
+            return Ok(());
+        }
+        let mut tls = acceptor.accept(tcp).await?;
+        if implicit {
+            tls.write_all(b"220 mx\r\n").await?;
+        }
+        let _ = tls.read(&mut buf).await?;
+        tls.write_all(b"250 mx\r\n").await?;
+        let n = tls.read(&mut buf).await?;
+        if buf[..n].starts_with(b"MAIL FROM") {
+            note("mail over TLS");
+        }
+        Ok(())
+    }
+
+    async fn attempt(mx: &Mx, security: Security, roots: Arc<RootCertStore>) -> Delivery {
+        let wait = Duration::from_secs(10);
+        let timeouts = Timeouts {
+            connect: wait,
+            command: wait,
+            data: wait,
+            post_quantum: Duration::from_secs(1),
+        };
+        deliver(Attempt {
+            ehlo: "me.test",
+            host: "mx.test",
+            addr: mx.addr,
+            security,
+            dane: (security == Security::Dane).then_some(&mx.dane),
+            sni: None,
+            credentials: None,
+            roots,
+            timeouts,
+            mail_from: "b@me.test",
+            rcpts: &["a@mx.test".to_owned()],
+            message: b"Subject: x\r\n\r\nx\r\n",
+        })
+        .await
+    }
+
+    /// Roots that do not know the fake's certificate.
+    fn strangers() -> Arc<RootCertStore> {
+        Arc::new(crate::tls::default_roots())
+    }
+
+    /// A peer that cannot take the post-quantum ClientHello gets the mail
+    /// over classical TLS, in every mode, and soon even if it says nothing.
+    #[tokio::test]
+    async fn an_old_peer_gets_classical_tls_not_plaintext() {
+        for peer in [Peer::ResetsLarge, Peer::AlertsLarge, Peer::StallsLarge] {
+            for security in [
+                Security::Opportunistic,
+                Security::EncryptOnly,
+                Security::RequireStartTls,
+                Security::Dane,
+                Security::Implicit,
+            ] {
+                let mx = start(peer, security == Security::Implicit).await;
+                let begun = std::time::Instant::now();
+                let got = attempt(&mx, security, mx.roots.clone()).await;
+                assert!(matches!(got, Delivery::Transaction { .. }), "{got:?}");
+                assert_eq!(
+                    mx.seen(),
+                    ["large hello", "small hello", "mail over TLS"],
+                    "{peer:?} {security:?}"
+                );
+                // `post_quantum` is 1 s, `command` 10 s.
+                assert!(begun.elapsed() < Duration::from_secs(8), "{peer:?}");
+            }
+        }
+    }
+
+    /// Where the certificate is only recorded, one we do not trust is not
+    /// why a handshake failed: the classical try still comes.
+    #[tokio::test]
+    async fn a_cut_after_an_untrusted_certificate_is_retried() {
+        for security in [Security::Opportunistic, Security::EncryptOnly] {
+            let mx = start(Peer::CutsLargeLate, false).await;
+            let got = attempt(&mx, security, strangers()).await;
+            assert!(matches!(got, Delivery::Transaction { .. }), "{got:?}");
+            assert_eq!(
+                mx.seen(),
+                ["large hello", "small hello", "mail over TLS"],
+                "{security:?}"
+            );
+        }
+    }
+
+    /// The first try is enough for a peer that takes it.
+    #[tokio::test]
+    async fn a_modern_peer_gets_one_handshake() {
+        let mx = start(Peer::Modern, false).await;
+        attempt(&mx, Security::Opportunistic, mx.roots.clone()).await;
+        assert_eq!(mx.seen(), ["large hello", "mail over TLS"]);
+    }
+
+    /// A certificate we refuse is not a reason to offer less.
+    #[tokio::test]
+    async fn a_refused_certificate_is_not_retried() {
+        for security in [Security::RequireStartTls, Security::Implicit] {
+            let mx = start(Peer::Modern, security == Security::Implicit).await;
+            let got = attempt(&mx, security, strangers()).await;
+            assert!(
+                matches!(
+                    got,
+                    Delivery::HostFailed {
+                        tls_unmet: true,
+                        ..
+                    }
+                ),
+                "{got:?}"
+            );
+            assert_eq!(mx.seen(), ["large hello"]);
+        }
+    }
+
+    /// The classical try checks the certificate like the first.
+    #[tokio::test]
+    async fn the_classical_try_enforces_the_certificate() {
+        for security in [
+            Security::RequireStartTls,
+            Security::Implicit,
+            Security::Dane,
+        ] {
+            let mut mx = start(Peer::ResetsLarge, security == Security::Implicit).await;
+            mx.dane.records[0].data[20] ^= 1;
+            let got = attempt(&mx, security, strangers()).await;
+            assert!(
+                matches!(
+                    got,
+                    Delivery::HostFailed {
+                        tls_unmet: true,
+                        tls_broken: false,
+                        ..
+                    }
+                ),
+                "{got:?}"
+            );
+            assert_eq!(mx.seen(), ["large hello", "small hello"], "{security:?}");
+        }
+    }
+
+    /// Two tries, no more, and only then may the caller use plaintext. A
+    /// closed connection is not a TLS answer, so `tls_unmet` stays false.
+    #[tokio::test]
+    async fn a_peer_without_working_tls_is_tried_twice() {
+        for (security, plaintext) in [
+            (Security::Opportunistic, true),
+            (Security::EncryptOnly, false),
+        ] {
+            let mx = start(Peer::Broken, false).await;
+            let got = attempt(&mx, security, mx.roots.clone()).await;
+            assert!(
+                matches!(got, Delivery::HostFailed { tls_broken, tls_unmet: false, .. }
+                    if tls_broken == plaintext),
+                "{got:?}"
+            );
+            assert_eq!(mx.seen(), ["large hello", "small hello"]);
+        }
+    }
+
+    #[test]
+    fn the_first_handshake_has_30_seconds() {
+        let timeouts = Timeouts::default();
+        assert_eq!(timeouts.post_quantum, Duration::from_secs(30));
     }
 }

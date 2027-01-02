@@ -91,9 +91,7 @@ impl AcmeClient {
     }
 
     fn with_roots(roots: rustls::RootCertStore) -> Result<Self, AcmeError> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+        let config = rp_tls::client_builder()
             .map_err(|e| AcmeError::Transport(e.to_string()))?
             .with_root_certificates(roots)
             .with_no_client_auth();

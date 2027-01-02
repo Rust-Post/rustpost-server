@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use super::*;
 use rp_blob::{BlobStore, FsBlobStore};
 use rp_store::Store;

@@ -3673,6 +3673,7 @@ dependencies = [
  "instant-acme",
  "rcgen",
  "rp-store",
+ "rp-tls",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -3844,6 +3845,7 @@ dependencies = [
  "rp-mime",
  "rp-store",
  "rp-store-postgres",
+ "rp-tls",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -4139,6 +4141,7 @@ dependencies = [
  "rcgen",
  "rp-acme",
  "rp-store",
+ "rp-tls",
  "rustls",
  "rustls-pki-types",
  "sha2 0.10.9",
@@ -4168,6 +4171,7 @@ dependencies = [
  "rp-net",
  "rp-smtp-wire",
  "rp-store-postgres",
+ "rp-tls",
  "rustls",
  "rustls-pki-types",
  "serde_json",
@@ -4271,6 +4275,15 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "rp-tls"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -4477,6 +4490,7 @@ dependencies = [
  "rp-spam",
  "rp-store",
  "rp-store-postgres",
+ "rp-tls",
  "rustix",
  "rustls",
  "rustls-pki-types",

@@ -17,6 +17,7 @@ client = [
     "dep:hyper-rustls",
     "dep:hyper-util",
     "dep:instant-acme",
+    "dep:rp-tls",
     "dep:rustls",
     "dep:tokio",
     "dep:tracing",
@@ -40,6 +41,7 @@ hyper = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, optional = true }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"], optional = true }
 instant-acme = { workspace = true, optional = true }
+rp-tls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, optional = true }

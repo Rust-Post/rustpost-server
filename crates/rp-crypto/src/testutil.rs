@@ -1,6 +1,8 @@
 //! A tiny HTTPS server for the fetcher's and the lookup's tests: canned
 //! answers by path, with an optional delay.
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

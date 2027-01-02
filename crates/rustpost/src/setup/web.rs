@@ -425,15 +425,13 @@ fn ephemeral_tls(names: Vec<String>) -> anyhow::Result<(tokio_rustls::TlsAccepto
     params.not_after = now + time::Duration::days(30);
     let cert = params.self_signed(&key)?;
     let der = cert.der().to_vec();
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(
+    let certified = rustls::sign::CertifiedKey::from_der(
         vec![CertificateDer::from(der.clone())],
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        &rp_tls::provider(),
     )?;
+    let mut config =
+        rp_tls::server_config(Arc::new(rustls::sign::SingleCertAndKey::from(certified)))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok((
         tokio_rustls::TlsAcceptor::from(Arc::new(config)),

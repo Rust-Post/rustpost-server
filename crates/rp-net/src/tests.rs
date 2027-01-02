@@ -1,6 +1,8 @@
 //! The certificate store and the challenge answers, with real rustls
 //! handshakes over in-memory pipes.
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use super::*;
 use async_trait::async_trait;
 use rp_acme::Responder;
@@ -1169,4 +1171,42 @@ async fn http_answers_only_http_challenges() {
         challenges.http_answer("http-token").await.as_deref(),
         Some("http.key")
     );
+}
+
+/// The mail and HTTP listeners keep the policy of `rp-tls`: a client that
+/// lists AES-128 first gets AES-256, over the post-quantum group.
+#[tokio::test]
+async fn listeners_serve_the_tls_policy() {
+    let (store, _, _) = store_at(NOW);
+    for acceptor in [
+        store.acceptor().unwrap(),
+        store.acceptor_alpn(vec![b"h2".to_vec()]).unwrap(),
+    ] {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites.reverse();
+        let provider = Arc::new(provider);
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_no_client_auth();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let name = ServerName::try_from(HOST).unwrap();
+        let (server, client) = tokio::join!(
+            acceptor.accept(server_io),
+            TlsConnector::from(Arc::new(config)).connect(name, client_io)
+        );
+        client.unwrap();
+        let server = server.unwrap();
+        let (_, connection) = server.get_ref();
+        assert_eq!(
+            connection.negotiated_cipher_suite().unwrap().suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        assert_eq!(
+            connection.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }

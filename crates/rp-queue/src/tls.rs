@@ -6,7 +6,7 @@
 //! deliver over unverified TLS when the check fails. Most MX hosts present
 //! certificates that do not name them, and refusing those would only push
 //! the mail to plaintext. A handshake that fails outright is retried once
-//! without TLS. An attacker on the path can always strip STARTTLS; only an
+//! without post-quantum groups ([`crate::client`]), then once without TLS. An attacker on the path can always strip STARTTLS; only an
 //! authenticated policy can stop that, which is what MTA-STS (RFC 8461) and
 //! DANE (RFC 7672) provide.
 //!
@@ -20,10 +20,11 @@
 
 use async_trait::async_trait;
 use rp_dane::DaneVerifier;
+use rp_tls::Groups;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::sync::{Arc, Mutex};
 use tokio_rustls::TlsConnector;
 
@@ -149,9 +150,22 @@ pub(crate) enum Check<'a> {
     Dane(&'a crate::dane::DaneTarget),
 }
 
+impl Check<'_> {
+    /// Whether a certificate that fails the check ends the handshake.
+    pub(crate) fn enforced(&self) -> bool {
+        match self {
+            Self::WebPki { enforce, .. } => *enforce,
+            Self::Dane(_) => true,
+        }
+    }
+}
+
 /// A connector for one connection, and where its certificate check lands.
-pub(crate) fn connector(check: Check<'_>) -> anyhow::Result<(TlsConnector, Verification)> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+pub(crate) fn connector(
+    check: Check<'_>,
+    groups: Groups,
+) -> anyhow::Result<(TlsConnector, Verification)> {
+    let provider = rp_tls::provider();
     let (inner, enforce): (Arc<dyn ServerCertVerifier>, bool) = match check {
         Check::WebPki { roots, enforce } => (
             WebPkiServerVerifier::builder_with_provider(roots, provider.clone()).build()?,
@@ -172,10 +186,34 @@ pub(crate) fn connector(check: Check<'_>) -> anyhow::Result<(TlsConnector, Verif
         enforce,
         result: result.clone(),
     };
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+    let config = rp_tls::client_builder_offering(groups)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
     Ok((TlsConnector::from(Arc::new(config)), result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deliveries offer the post-quantum group of `rp-tls` first.
+    #[test]
+    fn deliveries_offer_the_hybrid_group_first() {
+        let roots = Arc::new(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        });
+        let check = Check::WebPki {
+            roots,
+            enforce: false,
+        };
+        let (connector, _) = connector(check, Groups::PostQuantum).unwrap();
+        let groups = &connector.config().crypto_provider().kx_groups;
+        assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::MLKEM1024)
+        );
+    }
 }

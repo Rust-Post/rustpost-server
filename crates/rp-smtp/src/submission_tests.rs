@@ -1,5 +1,7 @@
 //! Submission on 587 (STARTTLS) and 465 (implicit TLS).
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use super::*;
 use rp_blob::FsBlobStore;
 use rp_mail::{MemoryRateLimiter, OutboundPolicy, RcptStatus};

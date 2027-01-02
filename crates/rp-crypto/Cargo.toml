@@ -21,6 +21,7 @@ rp-mail.workspace = true
 rp-mailauth.workspace = true
 rp-mime.workspace = true
 rp-store.workspace = true
+rp-tls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true

@@ -2,6 +2,8 @@
 //! against a signed tree on loopback (rp_dane::testzone) and delivers to
 //! the fake MX, over every branch of RFC 7672's decision.
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 // The fake MX serves the delivery tests too; not all of it is used here.
 #[allow(dead_code)]
 mod fake;
@@ -166,6 +168,7 @@ fn queue(env: &Env, fake: &fake::Fake, dane: bool) -> Arc<Queue> {
         connect: Duration::from_secs(5),
         command: Duration::from_secs(5),
         data: Duration::from_secs(5),
+        ..Timeouts::default()
     };
     Queue::new(env.mail.clone(), config)
 }

@@ -30,26 +30,17 @@
 use crate::cms;
 use anyhow::Context;
 use rustls::ServerConfig;
-use rustls::crypto::CryptoProvider;
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::path::Path;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_rustls::TlsAcceptor;
 
 /// The current time, Unix seconds. Tests set their own.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
-
-/// The one crypto provider of the process (`aws-lc-rs`).
-pub(crate) fn provider() -> Arc<CryptoProvider> {
-    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    PROVIDER
-        .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-        .clone()
-}
 
 fn system_now() -> i64 {
     SystemTime::now()
@@ -153,7 +144,7 @@ fn certified(
     if chain.is_empty() {
         return Err(CertError::new("the chain holds no certificate"));
     }
-    CertifiedKey::from_der(chain, key, &provider()).map_err(CertError::new)
+    CertifiedKey::from_der(chain, key, &rp_tls::provider()).map_err(CertError::new)
 }
 
 impl Served {
@@ -197,7 +188,7 @@ impl Served {
                 CertError(format!("certificate {} of the chain: {error}", index + 1))
             })?;
         }
-        let signing = provider()
+        let signing = rp_tls::provider()
             .key_provider
             .load_private_key(key)
             .map_err(CertError::new)?;
@@ -402,10 +393,7 @@ impl CertStore {
         self: &Arc<Self>,
         protocols: Vec<Vec<u8>>,
     ) -> Result<Arc<ServerConfig>, rustls::Error> {
-        let mut config = ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(self.clone());
+        let mut config = rp_tls::server_config(self.clone())?;
         config.alpn_protocols = protocols;
         // Rule 3: nothing to resume from. Without a session store no
         // TLS 1.3 ticket is sent either (the ticketer is off by default).

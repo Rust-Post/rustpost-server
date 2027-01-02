@@ -1,0 +1,12 @@
+# TLS configurations come from crates/rp-tls, which holds the policy
+# (docs/tls.md). Tests that play the other side allow the lint.
+disallowed-methods = [
+    { path = "rustls::ClientConfig::builder", reason = "use rp_tls::client_builder" },
+    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "use rp_tls::client_builder" },
+    { path = "rustls::ClientConfig::builder_with_provider", reason = "use rp_tls::client_builder" },
+    { path = "rustls::ClientConfig::builder_with_details", reason = "use rp_tls::client_builder" },
+    { path = "rustls::ServerConfig::builder", reason = "use rp_tls::server_config" },
+    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "use rp_tls::server_config" },
+    { path = "rustls::ServerConfig::builder_with_provider", reason = "use rp_tls::server_config" },
+    { path = "rustls::ServerConfig::builder_with_details", reason = "use rp_tls::server_config" },
+]
