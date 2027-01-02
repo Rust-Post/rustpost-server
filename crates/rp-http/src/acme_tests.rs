@@ -1,5 +1,7 @@
 //! HTTP-01 answers, and TLS-ALPN-01 on the real HTTPS listener.
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use super::*;
 use async_trait::async_trait;
 use axum::body::Body;

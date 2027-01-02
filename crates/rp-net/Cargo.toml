@@ -12,6 +12,7 @@ async-trait.workspace = true
 rcgen.workspace = true
 rp-acme.workspace = true
 rp-store.workspace = true
+rp-tls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 sha2.workspace = true

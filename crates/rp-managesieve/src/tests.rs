@@ -3,6 +3,8 @@
 //! after TLS and after login, and diagnostics as quoted strings and
 //! literals. Tests against the real `Mail` are in `mail_tests.rs`.
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use super::*;
 use async_trait::async_trait;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};

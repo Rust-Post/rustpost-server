@@ -73,6 +73,7 @@ fn queue(env: &Env, fake: &fake::Fake, roots: Option<RootCertStore>) -> Arc<Queu
         connect: Duration::from_secs(5),
         command: Duration::from_secs(5),
         data: Duration::from_secs(5),
+        ..Timeouts::default()
     };
     if let Some(roots) = roots {
         config.roots = Arc::new(roots);

@@ -41,6 +41,7 @@ rp-smtp-wire = { path = "crates/rp-smtp-wire" }
 rp-spam = { path = "crates/rp-spam" }
 rp-store = { path = "crates/rp-store" }
 rp-store-postgres = { path = "crates/rp-store-postgres" }
+rp-tls = { path = "crates/rp-tls" }
 rp-vcard = { path = "crates/rp-vcard" }
 
 anyhow = "1"
@@ -95,7 +96,9 @@ base64 = "0.22"
 bytes = "1"
 # Free disk space, for `rustpost doctor`.
 rustix = { version = "1", features = ["fs"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12", "std", "logging"] }
+# prefer-post-quantum: also for the clients reqwest, object_store and sqlx
+# build for themselves (docs/tls.md).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "tls12", "std", "logging", "prefer-post-quantum"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

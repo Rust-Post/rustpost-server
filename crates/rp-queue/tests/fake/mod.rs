@@ -1,6 +1,8 @@
 //! An in-process SMTP server that plays the remote side, with scripted
 //! replies. Nothing here touches the real network beyond loopback.
 
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use rp_net::Stream;
 use rp_smtp_wire::{DataDecoder, DataEvent};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};

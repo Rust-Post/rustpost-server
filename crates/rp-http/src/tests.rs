@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // plays the peer
+
 use super::*;
 use axum::body::Body;
 use axum::http::{Request as HttpRequest, StatusCode};

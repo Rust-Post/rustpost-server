@@ -16,6 +16,7 @@ rp-core.workspace = true
 rp-dane.workspace = true
 rp-mail.workspace = true
 rp-smtp-wire.workspace = true
+rp-tls.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 time.workspace = true

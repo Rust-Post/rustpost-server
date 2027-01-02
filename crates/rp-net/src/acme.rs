@@ -274,7 +274,7 @@ pub fn challenge_config(name: &str, key_authorization: &str) -> anyhow::Result<A
     params.custom_extensions = vec![rcgen::CustomExtension::new_acme_identifier(&digest)];
     let key = rcgen::KeyPair::generate()?;
     let cert = params.self_signed(&key)?;
-    let provider = crate::certs::provider();
+    let provider = rp_tls::provider();
     let signing = provider
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -283,10 +283,7 @@ pub fn challenge_config(name: &str, key_authorization: &str) -> anyhow::Result<A
     // Not `with_single_cert`: its key check parses the certificate with
     // webpki, which refuses the critical extension it does not know.
     let certified = CertifiedKey::new(vec![cert.der().clone()], signing);
-    let mut config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+    let mut config = rp_tls::server_config(Arc::new(SingleCertAndKey::from(certified)))?;
     config.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
     Ok(Arc::new(config))
 }
